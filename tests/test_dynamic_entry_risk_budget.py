@@ -392,8 +392,11 @@ async def test_bounded_training_with_negative_downside_passes_execution_contract
     for change, expected_reason in (
         ({"return_lcb_pct": None}, "normal_paper_size_aware_downside_return_missing"),
         ({"return_lcb_pct": -50.0}, "paper_training_downside_stress_understated"),
-        ({"return_lcb_pct": 0.0}, "normal_paper_size_aware_return_lcb_not_positive"),
+        # A training entry keeps a non-positive bound as sizing evidence, but
+        # the bound must still match the quoted risk-adjusted objective.
+        ({"return_lcb_pct": 0.0}, "paper_training_risk_adjusted_return_mismatch"),
         ({"return_lcb_pct": 9.0}, "paper_training_risk_adjusted_return_mismatch"),
+        # 0.001% on an ~800 USDT order is ~0.008 USDT: below the review floor.
         ({"expected_net_return_pct": 0.001}, "paper_training_order_value_below_minimum"),
         ({"risk_budget_usdt": 0.01}, "normal_paper_planned_loss_invalid"),
     ):

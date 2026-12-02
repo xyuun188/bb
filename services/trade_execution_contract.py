@@ -1730,6 +1730,10 @@ def validate_normal_paper_entry_contract(
         reasons.append("normal_paper_size_aware_downside_return_missing")
     if (
         not executed
+        # A bounded training entry samples at a positive fee-after mean; its
+        # conservative bound is expected to be negative and only sizes the
+        # stop and stress budget.  Ordinary entries still require it positive.
+        and not training_entry
         and sizing_return_lcb is not None
         and sizing_return_lcb <= 0.0
     ):
