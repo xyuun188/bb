@@ -222,6 +222,93 @@ def test_paper_ml_requires_a_positive_frozen_fee_after_score(selected, score):
             assert row["eligibility_reason"].startswith("model_fee_after_objective_")
 
 
+def test_paper_ml_positive_fee_after_mean_stays_a_training_candidate_when_objective_is_not_positive():
+    # Short carries the higher market return so the support layer treats it
+    # as the directionally aligned side.
+    signal = _governed_ml(0.3, 0.8)
+    # The live signal always carries a model version; the training settlement
+    # guard is keyed by it and fails closed when it is missing.
+    signal["model_version"] = "current-model"
+    primary = signal["predictions"][0]
+    primary["multitask_prediction"] = {
+        "long": {"expected_net_return_pct": -0.12, "loss_probability": 0.4},
+        "short": {"expected_net_return_pct": 0.35, "loss_probability": 0.45},
+    }
+    primary["fee_after_side_selection"] = {
+        "return_semantics": "risk_adjusted_net_after_counterfactual_execution_cost",
+        "long": {"objective_net_return_pct": -1.9, "expected_net_return_pct": -0.12},
+        "short": {"objective_net_return_pct": -2.1, "expected_net_return_pct": 0.04},
+    }
+    context = _context(ml=signal, strategy={"execution_mode": "paper"})
+    rows = {
+        side: next(i for i in context[side]["evidence"] if i["source"] == "local_ml")
+        for side in ("long", "short")
+    }
+    # The frozen risk-adjusted objective stays negative for both sides, so
+    # neither side can be an ordinary entry.
+    for side in ("long", "short"):
+        assert rows[side]["model_fee_after_objective_pct"] < 0
+    # A negative fee-after mean keeps the whole row observation-only and
+    # retains it only as a long-vs-short comparison baseline.
+    assert rows["long"]["direction_comparison_eligible"] is True
+    assert rows["long"]["decision_eligible"] is False
+    assert rows["long"]["paper_eligible"] is False
+    assert rows["long"]["paper_training_only"] is False
+    assert rows["long"]["paper_training_reason"] is None
+    assert rows["long"]["eligibility_reason"] == "model_fee_after_objective_not_positive"
+    # A positive fee-after mean keeps the row eligible as a bounded
+    # paper-training candidate, exactly like the strategy-side authorization.
+    assert rows["short"]["decision_eligible"] is True
+    assert rows["short"]["paper_eligible"] is True
+    assert rows["short"]["paper_training_only"] is True
+    assert rows["short"]["paper_training_reason"] == (
+        "positive_fee_after_mean_with_non_positive_risk_adjusted_objective"
+    )
+    assert rows["short"]["eligibility_reason"] == "paper_training_only_positive_fee_after_mean"
+
+    strategy = {
+        "execution_mode": "paper",
+        "continuous_model_weights": {
+            "applied": True,
+            "quant_source_weights": {
+                "local_ml": {
+                    "effective_multiplier": 0.8,
+                    "paper_execution_permission": False,
+                    "paper_execution_reason": "current_model_fee_after_evidence_missing",
+                    "paper_execution_blockers": ["current_model_fee_after_evidence_missing"],
+                },
+            },
+        },
+        "paper_training_settlements": {"status": "complete", "profiles": {}},
+    }
+    context = _context(ml=signal, strategy=strategy)
+    support = {
+        side: assess_paper_model_trade_support(
+            context, [], side, execution_cost_pct=0.1, strategy_mode=strategy,
+        )
+        for side in ("long", "short")
+    }
+    assert support["long"]["eligible"] is False
+    assert support["long"]["paper_training_only"] is False
+    assert "direction_support_quant_evidence_missing" in support["long"]["blocking_reasons"]
+    assert support["short"]["paper_training_only"] is True
+    assert support["short"]["paper_training_reasons"] == [
+        "model_direction_authorized_for_paper_training_only",
+        "current_directional_evidence_is_training_eligible",
+    ]
+    # The training scope accepts a positive fee-after mean even though the
+    # frozen risk-adjusted objective score of the row stays negative.
+    assert support["short"]["eligible"] is True
+    assert support["short"]["current_edge_validated"] is True
+    assert support["short"]["expected_net_return_pct"] > 0
+    assert rows["short"]["model_fee_after_objective_pct"] < 0
+    selection = select_normal_paper_trade_side(support)
+    assert selection["selected"] is True
+    assert selection["selection_reason"] == "paper_training_entry"
+    assert selection["selected_side"] == "short"
+    assert selection["by_side"]["short"]["paper_training_only"] is True
+
+
 @pytest.mark.parametrize("key", ["ml_signal", "local_ml_signal"])
 def test_primary_prediction_survives_persistence_and_replay(key):
     signal = _governed_ml(-0.8, -0.6)

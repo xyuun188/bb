@@ -754,6 +754,7 @@ class EntryDirectionCompetitionPolicy:
             model_score = _safe_float(_safe_dict(fee_after.get(side)).get("objective_net_return_pct"))
             score_reason = None
             comparison_eligible = False
+            paper_training_only = False
             if execution_scope == "paper" and paper_eligible:
                 if (
                     fee_after.get("return_semantics") != "risk_adjusted_net_after_counterfactual_execution_cost"
@@ -763,7 +764,19 @@ class EntryDirectionCompetitionPolicy:
                     score_reason = "model_fee_after_objective_missing"
                 elif model_score <= 0:
                     score_reason = "model_fee_after_objective_not_positive"
-                if score_reason:
+                    # A non-positive risk-adjusted objective forbids an ordinary
+                    # entry, but a positive fee-after mean remains a valid
+                    # bounded training candidate.  Dropping the row entirely
+                    # starves the paper training channel of every sample and
+                    # deadlocks it at zero entries.
+                    side_fee_after = _safe_dict(fee_after.get(side))
+                    side_expected_net = _safe_float(
+                        side_fee_after.get("expected_net_return_pct")
+                    )
+                    paper_training_only = bool(
+                        side_expected_net is not None and side_expected_net > 0.0
+                    )
+                if score_reason and not paper_training_only:
                     comparison_eligible = True
                     paper_eligible = False
             eligible = (
@@ -782,10 +795,17 @@ class EntryDirectionCompetitionPolicy:
                     ),
                     "paper_eligible": paper_eligible,
                     "paper_governance_reason": paper.get("reason"),
+                    "paper_training_only": paper_training_only,
+                    "paper_training_reason": (
+                        "positive_fee_after_mean_with_non_positive_risk_adjusted_objective"
+                        if paper_training_only
+                        else None
+                    ),
                     "production_eligible": production_eligible,
                     "observation_only": bool(contract and not eligible),
                     "eligibility_reason": (
-                        str(paper.get("reason")) if eligible and execution_scope == "paper"
+                        str(paper.get("reason")) if eligible and execution_scope == "paper" and not paper_training_only
+                        else "paper_training_only_positive_fee_after_mean" if paper_training_only
                         else "live_influence_and_side_readiness_confirmed" if eligible
                         else score_reason or str(
                             (
