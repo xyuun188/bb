@@ -447,7 +447,7 @@ async def test_training_tiny_order_is_blocked_but_confirmed_partial_fill_is_reco
     for downside, expected_reason in (
         (None, "normal_paper_size_aware_downside_return_missing"),
         (float("inf"), "normal_paper_size_aware_downside_return_missing"),
-        (0.0, "paper_training_conservative_return_not_positive"),
+        (0.0, None),
         (-50.0, "paper_training_downside_stress_understated"),
     ):
         candidate = deepcopy(training)
@@ -458,8 +458,8 @@ async def test_training_tiny_order_is_blocked_but_confirmed_partial_fill_is_reco
             final_leverage=candidate.suggested_leverage,
             source="okx_pre_submit_order_shape",
         )
-        assert result["eligible"] is False
-        assert expected_reason in result["reasons"]
+        assert result["eligible"] is (expected_reason is None)
+        assert expected_reason is None or expected_reason in result["reasons"]
 
     result = reconcile_profit_risk_sizing(
         training,
@@ -1257,7 +1257,8 @@ async def test_paper_training_negative_fee_after_return_is_shadow_only() -> None
 
 
 @pytest.mark.asyncio
-async def test_paper_training_positive_mean_cannot_override_negative_size_aware_objective() -> None:
+@pytest.mark.asyncio
+async def test_paper_training_negative_objective_is_audited_not_a_precondition() -> None:
     decision = _decision()
     _use_bounded_training_entry(decision)
     opportunity = decision.raw_response["opportunity_score"]
@@ -1272,10 +1273,14 @@ async def test_paper_training_positive_mean_cannot_override_negative_size_aware_
     raw = decision.raw_response
     sizing = raw["profit_risk_sizing"]
     assert sizing["expected_net_return_pct"] > 0.0
-    assert sizing["production_eligible"] is False
-    assert sizing["final_notional_usdt"] == 0.0
-    assert raw["normal_paper_trade"]["authorized"] is False
-    assert "paper_training_conservative_return_not_positive" in sizing["reason"]
+    assert sizing["paper_training_entry_mode"] is True
+    # Bounded sampling at a positive fee-after mean: the negative
+    # conservative bound is recorded and sizes the stop, not a veto.
+    assert sizing["production_eligible"] is True
+    assert sizing["final_notional_usdt"] > 0.0
+    assert sizing["return_lcb_pct"] == -1.316
+    assert "paper_training_conservative_return_not_positive" not in sizing["reason"]
+    assert raw["normal_paper_trade"]["authorized"] is True
 
 
 @pytest.mark.asyncio

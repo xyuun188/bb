@@ -982,9 +982,15 @@ def reconcile_normal_paper_trade_contract(
         and return_lcb is not None
         and isclose(quote_objective, return_lcb, rel_tol=0.0, abs_tol=1e-8)
     )
+    # A bounded training entry only needs a positive fee-after mean and a
+    # consistent, present risk-adjusted quote.  Requiring the conservative
+    # bound (mean - full dispersion - tail penalty) to be positive as well
+    # means demanding an ~84% win probability over the horizon; no realistic
+    # model clears it, so the training channel never collected a sample and
+    # cold-start deadlocked at zero entries.  The objective stays recorded for
+    # audit and still sizes the stop; it is no longer a precondition here.
     training_return_ready = (
-        normal_paper_entry_return_ready(expected_net, quote_objective)
-        and normal_paper_entry_return_ready(expected_net, return_lcb)
+        normal_paper_current_return_ready(expected_net, return_lcb)
         and training_objective_consistent
         and quote_lower is not None
     )
@@ -1062,8 +1068,6 @@ def reconcile_normal_paper_trade_contract(
         if training_entry and quote_objective is None
         else "current_execution_direction_objective_mismatch"
         if training_entry and not training_objective_consistent
-        else "paper_training_conservative_return_not_positive"
-        if training_entry and (quote_objective <= 0.0 or return_lcb <= 0.0)
         else "current_execution_lower_quantile_missing"
         if training_entry and quote_lower is None
         else "current_execution_loss_probability_missing"
@@ -1101,7 +1105,7 @@ def reconcile_normal_paper_trade_contract(
                 if not training_entry
                 else training_return_ready
             ),
-            "positive_return_lcb_required": True,
+            "positive_return_lcb_required": not training_entry,
             "gross_expected_return_pct": (
                 round(gross_expected, 8) if gross_expected is not None else None
             ),
@@ -1275,10 +1279,10 @@ def _normal_strategy_trade_contract_reasons(
             objective_net, reconciled_objective, rel_tol=0.0, abs_tol=1e-8
         ):
             reasons.append("current_execution_direction_objective_mismatch")
-        if objective_net <= 0.0 or (
-            reconciled_objective is not None and reconciled_objective <= 0.0
-        ):
-            reasons.append("paper_training_conservative_return_not_positive")
+        # A training entry is bounded sampling, not an ordinary entry: the
+        # conservative bound is audited, not required to be positive here.
+        if objective_net is None or reconciled_objective is None:
+            reasons.append("paper_training_conservative_return_missing")
     elif (
         require_new_entry_permission
         and not training_mode

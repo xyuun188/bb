@@ -1744,8 +1744,13 @@ def validate_normal_paper_entry_contract(
             for value in (quoted_lcb, sizing_return_lcb, contract_objective)
         ):
             reasons.append("paper_training_risk_adjusted_return_mismatch")
-        if objective is not None and objective <= 0.0:
-            reasons.append("paper_training_conservative_return_not_positive")
+        # The three quotes must still agree and be present.  The sign of the
+        # conservative bound is audited for a bounded training entry rather
+        # than required to be positive: the bound already sizes the stressed
+        # loss and the stop, and demanding it positive means demanding an
+        # ~84% win probability, which starves the training channel.
+        if objective is None:
+            reasons.append("paper_training_risk_adjusted_return_mismatch")
     if training_entry and not historical_normal_trade:
         if (not executed or not historical_sizing_settlement) and (
             sizing_return_lcb is not None

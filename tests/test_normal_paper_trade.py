@@ -267,7 +267,7 @@ def test_reconcile_does_not_authorize_validated_entry_with_non_positive_lcb() ->
 
 
 @pytest.mark.parametrize("objective", [0.02, 0.0, -1.316])
-def test_training_reconciliation_requires_positive_objective_with_negative_quantile(
+def test_training_reconciliation_audits_objective_with_negative_quantile(
     objective: float,
 ) -> None:
     support = _quality_observation_support(
@@ -301,22 +301,50 @@ def test_training_reconciliation_requires_positive_objective_with_negative_quant
         },
     )
 
-    authorized = objective > 0
+    # A bounded training entry samples at a positive fee-after mean; the
+    # conservative bound must be present and consistent, but is audited
+    # rather than required to be positive (it still sizes the stop).
     reconciliation = reconciled["reconciliation"]
-    assert reconciled["authorized"] is authorized
-    assert reconciliation["status"] == (
-        "authorized" if authorized else "blocked_current_execution_return"
-    )
-    assert reconciliation["current"]["new_entry_return_ready"] is authorized
-    assert reconciliation["current"]["positive_return_lcb_required"] is True
+    assert reconciled["authorized"] is True
+    assert reconciliation["status"] == "authorized"
+    assert reconciliation["current"]["new_entry_return_ready"] is True
+    assert reconciliation["current"]["positive_return_lcb_required"] is False
+    assert reconciliation["current"]["return_lcb_pct"] == objective
     assert reconciliation["current"]["lower_quantile_net_return_pct"] == -1.8
     assert normal_paper_trade_observation_contract_reasons(reconciled) == []
-    if authorized:
-        assert normal_paper_entry_contract_reasons(reconciled) == []
+    assert normal_paper_entry_contract_reasons(reconciled) == []
+
+
+@pytest.mark.parametrize("mismatch", [0.3, None])
+def test_training_reconciliation_still_requires_consistent_present_objective(mismatch) -> None:
+    support = _quality_observation_support("long", expected_net=0.2, objective_net=0.1)
+    support["current_edge_validated"] = True
+    support["raw_expected_return_pct"] = 0.3
+    selection = select_normal_paper_trade_side({"long": support})
+    contract = build_normal_paper_trade_contract(
+        symbol="BTC/USDT",
+        side="long",
+        selection_reason=selection["selection_reason"],
+        direction_support=selection["selected_support"],
+    )
+    quote = {"expected_net_return_pct": 0.331, "server_profit_loss_probability": 0.4,
+             "execution_cost": {"total_pct": 0.19},
+             "return_distribution_contract": {
+                 "gross_market_distribution": {"raw_expected_return_pct": 0.521},
+                 "objective_expected_return_pct": -1.316,
+                 "lower_quantile_return_pct": -1.8}}
+    if mismatch is None:
+        quote.pop("return_lcb_pct", None)
     else:
-        reason = "paper_training_conservative_return_not_positive"
-        assert reconciliation["reason"] == reason
-        assert reason in normal_paper_entry_contract_reasons(reconciled)
+        quote["return_lcb_pct"] = mismatch
+    reconciled = reconcile_normal_paper_trade_contract(contract, quote)
+    assert reconciled["authorized"] is False
+    assert reconciled["reconciliation"]["reason"] == (
+        "current_execution_direction_objective_mismatch"
+        if mismatch is not None
+        else "current_execution_return_lcb_missing"
+    )
+    assert normal_paper_entry_contract_reasons(reconciled)
 
 
 def test_training_entry_requires_present_lcb_and_positive_current_raw_return() -> None:
