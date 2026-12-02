@@ -95,3 +95,13 @@ tmp_*_check.py
 
 # Alembic
 alembic/versions/*.pyc
+
+# Local deploy/audit scratch (machine-specific state or embedded credentials; never commit)
+.deploy_env/
+.decision_*.txt
+.online_*.txt
+/configure_online_env.py
+/run_audit_final.py
+/run_online_audit.py
+/setup_online_config.py
+/verify_deployment.py

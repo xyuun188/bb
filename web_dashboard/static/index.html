@@ -1,0 +1,1859 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>苍鸮量化</title>
+    <meta name="theme-color" content="#06101f">
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700;800&family=Noto+Sans+SC:wght@400;500;700;900&display=swap" rel="stylesheet">
+    <script>
+        (function () {
+            try {
+                var theme = localStorage.getItem('dashboardTheme');
+                if (theme === 'light' || theme === 'dark') {
+                    document.documentElement.dataset.theme = theme;
+                }
+            } catch (e) {}
+        })();
+    </script>
+    <link rel="stylesheet" href="/static/css/dashboard.css?v=20260828-training-effectiveness-layout-v1&page-refresh=20261115">
+<link rel="stylesheet" href="/static/css/strategy_learning.css?v=20260715-profit-evidence">
+    <link rel="icon" type="image/svg+xml" href="/static/img/cangxiao-icon.svg">
+    <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
+</head>
+<body>
+<div class="app">
+
+    <!-- ═══════ SIDEBAR ═══════ -->
+    <aside class="sidebar">
+        <div class="sidebar-logo brand-logo" aria-label="苍鸮量化">
+            <img src="/static/img/cangxiao-logo.svg" alt="" aria-hidden="true">
+            <div><strong>苍鸮量化</strong><small>洞察 · 纪律 · 进化</small></div>
+        </div>
+        <nav class="sidebar-nav">
+            <button class="nav-item active" data-page="dashboard">
+                <span class="nav-icon">📊</span> 主面板
+            </button>
+            <button class="nav-item" data-page="analysis">
+                <span class="nav-icon">🔎</span> 分析记录
+            </button>
+            <button class="nav-item" data-page="decisions">
+                <span class="nav-icon">🧠</span> AI 决策
+            </button>
+            <button class="nav-item" data-page="trades">
+                <span class="nav-icon">📋</span> 执行记录
+            </button>
+            <button class="nav-item" data-page="positions">
+                <span class="nav-icon">📌</span> 持仓记录
+            </button>
+            <button class="nav-item" data-page="position-history">
+                <span class="nav-icon">📚</span> 历史持仓
+            </button>
+            <button class="nav-item" data-page="daily-pnl">
+                <span class="nav-icon">￥</span> 盈亏记录
+            </button>
+            <button class="nav-item" data-page="alerts">
+                <span class="nav-icon">⚠️</span> 风控告警
+            </button>
+            <button class="nav-item" data-page="expert-memory">
+                <span class="nav-icon">📝</span> 专家记忆
+            </button>
+            <button class="nav-item" data-page="shadow-backtest">
+                <span class="nav-icon">🧪</span> 影子复盘
+            </button>
+            <button class="nav-item" data-page="opening-funnel">
+                <span class="nav-icon">⏱</span> 开仓漏斗
+            </button>
+            <button class="nav-item" data-page="profit-attribution">
+                <span class="nav-icon">◎</span> 策略复盘
+            </button>
+            <button class="nav-item" data-page="strategy-learning">
+                <span class="nav-icon">⚙</span> 策略调度
+            </button>
+            <button class="nav-item" data-page="ml-signal">
+                <span class="nav-icon">📡</span> 本地ML
+            </button>
+            <button class="nav-item" data-page="data-collection">
+                <span class="nav-icon">🛰️</span> 数据采集
+            </button>
+            <button class="nav-item" data-page="server-monitor">
+                <span class="nav-icon">🖥️</span> 服务器监控
+            </button>
+            <button class="nav-item" data-page="system-audit">
+                <span class="nav-icon">🦉</span> 系统巡检
+            </button>
+            <button class="nav-item" data-page="settings">
+                <span class="nav-icon">⚙️</span> 系统设置
+            </button>
+        </nav>
+        <div class="sidebar-footer">
+            <button class="theme-toggle-btn" id="theme-toggle" type="button" aria-label="切换为浅色模式">
+                <span class="theme-toggle-icon" id="theme-toggle-icon">☀️</span>
+                <span id="theme-toggle-text">浅色模式</span>
+            </button>
+            <span id="ws-dot" class="ws-dot ws-disconnected"></span> WS
+            <span id="mode-badge" class="status-badge status-paper" style="margin-left:6px;">模拟盘</span>
+        </div>
+    </aside>
+
+    <!-- ═══════ MAIN ═══════ -->
+    <main class="main">
+
+        <!-- ═══════ PAGE: DASHBOARD ═══════ -->
+        <div class="page-section active" id="page-dashboard">
+
+            <!-- Top bar -->
+            <div class="topbar">
+                <div class="topbar-left">
+                    <div class="mode-toggle">
+                        <button class="mode-btn active" data-mode="paper">模拟盘</button>
+                        <button class="mode-btn" data-mode="live">实盘</button>
+                    </div>
+                    <button class="btn" onclick="togglePause()" id="pause-btn">暂停新开仓分析</button>
+                    <span style="font-size:11px;color:var(--text-muted);">
+                        执行账户 <strong id="live-model-name" style="color:var(--text);">加载中</strong>
+                    </span>
+                    <span class="auto-scan-pill">自动扫描 · 系统调度</span>
+                </div>
+                <div class="topbar-right">
+                    <button class="btn btn-sm page-refresh-button" type="button" data-page-refresh="dashboard" title="刷新主面板" aria-label="刷新主面板">↻</button>
+                    <div class="dashboard-user-chip" id="dashboard-user-chip" title="当前登录账号">
+                        <span class="dashboard-user-dot"></span>
+                        <span id="dashboard-current-user">未登录</span>
+                        <button class="dashboard-logout-btn" type="button" onclick="logoutDashboard()">退出</button>
+                    </div>
+                </div>
+            </div>
+            <div class="dashboard-pause-banner" id="dashboard-pause-banner" hidden>
+                <div>
+                    <strong>已暂停新市场分析 / 新开仓</strong>
+                    <span>已有仓位仍会继续复盘、止盈止损和平仓；OKX 同步和行情采集继续运行。</span>
+                </div>
+                <button class="btn btn-sm" type="button" onclick="togglePause()">恢复新开仓分析</button>
+            </div>
+
+            <!-- Stats -->
+            <div class="grid-4" style="margin-bottom:16px;">
+                <div class="stat-card">
+                    <div class="stat-icon a">🧠</div>
+                    <div class="stat-info">
+                        <div class="stat-value" style="color:var(--accent-light)" id="stat-decisions">0</div>
+                        <div class="stat-label">今日 AI 决策</div>
+                    </div>
+                </div>
+                <div class="stat-card">
+                    <div class="stat-icon g">📈</div>
+                    <div class="stat-info">
+                        <div class="stat-value" style="color:var(--green)" id="stat-trades">0</div>
+                        <div class="stat-label">当前持仓</div>
+                    </div>
+                </div>
+                <div class="stat-card">
+                    <div class="stat-icon b">⏱️</div>
+                    <div class="stat-info">
+                        <div class="stat-value" style="color:var(--blue)" id="stat-uptime">加载中</div>
+                        <div class="stat-label">运行时长</div>
+                    </div>
+                </div>
+                <div class="stat-card">
+                    <div class="stat-icon p">💎</div>
+                    <div class="stat-info">
+                        <div class="stat-value" style="color:var(--purple)" id="stat-symbols">0</div>
+                        <div class="stat-label">持仓行情</div>
+                    </div>
+                </div>
+            </div>
+
+            <!-- Main Grid -->
+            <div class="grid-2">
+
+                <!-- LEFT -->
+                <div>
+                    <!-- Tickers -->
+                    <div class="card">
+                        <div class="card-header">
+                            <span class="card-title">持仓实时行情</span>
+                            <span class="card-subtitle" id="ticker-count">0 个币种</span>
+                        </div>
+                        <div class="ticker-grid" id="ticker-list">
+                            <div class="ticker-card"><div class="ticker-sym">---</div><div class="ticker-price" style="color:var(--text-muted)">等待数据</div></div>
+                        </div>
+                    </div>
+
+                    <!-- PnL Chart -->
+                    <div class="card">
+                        <div class="card-header">
+                            <span class="card-title">收益曲线</span>
+                            <span class="card-subtitle">模拟盘</span>
+                        </div>
+                        <div class="chart-wrap"><canvas id="pnl-chart"></canvas></div>
+                    </div>
+
+                    <!-- Execution Account -->
+                    <div class="card">
+                        <div class="card-header">
+                            <span class="card-title">执行账户状态</span>
+                            <span class="card-subtitle">统一下单账户</span>
+                        </div>
+                        <div id="execution-account-panel">
+                            <div style="color:var(--text-muted);font-size:12px;padding:8px;">加载账户状态中...</div>
+                        </div>
+                    </div>
+
+                </div>
+
+                <!-- RIGHT -->
+                <div>
+                    <!-- Price Chart -->
+                    <div class="card">
+                        <div class="card-header">
+                            <span class="card-title" id="price-chart-title">持仓价格走势</span>
+                            <span class="card-subtitle" id="price-chart-subtitle">自动跟随持仓</span>
+                        </div>
+                        <div class="chart-wrap"><canvas id="price-chart"></canvas></div>
+                    </div>
+
+                    <!-- System Auto Status -->
+                    <div class="card">
+                        <div class="card-header">
+                            <span class="card-title">系统运行状态</span>
+                            <span class="card-subtitle" id="scan-mode-label">自动调度中</span>
+                        </div>
+                        <div class="auto-status-grid">
+                            <div class="auto-status-item">
+                                <span class="auto-status-icon">&#x1F504;</span>
+                                <div class="auto-status-body">
+                                    <div class="auto-status-label">扫描模式</div>
+                                    <div class="auto-status-value" id="status-scan-mode">自动扫描全市场（OKX）</div>
+                                </div>
+                            </div>
+                            <div class="auto-status-item">
+                                <span class="auto-status-icon">&#x23F1;</span>
+                                <div class="auto-status-body">
+                                    <div class="auto-status-label">决策间隔</div>
+                                    <div class="auto-status-value" id="status-interval">读取中</div>
+                                </div>
+                            </div>
+                            <div class="auto-status-item">
+                                <span class="auto-status-icon">&#x1F9E0;</span>
+                                <div class="auto-status-body">
+                                    <div class="auto-status-label">专家 / 执行账户</div>
+                                    <div class="auto-status-value" id="status-model-count">0</div>
+                                </div>
+                            </div>
+                            <div class="auto-status-item">
+                                <span class="auto-status-icon">&#x1F4CA;</span>
+                                <div class="auto-status-body">
+                                    <div class="auto-status-label">模式累计决策 / 当前持仓</div>
+                                    <div class="auto-status-value" id="status-decision-trade">0 / 0</div>
+                                </div>
+                            </div>
+                            <div class="auto-status-item">
+                                <span class="auto-status-icon">&#x25B6;</span>
+                                <div class="auto-status-body">
+                                    <div class="auto-status-label">综合调度进度</div>
+                                    <div class="auto-status-value" id="status-current-stage">等待状态</div>
+                                </div>
+                            </div>
+                            <div class="auto-status-item auto-status-lane">
+                                <span class="auto-status-icon">&#x1F50E;</span>
+                                <div class="auto-status-body">
+                                    <div class="auto-status-label">市场分析线程</div>
+                                    <div class="auto-status-value" id="status-market-stage">等待状态</div>
+                                </div>
+                            </div>
+                            <div class="auto-status-item auto-status-lane">
+                                <span class="auto-status-icon">&#x1F4CC;</span>
+                                <div class="auto-status-body">
+                                    <div class="auto-status-label">持仓复盘线程</div>
+                                    <div class="auto-status-value" id="status-position-stage">等待状态</div>
+                                </div>
+                            </div>
+                            <div class="auto-status-item">
+                                <span class="auto-status-icon">&#x1F552;</span>
+                                <div class="auto-status-body">
+                                    <div class="auto-status-label">本轮耗时 / 上轮完成</div>
+                                    <div class="auto-status-value" id="status-round-timing">-</div>
+                                </div>
+                            </div>
+                            <div class="auto-status-item auto-status-wide">
+                                <span class="auto-status-icon auto-status-icon-text">OKX</span>
+                                <div class="auto-status-body">
+                                    <div class="auto-status-label">OKX 权威同步</div>
+                                    <div class="auto-status-value" id="status-okx-sync">等待同步状态</div>
+                                </div>
+                            </div>
+                            <div class="auto-status-item auto-status-wide" id="status-loop-error-row" style="display:none;">
+                                <span class="auto-status-icon">&#x26A0;</span>
+                                <div class="auto-status-body">
+                                    <div class="auto-status-label">最近外部接口问题</div>
+                                    <div class="auto-status-value status-warning-text" id="status-loop-error">-</div>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- AI Decisions -->
+                    <div class="card">
+                        <div class="card-header">
+                            <span class="card-title">最近 AI 决策</span>
+                            <span class="card-subtitle" id="decision-count">0</span>
+                        </div>
+                        <div id="decision-list">
+                            <div style="color:var(--text-muted);font-size:12px;padding:8px;">等待决策数据...</div>
+                        </div>
+                    </div>
+
+                    <!-- Executions -->
+                    <div class="card">
+                        <div class="card-header">
+                            <span class="card-title">最近执行</span>
+                            <span class="card-subtitle" id="execution-count">0</span>
+                        </div>
+                        <div id="execution-list">
+                            <div style="color:var(--text-muted);font-size:12px;padding:8px;">暂无执行记录</div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- ═══════ PAGE: EXECUTION HISTORY ═══════ -->
+        <div class="page-section" id="page-trades">
+            <div class="card opening-funnel-card">
+                <div class="card-header">
+                    <span class="card-title">执行记录</span>
+                    <span class="card-subtitle" id="trade-mode-label">模拟盘</span>
+                    <button class="btn btn-sm page-refresh-button" type="button" data-page-refresh="trades" title="刷新执行记录" aria-label="刷新执行记录">↻</button>
+                </div>
+                <div class="table-wrap">
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>执行时间</th>
+                                <th>币种</th>
+                                <th>方向</th>
+                                <th>杠杆</th>
+                                <th>数量</th>
+                                <th>价格</th>
+                                <th>状态</th>
+                                <th>执行来源</th>
+                                <th>详情</th>
+                            </tr>
+                        </thead>
+                        <tbody id="trades-tbody">
+                            <tr><td colspan="9" style="color:var(--text-muted);text-align:center;padding:24px;">加载交易记录中...</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+                <div class="pagination" id="trades-pagination" style="display:none;"></div>
+            </div>
+        </div>
+
+        <!-- ═══════ PAGE: POSITIONS ═══════ -->
+        <div class="page-section" id="page-positions">
+            <div class="card">
+                <div class="card-header">
+                    <span class="card-title">持仓记录</span>
+                    <span class="card-subtitle" id="positions-mode-label">模拟盘</span>
+                    <button class="btn btn-sm page-refresh-button" type="button" data-page-refresh="positions" title="刷新持仓记录" aria-label="刷新持仓记录">↻</button>
+                    <button class="btn btn-sm" id="close-all-positions-btn" onclick="closeAllOpenPositions()" style="margin-left:auto;color:var(--red);border-color:var(--red);">一键平仓</button>
+                </div>
+                <div class="table-wrap">
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>币种</th>
+                                <th>方向</th>
+                                <th>杠杆</th>
+                                <th>数量</th>
+                                <th>开仓价</th>
+                                <th>当前价</th>
+                                <th>浮动盈亏</th>
+                                <th>止盈价</th>
+                                <th>止损价</th>
+                                <th>开仓时间</th>
+                                <th>风险 / OCO / 操作</th>
+                            </tr>
+                        </thead>
+                        <tbody id="positions-tbody">
+                            <tr><td colspan="11" style="color:var(--text-muted);text-align:center;padding:24px;">加载持仓记录中...</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+                <div class="pagination" id="positions-pagination" style="display:none;"></div>
+            </div>
+        </div>
+
+        <!-- ═══════ PAGE: CLOSED POSITIONS ═══════ -->
+        <div class="page-section" id="page-position-history">
+            <div class="card">
+                <div class="card-header">
+                    <span class="card-title">历史持仓</span>
+                    <span class="card-subtitle" id="position-history-mode-label">模拟盘</span>
+                    <button class="btn btn-sm page-refresh-button" type="button" data-page-refresh="position-history" title="刷新历史持仓" aria-label="刷新历史持仓">↻</button>
+                </div>
+                <div id="position-history-read-status" role="status" aria-live="polite" style="display:none;color:var(--text-muted);padding:0 16px 12px;"></div>
+                <div class="table-wrap">
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>币种</th>
+                                <th>方向</th>
+                                <th>仓位状态</th>
+                                <th>平仓来源</th>
+                                <th>杠杆</th>
+                                <th>数量</th>
+                                <th>开仓价</th>
+                                <th>平仓价</th>
+                                <th>已实现盈亏</th>
+                                <th>开仓时间</th>
+                                <th>平仓时间</th>
+                                <th>关联订单</th>
+                            </tr>
+                        </thead>
+                        <tbody id="position-history-tbody">
+                            <tr><td colspan="12" style="color:var(--text-muted);text-align:center;padding:24px;">加载历史持仓中...</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+                <div class="pagination" id="position-history-pagination" style="display:none;"></div>
+            </div>
+        </div>
+
+        <!-- ═══════ PAGE: DAILY PNL ═══════ -->
+        <div class="modal-overlay" id="position-linked-orders-modal-overlay" style="display:none;">
+            <div class="modal modal-wide">
+                <div class="modal-header">
+                    <span id="position-linked-orders-modal-title">关联订单明细</span>
+                    <button class="modal-close" type="button" onclick="closePositionLinkedOrdersModal()">&times;</button>
+                </div>
+                <div class="modal-body" id="position-linked-orders-modal-body"></div>
+            </div>
+        </div>
+
+        <div
+            id="position-pnl-popover"
+            class="position-pnl-popover"
+            role="dialog"
+            aria-label="持仓盈亏明细"
+            aria-hidden="true"
+            hidden
+        >
+            <div class="position-pnl-popover-header">
+                <span id="position-pnl-popover-title">盈亏明细</span>
+                <button class="position-pnl-popover-close" type="button" aria-label="关闭盈亏明细">&times;</button>
+            </div>
+            <div id="position-pnl-popover-body"></div>
+        </div>
+
+        <div class="page-section" id="page-daily-pnl">
+            <div class="card">
+                <div class="card-header">
+                    <span class="card-title">每日盈亏记录</span>
+                    <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+                        <span class="card-subtitle" id="daily-pnl-subtitle">北京时间</span>
+                        <select class="form-input" id="daily-pnl-days" onchange="fetchDailyPnlRecords()" style="font-size:11px;padding:4px 8px;width:auto;">
+                            <option value="7">近 7 天</option>
+                            <option value="30" selected>近 30 天</option>
+                            <option value="90">近 90 天</option>
+                        </select>
+                        <button class="btn btn-sm page-refresh-button" type="button" data-page-refresh="daily-pnl" title="刷新每日盈亏" aria-label="刷新每日盈亏">↻</button>
+                    </div>
+                </div>
+                <div style="font-size:12px;color:var(--text-muted);padding:8px 12px;border-bottom:1px solid var(--border);">
+                    今日总盈亏 = 今日已结算盈利 + 今日已结算亏损 + 今日未结算盈亏；累计总盈亏 = 累计已结算净盈亏 + 当前未结算盈亏。历史日期没有当前持仓浮动值，按已结算净盈亏计算。
+                </div>
+                <div class="table-wrap">
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>北京时间日期</th>
+                                <th>今日已结算盈利</th>
+                                <th>今日已结算亏损</th>
+                                <th>今日未结算盈亏</th>
+                                <th>今日总盈亏</th>
+                                <th>累计总盈亏</th>
+                                <th>交易笔数</th>
+                                <th>详情</th>
+                            </tr>
+                        </thead>
+                        <tbody id="daily-pnl-tbody">
+                            <tr><td colspan="8" style="color:var(--text-muted);text-align:center;padding:24px;">加载每日盈亏中...</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        </div>
+
+        <div class="modal-overlay" id="daily-pnl-modal-overlay" style="display:none;">
+            <div class="modal modal-wide">
+                <div class="modal-header">
+                    <span id="daily-pnl-modal-title">每日盈亏详情</span>
+                    <button class="modal-close" onclick="closeDailyPnlModal()">&times;</button>
+                </div>
+                <div class="modal-body" id="daily-pnl-modal-body"></div>
+            </div>
+        </div>
+
+        <!-- ═══════ PAGE: AI DECISIONS ═══════ -->
+        <div class="page-section" id="page-decisions">
+            <div class="card">
+                <div class="card-header">
+                    <span class="card-title">AI 决策记录</span>
+                    <div style="display:flex;align-items:center;gap:10px;">
+                        <span class="card-subtitle" id="all-decisions-count">0 条</span>
+                        <button class="btn btn-sm page-refresh-button" type="button" data-page-refresh="decisions" title="刷新 AI 决策" aria-label="刷新 AI 决策">↻</button>
+                        <button class="btn btn-sm" onclick="clearAllDecisions()" style="color:var(--red);border-color:var(--red);">清空记录</button>
+                    </div>
+                </div>
+                <!-- Filter bar -->
+                <div style="display:flex;gap:8px;padding:8px 12px;flex-wrap:wrap;align-items:center;border-bottom:1px solid var(--border);">
+                    <label style="font-size:11px;color:var(--text-muted);">时间:</label>
+                    <input type="datetime-local" class="form-input" id="filter-start-date" style="font-size:11px;padding:3px 6px;width:auto;" onchange="onDecisionFilterChange()">
+                    <span style="color:var(--text-muted);font-size:11px;">至</span>
+                    <input type="datetime-local" class="form-input" id="filter-end-date" style="font-size:11px;padding:3px 6px;width:auto;" onchange="onDecisionFilterChange()">
+                    <label style="font-size:11px;color:var(--text-muted);margin-left:8px;">模型:</label>
+                    <select class="form-input" id="filter-model" style="font-size:11px;padding:3px 6px;width:auto;" onchange="onDecisionFilterChange()">
+                        <option value="">全部模型</option>
+                    </select>
+                    <label style="font-size:11px;color:var(--text-muted);margin-left:8px;">方向:</label>
+                    <select class="form-input" id="filter-action" style="font-size:11px;padding:3px 6px;width:auto;" onchange="onDecisionFilterChange()">
+                        <option value="">全部方向</option>
+                        <option value="long">做多</option>
+                        <option value="short">做空</option>
+                        <option value="close_long">平多</option>
+                        <option value="close_short">平空</option>
+                        <option value="hold">观望</option>
+                    </select>
+                    <label style="font-size:11px;color:var(--text-muted);margin-left:8px;">执行:</label>
+                    <select class="form-input" id="filter-executed" style="font-size:11px;padding:3px 6px;width:auto;" onchange="onDecisionFilterChange()">
+                        <option value="">全部</option>
+                        <option value="true">已执行</option>
+                        <option value="false">未执行</option>
+                    </select>
+                    <button class="btn btn-sm" onclick="resetDecisionFilters()" style="margin-left:auto;">重置</button>
+                </div>
+                <div class="table-wrap">
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>时间</th>
+                                <th>币种</th>
+                                <th>方向</th>
+                                <th>分析信心</th>
+                        <th title="下单保证金占当前执行账户可用余额的比例，不是成交币数量比例。">保证金占比</th>
+                                <th>已执行</th>
+                                <th>未执行原因</th>
+                            </tr>
+                        </thead>
+                        <tbody id="all-decisions-tbody">
+                            <tr><td colspan="7" style="color:var(--text-muted);text-align:center;padding:24px;">加载中...</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+                <div class="pagination" id="decisions-pagination" style="display:none;"></div>
+            </div>
+        </div>
+
+        <!-- Modal: Decision Reason -->
+        <div class="modal-overlay" id="decision-reason-modal-overlay" style="display:none;">
+            <div class="modal">
+                <div class="modal-header">
+                    <span id="decision-reason-title">决策原因</span>
+                    <button class="modal-close" onclick="closeDecisionReasonModal()">&times;</button>
+                </div>
+                <div class="modal-body" id="decision-reason-body"></div>
+            </div>
+        </div>
+
+        <!-- ═══════ PAGE: OPENING FUNNEL ═══════ -->
+        <div class="page-section" id="page-opening-funnel">
+            <div class="card">
+                <div class="card-header">
+                    <span class="card-title">开仓漏斗诊断</span>
+                    <div class="opening-funnel-controls">
+                        <span class="card-subtitle" id="opening-funnel-updated">等待刷新</span>
+                        <select class="form-input" id="opening-funnel-hours" onchange="fetchOpeningFunnel()">
+                            <option value="6">最近 6 小时</option>
+                            <option value="24" selected>最近 24 小时</option>
+                            <option value="72">最近 3 天</option>
+                            <option value="168">最近 7 天</option>
+                        </select>
+                        <button class="btn btn-sm page-refresh-button" type="button" data-page-refresh="opening-funnel" title="刷新开仓漏斗" aria-label="刷新开仓漏斗">↻</button>
+                    </div>
+                </div>
+                <div class="opening-funnel-body">
+                    <div class="opening-funnel-overview">
+                        <div class="opening-funnel-summary" id="opening-funnel-summary">
+                            <div class="opening-funnel-empty">加载中...</div>
+                        </div>
+                        <div class="opening-funnel-grid" id="opening-funnel-stages"></div>
+                    </div>
+                    <div class="opening-funnel-columns">
+                        <div class="opening-funnel-left-stack">
+                        <div class="opening-funnel-panel">
+                            <div class="analysis-section-head">
+                                <span class="analysis-section-title">未开仓原因</span>
+                                <span class="analysis-section-subtitle">只统计可执行但未成交的信号</span>
+                            </div>
+                            <div id="opening-funnel-reasons" class="opening-funnel-list"></div>
+                        </div>
+                        <div class="opening-funnel-panel opening-funnel-panel-full">
+                        <div class="analysis-section-head">
+                            <span class="analysis-section-title">最近被挡的开仓信号</span>
+                            <span class="analysis-section-subtitle">用于定位为什么没有成交</span>
+                        </div>
+                        <div class="table-wrap opening-funnel-table-wrap">
+                        <table class="opening-funnel-table">
+                            <thead>
+                                <tr>
+                                    <th>时间</th>
+                                    <th>币种</th>
+                                    <th>方向</th>
+                                    <th>信心</th>
+                                    <th>分类</th>
+                                    <th>原因</th>
+                                </tr>
+                            </thead>
+                            <tbody id="opening-funnel-blocked-tbody">
+                                <tr><td colspan="6" style="color:var(--text-muted);text-align:center;padding:24px;">暂无数据</td></tr>
+                            </tbody>
+                        </table>
+                        </div>
+                        </div>
+                        </div>
+                        <div class="opening-funnel-panel opening-funnel-symbol-panel">
+                            <div class="analysis-section-head">
+                                <span class="analysis-section-title">币种分布</span>
+                                <span class="analysis-section-subtitle">区分可执行信号、仅观察和实际成交</span>
+                            </div>
+                            <div id="opening-funnel-symbols" class="opening-funnel-list"></div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- ═══════ PAGE: PROFIT ATTRIBUTION ═══════ -->
+        <div class="page-section" id="page-profit-attribution">
+            <div class="card profit-attribution-card">
+                <div class="card-header">
+                    <span class="card-title">策略复盘 / 盈利归因</span>
+                    <div class="opening-funnel-controls">
+                        <span class="card-subtitle" id="profit-attribution-updated">等待刷新</span>
+                        <select class="form-input" id="profit-attribution-hours" onchange="fetchProfitAttribution()">
+                            <option value="6">最近 6 小时</option>
+                            <option value="24" selected>最近 24 小时</option>
+                            <option value="72">最近 3 天</option>
+                            <option value="168">最近 7 天</option>
+                        </select>
+                        <button class="btn btn-sm page-refresh-button" type="button" data-page-refresh="profit-attribution" title="刷新策略复盘" aria-label="刷新策略复盘">↻</button>
+                    </div>
+                </div>
+                <div class="card-tabs">
+                    <div class="trade-tabs" id="profit-attribution-tabs">
+                        <button class="trade-tab active" data-profit-attribution-view="overview" onclick="setProfitAttributionView('overview')">汇总归因</button>
+                        <button class="trade-tab" data-profit-attribution-view="records" onclick="setProfitAttributionView('records')">逐笔交易归因</button>
+                    </div>
+                </div>
+                <div class="opening-funnel-body profit-attribution-body">
+                    <div class="tab-panel active" id="profit-attribution-panel-overview">
+                        <div class="opening-funnel-summary profit-attribution-summary" id="profit-attribution-summary">
+                            <div class="opening-funnel-empty">加载中...</div>
+                        </div>
+                        <div class="opening-funnel-columns profit-attribution-grid">
+                            <div class="opening-funnel-panel profit-attribution-panel">
+                                <div class="analysis-section-head">
+                                    <span class="analysis-section-title">主要归因</span>
+                                    <span class="analysis-section-subtitle">按真实已平仓盈亏聚合</span>
+                                </div>
+                                <div id="profit-attribution-buckets" class="opening-funnel-list"></div>
+                            </div>
+                            <div class="opening-funnel-panel profit-attribution-panel">
+                                <div class="analysis-section-head">
+                                    <span class="analysis-section-title">决策链路状态机</span>
+                                    <span class="analysis-section-subtitle">AI分析 → 策略仲裁 → 风控 → OKX → 同步</span>
+                                </div>
+                                <div id="profit-attribution-state" class="opening-funnel-list"></div>
+                            </div>
+                        </div>
+                    </div>
+                    <div class="tab-panel" id="profit-attribution-panel-records">
+                    <div class="opening-funnel-panel opening-funnel-panel-full profit-attribution-records-panel">
+                        <div class="analysis-section-head">
+                            <span class="analysis-section-title">逐笔交易归因</span>
+                            <span class="analysis-section-subtitle">显示每一笔赚亏主要来自哪一环</span>
+                        </div>
+                        <div class="table-wrap profit-attribution-table-wrap">
+                            <table class="profit-attribution-table">
+                                <thead>
+                                    <tr>
+                                        <th>平仓时间</th>
+                                        <th>币种</th>
+                                        <th>方向</th>
+                                        <th>已实现盈亏</th>
+                                        <th>持仓</th>
+                                        <th>主要归因</th>
+                                        <th>AI/ML/影子复盘</th>
+                                        <th>执行链路</th>
+                                    </tr>
+                                </thead>
+                                <tbody id="profit-attribution-tbody">
+                                    <tr><td colspan="8" style="color:var(--text-muted);text-align:center;padding:24px;">暂无归因数据</td></tr>
+                                </tbody>
+                            </table>
+                        </div>
+                        <div class="pagination" id="profit-attribution-record-pagination" style="display:none;"></div>
+                    </div>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- ═══════ PAGE: ANALYSIS RECORDS ═══════ -->
+        <!-- ═══════ PAGE: STRATEGY LEARNING ═══════ -->
+        <div class="page-section" id="page-strategy-learning">
+            <div class="card strategy-learning-card">
+                <div class="card-header">
+                    <div class="strategy-learning-title-block">
+                        <span class="card-title">动态收益策略调度</span>
+                        <span class="card-subtitle">权威收益率生成 · 滚动验证 · 成本完整影子治理</span>
+                    </div>
+                    <div class="opening-funnel-controls">
+                        <span class="card-subtitle" id="strategy-learning-updated">等待刷新</span>
+                        <select class="form-input" id="strategy-learning-hours" onchange="fetchStrategyLearning()">
+                            <option value="24" selected>最近 24 小时</option>
+                            <option value="72">最近 3 天</option>
+                            <option value="168">最近 7 天</option>
+                            <option value="720">最近 30 天</option>
+                        </select>
+                        <button class="btn btn-sm page-refresh-button" type="button" data-page-refresh="strategy-learning" title="刷新策略调度" aria-label="刷新策略调度">↻</button>
+                    </div>
+                </div>
+                <div class="strategy-learning-body">
+                    <div class="strategy-learning-summary" id="strategy-learning-summary">
+                        <div class="opening-funnel-empty">加载中...</div>
+                    </div>
+                    <section class="strategy-learning-stage strategy-learning-stage-diagnostics" aria-label="策略诊断看板">
+                        <div class="strategy-learning-stage-head">
+                            <div>
+                                <span class="strategy-learning-stage-kicker">01 · Diagnostics</span>
+                                <strong>收益证据</strong>
+                            </div>
+                            <p>核对权威收益率、样本隔离、多空表现与当前持仓压力。</p>
+                        </div>
+                        <div class="strategy-learning-grid strategy-learning-grid-diagnostics">
+                        <div class="opening-funnel-panel strategy-learning-panel strategy-learning-panel-problems">
+                            <div class="analysis-section-head">
+                                <span class="analysis-section-title">权威收益分布</span>
+                                <span class="analysis-section-subtitle">费后净收益、PF 和左尾</span>
+                            </div>
+                            <div id="strategy-learning-problems" class="opening-funnel-list"></div>
+                        </div>
+                        <div class="opening-funnel-panel strategy-learning-panel strategy-learning-panel-sides">
+                            <div class="analysis-section-head">
+                                <span class="analysis-section-title">多空表现</span>
+                                <span class="analysis-section-subtitle">真实平仓反馈</span>
+                            </div>
+                            <div id="strategy-learning-sides" class="opening-funnel-list"></div>
+                        </div>
+                        <div class="opening-funnel-panel strategy-learning-panel strategy-learning-panel-release">
+                            <div class="analysis-section-head">
+                                <span class="analysis-section-title">持仓压力</span>
+                                <span class="analysis-section-subtitle">容量仍由动态风险服务决定</span>
+                            </div>
+                            <div id="strategy-learning-release" class="opening-funnel-list"></div>
+                        </div>
+                        <div class="opening-funnel-panel strategy-learning-panel strategy-learning-panel-experts">
+                            <div class="analysis-section-head">
+                                <span class="analysis-section-title">执行所有权</span>
+                                <span class="analysis-section-subtitle">策略只提供历史收益先验</span>
+                            </div>
+                            <div id="strategy-learning-experts" class="opening-funnel-list"></div>
+                        </div>
+                        <div class="opening-funnel-panel strategy-learning-panel strategy-learning-panel-reflections">
+                            <div class="analysis-section-head">
+                                <span class="analysis-section-title">训练数据政策</span>
+                                <span class="analysis-section-subtitle">成本完整和收益目标</span>
+                            </div>
+                            <div id="strategy-learning-reflections" class="opening-funnel-list"></div>
+                        </div>
+                    </div>
+                    </section>
+                    <section class="strategy-learning-stage strategy-learning-stage-profiles" aria-label="只读归因配置">
+                        <div class="strategy-learning-stage-head">
+                            <div>
+                                <span class="strategy-learning-stage-kicker">02 · Candidate Governance</span>
+                                <strong>历史收益分区</strong>
+                            </div>
+                            <p>这些是自动形成的历史样本分组，不是按币种配置的独立执行策略。</p>
+                        </div>
+                        <div class="opening-funnel-panel opening-funnel-panel-full strategy-learning-panel strategy-learning-panel-candidates">
+                        <div class="analysis-section-head">
+                            <span class="analysis-section-title">历史收益分区与治理状态</span>
+                            <span class="analysis-section-subtitle">分区排名不等于使用，缺失证据保持为空</span>
+                        </div>
+                        <div id="strategy-learning-profiles" class="strategy-learning-profile-list"></div>
+                    </div>
+                    </section>
+                    <section class="strategy-learning-stage strategy-learning-stage-audit" aria-label="执行审计轨迹">
+                        <div class="strategy-learning-stage-head">
+                            <div>
+                                <span class="strategy-learning-stage-kicker">03 · Audit Trail</span>
+                                <strong>执行审计轨迹</strong>
+                            </div>
+                            <p>把事件覆盖、实际匹配和治理拒绝放在一起，明确历史先验是否真正参与过决策。</p>
+                        </div>
+                        <div class="strategy-learning-grid strategy-learning-grid-wide strategy-learning-grid-audit">
+                        <div class="opening-funnel-panel strategy-learning-panel strategy-learning-panel-events">
+                            <div class="analysis-section-head">
+                                <span class="analysis-section-title">事件归因覆盖</span>
+                                <span class="analysis-section-subtitle">决策、拦截、执行、手动平仓</span>
+                            </div>
+                            <div id="strategy-learning-events" class="opening-funnel-list"></div>
+                        </div>
+                        <div class="opening-funnel-panel strategy-learning-panel strategy-learning-panel-guard">
+                            <div class="analysis-section-head">
+                                <span class="analysis-section-title">先验治理状态</span>
+                                <span class="analysis-section-subtitle">只读先验不能授权开仓或仓位</span>
+                            </div>
+                            <div id="strategy-learning-guard" class="opening-funnel-list"></div>
+                        </div>
+                    </div>
+                    <div class="opening-funnel-panel opening-funnel-panel-full strategy-learning-panel strategy-learning-panel-recent-events">
+                        <div class="analysis-section-head">
+                            <span class="analysis-section-title">运行与分区状态索引</span>
+                            <span class="analysis-section-subtitle">执行规则、治理、实际匹配和排名使用不同口径</span>
+                        </div>
+                        <div id="strategy-learning-recent-events" class="strategy-learning-event-list"></div>
+                    </div>
+                    </section>
+                </div>
+            </div>
+        </div>
+
+        <div class="page-section" id="page-analysis">
+            <div class="card">
+                <div class="card-header">
+                    <span class="card-title">专家协作分析记录</span>
+                    <div style="display:flex;align-items:center;gap:10px;">
+                        <div class="trade-tabs" id="analysis-view-tabs">
+                            <button class="trade-tab active" data-analysis-view="market" onclick="setAnalysisView('market')">市场分析 <span id="analysis-market-count">0</span></button>
+                            <button class="trade-tab" data-analysis-view="position" onclick="setAnalysisView('position')">持仓分析 <span id="analysis-position-count">0</span></button>
+                        </div>
+                        <span class="card-subtitle" id="analysis-count">0 条</span>
+                        <button class="btn btn-sm page-refresh-button" type="button" data-page-refresh="analysis" title="刷新分析记录" aria-label="刷新分析记录">↻</button>
+                    </div>
+                </div>
+                <div class="table-wrap">
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>时间</th>
+                                <th>币种</th>
+                                <th>专家协作</th>
+                                <th>交叉验证</th>
+                                <th>深度会诊</th>
+                                <th>最终裁决</th>
+                                <th>信心度</th>
+                                <th title="综合方向分：做多为正、做空为负、观望为 0">综合方向分</th>
+                                <th>详情</th>
+                            </tr>
+                        </thead>
+                        <tbody id="analysis-tbody">
+                            <tr><td colspan="9" style="color:var(--text-muted);text-align:center;padding:24px;">加载中...</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+                <div class="pagination" id="analysis-pagination" style="display:none;"></div>
+            </div>
+        </div>
+
+        <!-- ═══════ PAGE: RISK ALERTS ═══════ -->
+        <div class="page-section" id="page-alerts">
+            <div class="card">
+                <div class="card-header">
+                    <span class="card-title">风控告警</span>
+                    <span class="card-subtitle" id="alert-count">0</span>
+                    <button class="btn btn-sm page-refresh-button" type="button" data-page-refresh="alerts" title="刷新风控告警" aria-label="刷新风控告警">↻</button>
+                </div>
+                <div class="risk-alert-panel">
+                    <div class="risk-alert-summary" id="risk-alert-summary"></div>
+                    <div class="risk-alert-list-head">
+                        <span>最近风险事件</span>
+                        <em>按时间倒序显示，保留最近 50 条，每页 10 条</em>
+                    </div>
+                    <div class="risk-alert-list" id="risk-alerts" role="list">
+                        <div class="risk-alert-empty">暂无告警</div>
+                    </div>
+                    <div class="pagination risk-alert-pagination" id="risk-alert-pagination" style="display:none;"></div>
+                </div>
+            </div>
+        </div>
+
+        <!-- ═══════ PAGE: EXPERT MEMORY ═══════ -->
+        <div class="page-section" id="page-expert-memory">
+            <div class="card">
+                <div class="card-header">
+                    <span class="card-title">专家记忆</span>
+                    <div style="display:flex;align-items:center;gap:10px;">
+                        <button class="btn btn-sm page-refresh-button" type="button" data-page-refresh="expert-memory" title="刷新专家记忆" aria-label="刷新专家记忆">↻</button>
+                    </div>
+                </div>
+                <div class="card-tabs">
+                    <div class="trade-tabs" id="expert-memory-tabs">
+                        <button class="trade-tab active" data-expert-memory-view="memories" onclick="setExpertMemoryView('memories')">专家长期记忆 <span id="expert-memory-count">0 条</span></button>
+                        <button class="trade-tab" data-expert-memory-view="reflections" onclick="setExpertMemoryView('reflections')">交易复盘 <span id="trade-reflection-count">0 条</span></button>
+                        <button class="trade-tab" data-expert-memory-view="training-effectiveness" onclick="setExpertMemoryView('training-effectiveness')">训练效果</button>
+                    </div>
+                </div>
+                <div class="tab-panel active" id="expert-memory-panel-memories">
+                <div class="table-wrap tab-table-wrap expert-memory-table-wrap">
+                    <table class="expert-memory-table">
+                        <thead>
+                            <tr>
+                                <th>专家</th>
+                                <th>标的与方向</th>
+                                <th>记忆来源</th>
+                                <th>结算结果</th>
+                                <th>经验结论</th>
+                                <th>样本统计</th>
+                                <th>当前用途</th>
+                            </tr>
+                        </thead>
+                        <tbody id="expert-memory-tbody">
+                            <tr><td colspan="7" class="expert-memory-empty">暂无专家记忆</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+                <div class="pagination" id="expert-memory-pagination" style="display:none;"></div>
+                </div>
+                <div class="tab-panel" id="expert-memory-panel-reflections">
+                <div id="trade-reflection-authority" class="trade-reflection-authority">
+                    正在读取交易所结算结果与未成交对照数据...
+                </div>
+                <div class="table-wrap tab-table-wrap trade-reflection-table-wrap">
+                    <table class="trade-reflection-table">
+                        <thead>
+                            <tr>
+                                <th>时间</th>
+                                <th>币种</th>
+                                <th>方向</th>
+                                <th>盈亏</th>
+                                <th>持仓</th>
+                                <th>交易所已确认结果</th>
+                                <th>未成交对照</th>
+                                <th>复盘结论</th>
+                                <th>改进建议</th>
+                            </tr>
+                        </thead>
+                        <tbody id="trade-reflection-tbody">
+                            <tr><td colspan="9" style="color:var(--text-muted);text-align:center;padding:24px;">暂无复盘记录</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+                <div class="pagination" id="trade-reflection-pagination" style="display:none;"></div>
+                </div>
+                <div class="tab-panel" id="expert-memory-panel-training-effectiveness">
+                    <div class="training-effectiveness-toolbar">
+                        <div class="training-effectiveness-toolbar-title">
+                            <strong>训练效果</strong>
+                            <span>只看已结算结果，不会触发交易</span>
+                        </div>
+                        <select id="training-effectiveness-mode"><option value="all">全部模式</option><option value="paper">模拟盘</option><option value="live">实盘</option></select>
+                        <select id="training-effectiveness-side"><option value="all">多空方向</option><option value="long">做多</option><option value="short">做空</option></select>
+                        <input id="training-effectiveness-symbol" placeholder="币种（可选）" autocomplete="off">
+                        <button class="btn btn-sm" onclick="fetchTrainingEffectivenessReport()">刷新</button>
+                    </div>
+                    <div class="training-effectiveness-layout">
+                        <div id="training-effectiveness-overview" class="training-effectiveness-overview"></div>
+                        <div id="training-effectiveness-freshness" class="training-effectiveness-status"></div>
+                        <div id="training-effectiveness-conclusion"></div>
+                        <div class="training-effectiveness-primary-grid">
+                            <div id="training-effectiveness-chart"></div>
+                            <div id="training-effectiveness-metrics"></div>
+                        </div>
+                        <div id="training-effectiveness-version-comparison"></div>
+                        <div class="training-effectiveness-secondary-grid">
+                            <div id="training-effectiveness-cost-attribution"></div>
+                            <div id="training-effectiveness-sample-quality"></div>
+                        </div>
+                        <div id="training-effectiveness-execution-funnel"></div>
+                        <div id="training-effectiveness-expert-contributions"></div>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- ═══════ PAGE: SHADOW BACKTEST ═══════ -->
+        <div class="page-section" id="page-shadow-backtest">
+            <div class="card">
+                <div class="card-header">
+                    <span class="card-title">影子复盘</span>
+                    <div style="display:flex;align-items:center;gap:10px;">
+                        <span class="card-subtitle" id="shadow-backtest-count">0 条</span>
+                        <button class="btn btn-sm page-refresh-button" type="button" data-page-refresh="shadow-backtest" title="刷新影子复盘" aria-label="刷新影子复盘">↻</button>
+                    </div>
+                </div>
+                <div style="display:flex;gap:8px;padding:8px 12px;flex-wrap:wrap;align-items:center;border-bottom:1px solid var(--border);">
+                    <label style="font-size:11px;color:var(--text-muted);">状态:</label>
+                    <select id="shadow-backtest-status" class="form-input" style="font-size:11px;padding:3px 6px;width:auto;" onchange="changeShadowBacktestStatus()">
+                        <option value="">全部</option>
+                        <option value="pending">等待复盘</option>
+                        <option value="completed">已完成</option>
+                    </select>
+                </div>
+                <div style="font-size:12px;color:var(--text-muted);padding:8px 12px;border-bottom:1px solid var(--border);">
+                    影子复盘不会下单，只记录当时决策在 10/30/60 分钟后的市场结果，用来发现错过机会、错误方向和有效信号。
+                </div>
+                <div class="table-wrap">
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>时间</th>
+                                <th>币种</th>
+                                <th>当时决策</th>
+                                <th>周期</th>
+                                <th>入场价</th>
+                                <th>结果价</th>
+                                <th>做多收益</th>
+                                <th>做空收益</th>
+                                <th>最优方向</th>
+                                <th>结论</th>
+                                <th>状态</th>
+                                <th>说明</th>
+                            </tr>
+                        </thead>
+                        <tbody id="shadow-backtest-tbody">
+                            <tr><td colspan="12" style="color:var(--text-muted);text-align:center;padding:24px;">暂无影子复盘数据</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+                <div class="pagination" id="shadow-backtest-pagination" style="display:none;"></div>
+            </div>
+        </div>
+
+        <!-- ═══════ PAGE: LOCAL ML SIGNAL ═══════ -->
+        <div class="page-section" id="page-ml-signal">
+            <div class="card">
+                <div class="card-header">
+                    <span class="card-title">服务器量化模型</span>
+                    <span class="card-subtitle" id="local-ai-tools-updated">等待加载</span>
+                </div>
+                <div id="local-ai-tools-status" style="padding:12px;">
+                    <div style="color:var(--text-muted);font-size:12px;">正在读取服务器模型状态...</div>
+                </div>
+            </div>
+            <div class="card">
+                <div class="card-header">
+                    <span class="card-title">本地 ML 盈亏质量</span>
+                    <div style="display:flex;align-items:center;gap:10px;">
+                        <span class="card-subtitle" id="ml-signal-updated">等待加载</span>
+                        <button class="btn btn-sm page-refresh-button" type="button" data-page-refresh="ml-signal" title="刷新本地 ML" aria-label="刷新本地 ML">↻</button>
+                    </div>
+                </div>
+                <div id="ml-signal-overview">
+                    <div style="color:var(--text-muted);font-size:12px;padding:16px;">加载本地 ML 状态中...</div>
+                </div>
+            </div>
+            <div class="card">
+                <div class="card-header">
+                    <span class="card-title">训练效果</span>
+                    <span class="card-subtitle">来自影子复盘样本</span>
+                </div>
+                <div id="ml-signal-metrics">
+                    <div style="color:var(--text-muted);font-size:12px;padding:16px;">暂无训练指标</div>
+                </div>
+            </div>
+            <div class="card">
+                <div class="card-header">
+                    <span class="card-title">模型实盘贡献</span>
+                    <span class="card-subtitle">按真实已平仓盈亏拆分</span>
+                </div>
+                <div id="model-contribution-stats">
+                    <div style="color:var(--text-muted);font-size:12px;padding:16px;">等待贡献统计...</div>
+                </div>
+            </div>
+            <div class="card">
+                <div class="card-header">
+                    <span class="card-title">可训练模型详情</span>
+                    <span class="card-subtitle">每个模型的用途、样本和训练状态</span>
+                </div>
+                <div id="ml-trainable-models">
+                    <div style="color:var(--text-muted);font-size:12px;padding:16px;">等待模型训练状态...</div>
+                </div>
+            </div>
+            <div class="card">
+                <div class="card-header">
+                    <span class="card-title">最近 ML 预测</span>
+                    <span class="card-subtitle" id="ml-signal-recent-count">0 条</span>
+                </div>
+                <div id="ml-signal-recent">
+                    <div style="color:var(--text-muted);font-size:12px;padding:16px;">暂无预测记录</div>
+                </div>
+                <div class="pagination" id="ml-signal-pagination" style="display:none;"></div>
+            </div>
+        </div>
+
+        <!-- ═══════ PAGE: DATA COLLECTION ═══════ -->
+        <div class="page-section" id="page-data-collection">
+            <div class="card data-collection-hero">
+                <div class="card-header">
+                    <div>
+                        <span class="card-title">数据采集管理</span>
+                        <span class="card-subtitle">外部事件、新闻、社媒、行情与训练样本状态</span>
+                    </div>
+                    <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+                        <span class="card-subtitle" id="data-collection-updated">等待加载</span>
+                        <button class="btn btn-sm page-refresh-button" type="button" data-page-refresh="data-collection" title="刷新数据采集" aria-label="刷新数据采集">↻</button>
+                    </div>
+                </div>
+                <div id="data-collection-overview">
+                    <div style="color:var(--text-muted);font-size:12px;padding:16px;">正在读取数据采集状态...</div>
+                </div>
+            </div>
+            <div class="card">
+                <div class="card-header">
+                    <span class="card-title">数据来源与样本新鲜度</span>
+                    <span class="card-subtitle">看哪些源在产出、最新数据多久前更新</span>
+                </div>
+                <div id="data-collection-sources">
+                    <div style="color:var(--text-muted);font-size:12px;padding:16px;">等待数据源统计...</div>
+                </div>
+            </div>
+            <div class="card">
+                <div class="card-header">
+                    <span class="card-title">数字货币特征覆盖</span>
+                    <span class="card-subtitle">K线、盘口、衍生品、新闻社媒与事件特征可用性</span>
+                </div>
+                <div id="data-collection-feature-coverage">
+                    <div style="color:var(--text-muted);font-size:12px;padding:16px;">等待特征覆盖报告...</div>
+                </div>
+            </div>
+            <div class="card">
+                <div class="card-header">
+                    <span class="card-title">训练样本与本地模型</span>
+                    <span class="card-subtitle">文本情绪样本质量、本地量化工具训练样本</span>
+                    <button class="btn btn-sm" onclick="refreshTrainingGovernance()">执行清洗刷新</button>
+                </div>
+                <div id="data-collection-training">
+                    <div style="color:var(--text-muted);font-size:12px;padding:16px;">等待训练样本统计...</div>
+                </div>
+            </div>
+        </div>
+
+        <!-- ═══════ PAGE: SERVER MONITOR ═══════ -->
+        <div class="page-section" id="page-system-audit">
+            <div class="card system-audit-shell">
+                <div class="card-header">
+                    <div>
+                        <span class="card-title">系统巡检</span>
+                        <span class="card-subtitle">按交易闭环分层检查行情、模型、策略、风控、OKX、同步、训练和页面可观测性</span>
+                    </div>
+                    <div class="system-audit-toolbar">
+                        <span id="system-audit-updated">等待巡检</span>
+                        <button class="btn btn-sm" type="button" data-system-audit-force="true" data-page-refresh="system-audit">立即巡检</button>
+                    </div>
+                </div>
+                <div id="system-audit-overview">
+                    <div class="analysis-empty">等待系统巡检结果...</div>
+                </div>
+                <div id="system-audit-issue-ledger" class="system-audit-issue-ledger"></div>
+                <div class="system-audit-grid">
+                    <section class="system-audit-section system-audit-section-topology">
+                        <div class="system-audit-section-head">
+                            <div>
+                                <strong>链路节点图谱</strong>
+                                <span>从数据源到页面展示，按上下游关系定位问题断点。</span>
+                            </div>
+                            <em>只读诊断</em>
+                        </div>
+                        <div id="system-audit-nodes" class="system-audit-node-grid"></div>
+                    </section>
+                    <section class="system-audit-section system-audit-section-root">
+                        <div class="system-audit-section-head">
+                            <div>
+                                <strong>根因队列</strong>
+                                <span>优先处理异常，其次处理需关注项。</span>
+                            </div>
+                        </div>
+                        <div id="system-audit-root-causes" class="system-audit-list"></div>
+                    </section>
+                    <section class="system-audit-section system-audit-section-details">
+                        <div class="system-audit-section-head">
+                            <div>
+                                <strong>巡检模块明细</strong>
+                                <span>每张卡片包含证据、关键指标和建议动作；正常项默认折叠。</span>
+                            </div>
+                        </div>
+                        <div id="system-audit-cards" class="system-audit-card-grid"></div>
+                    </section>
+                    <section class="system-audit-section system-audit-section-safety">
+                        <div class="system-audit-section-head">
+                            <div>
+                                <strong>安全边界</strong>
+                                <span>当前页面只做只读巡检；补历史仓位、重启服务、批量训练等动作必须人工确认后执行。</span>
+                            </div>
+                        </div>
+                    </section>
+                </div>
+            </div>
+        </div>
+
+        <div class="page-section" id="page-server-monitor">
+            <div class="card server-monitor-shell">
+                <div class="card-header">
+                    <div>
+                        <span class="card-title">服务器监控</span>
+                        <span class="card-subtitle">系统自检 / 大模型服务器 / 平台服务器 分区展示</span>
+                    </div>
+                    <div style="display:flex;align-items:center;gap:10px;">
+                        <span class="card-subtitle" id="server-monitor-updated">等待加载</span>
+                        <button class="btn btn-sm page-refresh-button" type="button" data-page-refresh="server-monitor" title="刷新服务器监控" aria-label="刷新服务器监控">↻</button>
+                    </div>
+                </div>
+                <div class="server-monitor-tabs" role="tablist" aria-label="服务器监控类型">
+                    <button class="server-monitor-tab active" type="button" data-server-monitor-tab="self-check">系统自检 / 自动修复</button>
+                    <button class="server-monitor-tab" type="button" data-server-monitor-tab="model">大模型服务器</button>
+                    <button class="server-monitor-tab" type="button" data-server-monitor-tab="platform">平台服务器</button>
+                </div>
+                <div class="server-monitor-panel active" id="server-monitor-panel-self-check">
+                    <div class="server-monitor-section-head">
+                        <div>
+                            <strong>系统自检 / 自动修复</strong>
+                            <span>检查模型、账户、执行链路和最近失败步骤；修复只清缓存/熔断，不改资金与订单</span>
+                        </div>
+                        <div class="server-monitor-self-check-actions">
+                            <span class="card-subtitle" id="system-self-check-updated">等待自检</span>
+                            <button class="btn btn-sm" type="button" data-page-refresh="server-monitor">立即检查</button>
+                            <button class="btn btn-sm" onclick="repairSystemSelfCheck()">安全修复</button>
+                        </div>
+                    </div>
+                    <div id="system-self-check-panel">
+                        <div style="color:var(--text-muted);font-size:12px;padding:16px;">点击“立即检查”检查模型、账户、执行链路和最近失败步骤。</div>
+                    </div>
+                </div>
+                <div class="server-monitor-panel" id="server-monitor-panel-model">
+                    <div class="server-monitor-section-head">
+                        <div>
+                            <strong>大模型服务器</strong>
+                            <span>GPU、vLLM、本地量化工具与远程 systemd 服务</span>
+                        </div>
+                    </div>
+                    <div class="server-monitor-grid" id="server-monitor-overview">
+                        <div style="color:var(--text-muted);font-size:12px;padding:16px;">正在读取大模型服务器硬件状态...</div>
+                    </div>
+                    <div id="server-monitor-model-runtime">
+                        <div style="color:var(--text-muted);font-size:12px;padding:16px;">等待模型运行数据...</div>
+                    </div>
+                    <div id="server-monitor-services">
+                        <div style="color:var(--text-muted);font-size:12px;padding:16px;">等待模型服务状态...</div>
+                    </div>
+                </div>
+                <div class="server-monitor-panel" id="server-monitor-panel-platform">
+                    <div class="server-monitor-section-head">
+                        <div>
+                            <strong>平台服务器</strong>
+                            <span>Dashboard、交易主循环、隧道服务、PostgreSQL/Redis 与平台调用端点</span>
+                        </div>
+                    </div>
+                    <div class="server-monitor-grid" id="platform-server-overview">
+                        <div style="color:var(--text-muted);font-size:12px;padding:16px;">正在读取平台服务器状态...</div>
+                    </div>
+                    <div id="platform-server-services">
+                        <div style="color:var(--text-muted);font-size:12px;padding:16px;">等待平台服务状态...</div>
+                    </div>
+                    <div id="platform-server-runtime">
+                        <div style="color:var(--text-muted);font-size:12px;padding:16px;">等待平台调用端点...</div>
+                    </div>
+                </div>
+            </div>
+        </div>
+
+        <!-- ═══════ PAGE: SYSTEM SETTINGS ═══════ -->
+        <div class="page-section" id="page-settings">
+            <div class="settings-shell">
+                <aside class="settings-menu" aria-label="系统设置菜单">
+                    <button class="btn btn-sm page-refresh-button" type="button" data-page-refresh="settings" title="刷新系统设置" aria-label="刷新系统设置">↻</button>
+                    <button class="settings-menu-item active" data-settings-tab="okx">OKX 账户</button>
+                    <button class="settings-menu-item" data-settings-tab="model-server">模型服务器</button>
+                    <button class="settings-menu-item" data-settings-tab="trading">交易参数</button>
+                    <button class="settings-menu-item" data-settings-tab="models">AI 专家模型</button>
+                    <button class="settings-menu-item" data-settings-tab="external-events">外部事件采集</button>
+                    <button class="settings-menu-item" data-settings-tab="vector-memory">向量记忆</button>
+                    <button class="settings-menu-item" data-settings-tab="security">账号安全</button>
+                </aside>
+                <div class="settings-content">
+
+            <!-- OKX: Paper + Live side by side -->
+            <section class="settings-section active" data-settings-section="okx">
+            <div class="card">
+                <div class="card-header">
+                    <span class="card-title">OKX 账户配置</span>
+                    <span class="card-subtitle">模拟盘 / 实盘独立凭证</span>
+                </div>
+                <div style="display:grid;grid-template-columns:1fr 1fr;gap:16px;">
+                    <!-- Paper Account -->
+                    <div class="settings-panel">
+                        <div class="settings-panel-title">模拟盘账户 <span style="font-size:10px;color:var(--accent);font-weight:500;">模拟环境</span></div>
+                        <div class="account-kv-grid">
+                            <div class="account-kv">
+                                <span>当前可用</span>
+                                <strong id="paper-current-available">-- USDT</strong>
+                            </div>
+                            <div class="account-kv">
+                                <span>账户权益</span>
+                                <strong id="paper-account-equity">-- USDT</strong>
+                            </div>
+                            <div class="account-kv">
+                                <span>累计亏损</span>
+                                <strong id="paper-cumulative-loss">-- USDT</strong>
+                            </div>
+                            <div class="account-kv">
+                                <span>累计收益</span>
+                                <strong id="paper-cumulative-profit">-- USDT</strong>
+                            </div>
+                        </div>
+                        <div class="form-group">
+                            <label class="form-label">访问密钥</label>
+                            <input type="password" class="form-input" id="paper-api-key" placeholder="模拟盘访问密钥">
+                        </div>
+                        <div class="form-group">
+                            <label class="form-label">私钥</label>
+                            <input type="password" class="form-input" id="paper-api-secret" placeholder="模拟盘私钥">
+                        </div>
+                        <div class="form-group">
+                            <label class="form-label">口令</label>
+                            <input type="password" class="form-input" id="paper-passphrase" placeholder="OKX API 口令（必需）">
+                        </div>
+                        <div style="display:flex;gap:8px;align-items:center;">
+                            <button class="btn btn-accent btn-sm" onclick="saveOKXSettings('paper')">保存</button>
+                            <button class="btn btn-sm" onclick="testOKXConnection('paper')" id="test-paper-btn">测试连接</button>
+                            <span id="paper-conn-status"></span>
+                        </div>
+                    </div>
+                    <!-- Live Account -->
+                    <div class="settings-panel">
+                        <div class="settings-panel-title">实盘账户 <span style="font-size:10px;color:var(--red);font-weight:500;">真实交易</span></div>
+                        <div class="account-kv-grid">
+                            <div class="account-kv">
+                                <span>当前可用</span>
+                                <strong id="live-current-available">-- USDT</strong>
+                            </div>
+                            <div class="account-kv">
+                                <span>账户权益</span>
+                                <strong id="live-account-equity">-- USDT</strong>
+                            </div>
+                            <div class="account-kv">
+                                <span>累计亏损</span>
+                                <strong id="live-cumulative-loss">-- USDT</strong>
+                            </div>
+                            <div class="account-kv">
+                                <span>累计收益</span>
+                                <strong id="live-cumulative-profit">-- USDT</strong>
+                            </div>
+                        </div>
+                        <div class="form-group">
+                            <label class="form-label">访问密钥</label>
+                            <input type="password" class="form-input" id="live-api-key" placeholder="实盘访问密钥">
+                        </div>
+                        <div class="form-group">
+                            <label class="form-label">私钥</label>
+                            <input type="password" class="form-input" id="live-api-secret" placeholder="实盘私钥">
+                        </div>
+                        <div class="form-group">
+                            <label class="form-label">口令</label>
+                            <input type="password" class="form-input" id="live-passphrase" placeholder="OKX API 口令（必需）">
+                        </div>
+                        <div style="display:flex;gap:8px;align-items:center;">
+                            <button class="btn btn-accent btn-sm" onclick="saveOKXSettings('live')">保存</button>
+                            <button class="btn btn-sm" onclick="testOKXConnection('live')" id="test-live-btn">测试连接</button>
+                            <span id="live-conn-status"></span>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+
+            <!-- Execution Account -->
+            <div class="card">
+                <div class="card-header">
+                    <span class="card-title">执行账户设置</span>
+                    <span class="card-subtitle">统一交易账户与风险比例</span>
+                </div>
+                <div class="settings-panel" style="margin-bottom:12px;">
+                    <div class="form-group">
+                        <label class="form-label">账户名称</label>
+                        <input type="text" class="form-input" id="exec-account-name" placeholder="多专家执行账户">
+                    </div>
+                    <div style="font-size:11px;color:var(--text-muted);">5 个 AI 专家只负责分析，最终只由这个执行账户提交交易。</div>
+                </div>
+                <div class="settings-readonly-note">生产风险预算由当前费后收益、实时成本、计划止损、账户权益和组合敞口连续生成；余额或来源不完整时禁止新增风险。</div>
+                <div style="padding:8px 12px;border-top:1px solid var(--border);display:flex;align-items:center;gap:12px;margin-top:12px;">
+                    <button class="btn btn-accent btn-sm" onclick="saveExecutionAccountSettings()">保存执行账户</button>
+                    <span id="execution-account-save-status" style="font-size:11px;color:var(--text-muted);"></span>
+                </div>
+            </div>
+            </section>
+
+            <section class="settings-section" data-settings-section="model-server">
+            <div class="card">
+                <div class="card-header">
+                    <span class="card-title">模型服务器配置</span>
+                    <span class="card-subtitle">用于硬件状态与量化模型监控</span>
+                </div>
+                <div class="settings-panel">
+                    <div class="settings-panel-title">SSH 连接信息</div>
+                    <div class="settings-form-grid">
+                        <div class="form-group">
+                            <label class="form-label" for="model-server-host">服务器地址</label>
+                            <input type="text" class="form-input" id="model-server-host" placeholder="例如：45.207.197.48" autocomplete="off">
+                        </div>
+                        <div class="form-group">
+                            <label class="form-label" for="model-server-port">SSH 端口</label>
+                            <input type="number" class="form-input" id="model-server-port" min="1" max="65535" step="1" placeholder="22">
+                        </div>
+                        <div class="form-group">
+                            <label class="form-label" for="model-server-username">用户名</label>
+                            <input type="text" class="form-input" id="model-server-username" autocomplete="username" placeholder="root">
+                        </div>
+                        <div class="form-group">
+                            <label class="form-label" for="model-server-password">密码</label>
+                            <input type="password" class="form-input" id="model-server-password" autocomplete="new-password" placeholder="留空表示不修改已保存密码">
+                        </div>
+                    </div>
+                    <div class="settings-actions">
+                        <button class="btn btn-accent btn-sm" onclick="saveModelServerSettings()">保存配置</button>
+                        <button class="btn btn-sm" onclick="testModelServerSettings()" id="model-server-test-btn">测试连接</button>
+                        <span id="model-server-status" class="settings-inline-status"></span>
+                    </div>
+                </div>
+            </div>
+            </section>
+
+            <!-- Trading Parameters -->
+            <section class="settings-section" data-settings-section="trading">
+            <div class="card">
+                <div class="card-header">
+                    <span class="card-title">交易参数</span>
+                    <span class="card-subtitle">全局决策控制</span>
+                </div>
+                <div class="threshold-governance-strip" id="threshold-governance-strip">
+                    <div>
+                        <strong>阈值治理已接入</strong>
+                        <span id="threshold-governance-strip-text">正在读取手动/自动/废弃阈值说明...</span>
+                    </div>
+                    <div class="threshold-governance-strip-metrics">
+                        <span id="threshold-manual-count">手动 --</span>
+                        <span id="threshold-auto-count">自动 --</span>
+                        <span id="threshold-hard-count">硬上限 --</span>
+                        <span id="threshold-removed-count">废弃 --</span>
+                    </div>
+                </div>
+                <div style="display:grid;grid-template-columns:1fr 1fr;gap:16px;">
+                    <div class="settings-panel">
+                        <div class="settings-panel-title">决策间隔</div>
+                        <div class="form-group">
+                            <label class="form-label">间隔秒数（10-3600）</label>
+                            <input type="number" class="form-input" id="cfg-decision-interval" min="10" max="3600" step="5" placeholder="60">
+                        </div>
+                        <div style="font-size:10px;color:var(--text-muted);margin-top:-6px;">AI 每隔多少秒扫描一次市场并做出决策</div>
+                    </div>
+                    <div class="settings-panel">
+                        <div class="settings-panel-title">本地量化 AI 工具</div>
+                        <div class="form-group" style="display:flex;align-items:center;justify-content:space-between;gap:12px;">
+                            <div>
+                                <label class="form-label" style="margin-bottom:2px;">盈利/时序/情绪辅助</label>
+                                <div style="font-size:10px;color:var(--text-muted);line-height:1.5;">作为 AI 决策证据，不会直接下单；服务异常时自动跳过</div>
+                            </div>
+                            <label class="toggle" title="开启本地量化 AI 工具">
+                                <input type="checkbox" id="cfg-local-ai-tools-enabled">
+                                <span class="toggle-slider"></span>
+                            </label>
+                        </div>
+                        <div class="form-group">
+                            <label class="form-label">工具服务地址</label>
+                            <input type="text" class="form-input" id="cfg-local-ai-tools-api-base" placeholder="例如：http://127.0.0.1:8001 或你的服务器地址">
+                        </div>
+                        <div class="form-group" style="margin-top:10px;">
+                            <label class="form-label">单项超时秒数</label>
+                            <input type="number" class="form-input" id="cfg-local-ai-tools-timeout" min="0.2" max="15" step="0.1" placeholder="8.0">
+                        </div>
+                        <div style="display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:10px;margin-top:10px;">
+                            <div class="form-group">
+                                <label class="form-label">熔断失败次数</label>
+                                <input type="number" class="form-input" id="cfg-local-ai-tools-breaker-failures" min="1" max="20" step="1" placeholder="3">
+                            </div>
+                            <div class="form-group">
+                                <label class="form-label">熔断冷却秒数</label>
+                                <input type="number" class="form-input" id="cfg-local-ai-tools-breaker-cooldown" min="5" max="3600" step="5" placeholder="45">
+                            </div>
+                        </div>
+                    </div>
+                </div>
+                <div style="padding:8px 12px;border-top:1px solid var(--border);display:flex;align-items:center;gap:12px;">
+                    <button class="btn btn-accent btn-sm" onclick="saveTradingParams()">保存参数</button>
+                    <span style="font-size:11px;color:var(--text-muted);">修改后立即生效，无需重启</span>
+                </div>
+                <div class="threshold-governance-card" id="threshold-governance-card">
+                    <div class="threshold-governance-head">
+                        <div>
+                            <div class="settings-panel-title">阈值治理与手动配置说明</div>
+                            <div class="threshold-governance-summary" id="threshold-governance-summary">
+                                正在读取阈值治理规则...
+                            </div>
+                        </div>
+                    </div>
+                    <div class="threshold-governance-grid">
+                        <div class="threshold-governance-group">
+                            <div class="threshold-governance-title">本页可手动配置</div>
+                            <div id="threshold-manual-editable" class="threshold-governance-list"></div>
+                        </div>
+                        <div class="threshold-governance-group">
+                            <div class="threshold-governance-title">服务超时与熔断</div>
+                            <div id="threshold-service-controls" class="threshold-governance-list"></div>
+                        </div>
+                        <div class="threshold-governance-group">
+                            <div class="threshold-governance-title">自动调度，不手动改</div>
+                            <div id="threshold-auto-tunable" class="threshold-governance-list"></div>
+                        </div>
+                        <div class="threshold-governance-group">
+                            <div class="threshold-governance-title">必须手动确认的硬上限</div>
+                            <div id="threshold-manual-hard-guards" class="threshold-governance-list"></div>
+                        </div>
+                        <div class="threshold-governance-group threshold-governance-group-wide">
+                            <div class="threshold-governance-title">已删除或废弃的假阈值</div>
+                            <div id="threshold-removed-deprecated" class="threshold-governance-list compact"></div>
+                        </div>
+                    </div>
+                </div>
+            </div>
+            </section>
+
+            <!-- AI Model Config (fixed expert slots) -->
+            <section class="settings-section" data-settings-section="models">
+            <div class="card">
+                <div class="card-header">
+                    <span class="card-title">AI 专家模型配置</span>
+                    <span class="card-subtitle">本地实时推理与云端低频复核分开配置</span>
+                </div>
+                <div class="settings-panel" style="margin:0 12px 12px;">
+                    <div class="settings-panel-title">云端低频高风险复核</div>
+                    <div class="form-group" style="display:flex;align-items:center;justify-content:space-between;gap:12px;">
+                        <div>
+                            <label class="form-label" style="margin-bottom:2px;">仅在重大冲突时复核</label>
+                            <div style="font-size:10px;color:var(--text-muted);line-height:1.5;">不参与常规扫描；配置不完整、超时或失败时，高风险新开仓保持 fail-closed</div>
+                        </div>
+                        <label class="toggle" title="开启云端高风险复核">
+                            <input type="checkbox" id="cfg-high-risk-review-enabled">
+                            <span class="toggle-slider"></span>
+                        </label>
+                    </div>
+                    <div class="settings-form-grid">
+                        <div class="form-group">
+                            <label class="form-label">HTTPS API Base</label>
+                            <input type="text" class="form-input" id="cfg-high-risk-review-api-base" placeholder="https://provider.example/v1">
+                        </div>
+                        <div class="form-group">
+                            <label class="form-label">API Key</label>
+                            <input type="password" class="form-input" id="cfg-high-risk-review-api-key" placeholder="线上模型密钥，留空不变">
+                        </div>
+                        <div class="form-group">
+                            <label class="form-label">模型 ID</label>
+                            <input type="text" class="form-input" id="cfg-high-risk-review-model" placeholder="固定模型 ID">
+                        </div>
+                        <div class="form-group">
+                            <label class="form-label">Revision（可选）</label>
+                            <input type="text" class="form-input" id="cfg-high-risk-review-model-revision" placeholder="供应商未提供时留空">
+                        </div>
+                        <div class="form-group">
+                            <label class="form-label">超时秒数</label>
+                            <input type="number" class="form-input" id="cfg-high-risk-review-timeout" min="5" max="120" step="1" placeholder="30">
+                        </div>
+                        <div class="form-group">
+                            <label class="form-label">最大输出 Token</label>
+                            <input type="number" class="form-input" id="cfg-high-risk-review-max-tokens" min="160" max="600" step="20" placeholder="480">
+                        </div>
+                        <div class="form-group">
+                            <label class="form-label">熔断失败次数</label>
+                            <input type="number" class="form-input" id="cfg-high-risk-review-breaker-failures" min="1" max="20" step="1" placeholder="2">
+                        </div>
+                        <div class="form-group">
+                            <label class="form-label">熔断冷却秒数</label>
+                            <input type="number" class="form-input" id="cfg-high-risk-review-breaker-cooldown" min="5" max="3600" step="5" placeholder="120">
+                        </div>
+                    </div>
+                    <div class="settings-actions">
+                        <button type="button" class="btn btn-accent btn-sm" id="cloud-reviewer-save-btn" onclick="saveHighRiskReviewerSettings()">保存云端配置</button>
+                        <button type="button" class="btn btn-outline btn-sm" id="cloud-reviewer-test-btn" onclick="testHighRiskReviewer()">测试云端连接</button>
+                        <span id="cloud-reviewer-test-status" class="settings-inline-status">尚未测试</span>
+                    </div>
+                </div>
+                <div id="ai-model-route-summary" class="settings-readonly-note" style="margin:0 12px 10px;">
+                    本地实时专家统一走本地 Qwen3.8-27B；低频云端能力单独列出：高风险开仓复核可走云端，重大分歧会诊当前本地回退，新闻/事件复核只进入采集与训练，不直接下单。
+                </div>
+                <div id="ai-cloud-route-matrix" class="settings-readonly-note" style="margin:0 12px 10px;"></div>
+                <div class="table-wrap">
+                    <table class="model-table">
+                        <thead>
+                            <tr>
+                                <th>专家</th>
+                                <th>职责</th>
+                                <th>API Base</th>
+                                <th>Model</th>
+                                <th>路由</th>
+                                <th>Key</th>
+                                <th>操作</th>
+                            </tr>
+                        </thead>
+                        <tbody id="model-config-tbody">
+                            <tr><td colspan="7" style="color:var(--text-muted);text-align:center;padding:24px;">加载中...</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+                <div id="okx-balance-info" style="font-size:11px;color:var(--text-muted);padding:8px 12px;border-top:1px solid var(--border);"></div>
+            </div>
+            </section>
+
+            <section class="settings-section" data-settings-section="external-events">
+            <div class="card settings-data-collection-card">
+                <div class="card-header">
+                    <div>
+                        <span class="card-title">外部事件采集设置</span>
+                        <span class="card-subtitle">Scrapling 可选增强源；只写入训练/情绪样本，不直接触发下单；默认关闭</span>
+                    </div>
+                    <div class="settings-actions compact">
+                        <button class="btn btn-sm" onclick="applyRecommendedDataCollectionSources()">填入推荐源</button>
+                        <button class="btn btn-sm btn-accent" onclick="saveDataCollectionSettings()">保存设置</button>
+                    </div>
+                </div>
+                <div class="data-collection-settings settings-embedded">
+                    <label class="data-collection-toggle">
+                        <input type="checkbox" id="data-external-enabled" data-data-collection-setting>
+                        <span>
+                            <strong>启用 Scrapling 外部事件采集</strong>
+                            <em id="data-external-runtime-note">未读取运行状态</em>
+                        </span>
+                    </label>
+                    <div class="settings-form-grid">
+                        <label class="form-group">
+                            <span>采集间隔（秒）</span>
+                            <input type="number" class="form-input" id="data-external-interval" min="60" max="86400" step="60" data-data-collection-setting>
+                        </label>
+                        <label class="form-group">
+                            <span>单源超时（秒）</span>
+                            <input type="number" class="form-input" id="data-external-timeout" min="1" max="30" step="0.5" data-data-collection-setting>
+                        </label>
+                        <label class="form-group">
+                            <span>每轮最多源数量</span>
+                            <input type="number" class="form-input" id="data-external-max-sources" min="1" max="32" step="1" data-data-collection-setting>
+                        </label>
+                        <label class="form-group">
+                            <span>每源最多条数</span>
+                            <input type="number" class="form-input" id="data-external-max-items" min="1" max="50" step="1" data-data-collection-setting>
+                        </label>
+                    </div>
+                    <div class="data-channel-config">
+                        <div class="settings-panel-title">付费 API 通道</div>
+                        <div class="settings-form-grid">
+                            <label class="form-group">
+                                <span>CryptoPanic API Key</span>
+                                <input type="password" class="form-input" id="data-cryptopanic-api-key" autocomplete="new-password" spellcheck="false" placeholder="留空表示不修改" data-data-collection-setting>
+                            </label>
+                            <label class="form-group">
+                                <span>CoinMarketCal API Key</span>
+                                <input type="password" class="form-input" id="data-coinmarketcal-api-key" autocomplete="new-password" spellcheck="false" placeholder="留空表示不修改" data-data-collection-setting>
+                            </label>
+                            <label class="form-group">
+                                <span>NewsAPI Key</span>
+                                <input type="password" class="form-input" id="data-newsapi-api-key" autocomplete="new-password" spellcheck="false" placeholder="留空表示不修改" data-data-collection-setting>
+                            </label>
+                        </div>
+                        <div class="settings-readonly-note">密钥会写入加密运行时配置；未填写时保持原配置，不会在页面展示明文。</div>
+                    </div>
+                    <div class="form-group">
+                        <div class="data-source-manager-head">
+                            <span>Scrapling 采集源管理（HTTPS 公网白名单）</span>
+                            <button class="btn btn-sm" type="button" onclick="addDataCollectionSource()">新增源</button>
+                        </div>
+                        <div class="data-source-manager" id="data-external-source-list"></div>
+                        <div class="settings-readonly-note">每个源只允许 HTTPS 公网页面；内网、localhost、带账号密码的 URL 会被后端拒绝。点击“填入推荐源”会同步保存推荐源和每轮源数量。</div>
+                    </div>
+                    <div class="settings-inline-status" id="data-collection-save-status"></div>
+                </div>
+            </div>
+            </section>
+
+
+                                    <section class="settings-section" data-settings-section="vector-memory">
+            <div class="card settings-data-collection-card">
+                <div class="card-header">
+                    <div>
+                        <span class="card-title">向量记忆设置</span>
+                        <span class="card-subtitle">三期新样本向量索引；旧索引必须清空后再由新 paper/新采集数据重建</span>
+                    </div>
+                    <div class="settings-actions compact">
+                        <button class="btn btn-sm" type="button" onclick="refreshVectorMemoryStatus()">刷新状态</button>
+                        <button class="btn btn-sm" type="button" onclick="clearVectorMemoryIndex()">清空旧索引</button>
+                        <button class="btn btn-sm" type="button" onclick="reindexVectorMemory()">立即刷新索引</button>
+                        <button class="btn btn-sm btn-accent" type="button" onclick="saveVectorMemorySettings()">保存设置</button>
+                    </div>
+                </div>
+                <div class="data-collection-settings settings-embedded">
+                    <label class="data-collection-toggle">
+                        <input type="checkbox" id="vector-memory-enabled">
+                        <span>
+                            <strong>启用三期相似样本记忆</strong>
+                            <em id="vector-memory-runtime-note">未读取运行状态</em>
+                        </span>
+                    </label>
+                    <div class="settings-form-grid">
+                        <label class="form-group">
+                            <span>后端</span>
+                            <select class="form-input" id="vector-memory-backend">
+                                <option value="auto">自动（安全 JSONL）</option>
+                                <option value="jsonl">JSONL</option>
+                            </select>
+                        </label>
+                        <label class="form-group">
+                            <span>最低相似度</span>
+                            <input type="number" class="form-input" id="vector-memory-min-score" min="0" max="1" step="0.01">
+                        </label>
+                    </div>
+                    <div class="data-quality-grid">
+                        <div class="data-quality-panel">
+                            <strong>索引状态</strong>
+                            <div id="vector-memory-status-panel" class="data-source-list"><div class="analysis-empty compact">未读取状态</div></div>
+                        </div>
+                        <div class="data-quality-panel">
+                            <strong>测试检索</strong>
+                            <div class="form-group">
+                                <input type="text" class="form-input" id="vector-memory-query" placeholder="例如：AI16Z 同方向亏损后复开">
+                            </div>
+                            <div style="display:flex;gap:8px;align-items:center;margin-bottom:8px;">
+                                <button class="btn btn-sm" type="button" onclick="searchVectorMemory()">检索</button>
+                                <span class="settings-inline-status" id="vector-memory-search-status"></span>
+                            </div>
+                            <div id="vector-memory-search-results" class="data-source-list"><div class="analysis-empty compact">输入关键词后可查看三期新索引样本</div></div>
+                        </div>
+                    </div>
+                    <div class="settings-inline-status" id="vector-memory-save-status"></div>
+                </div>
+            </div>
+            </section>
+
+            <!-- Dashboard Account Management -->
+            <section class="settings-section" data-settings-section="security">
+            <div class="card">
+                <div class="card-header">
+                    <span class="card-title">平台账号安全</span>
+                    <span class="card-subtitle">会员列表 / 登录权限</span>
+                </div>
+                <div class="dashboard-users-block">
+                    <div class="dashboard-users-head">
+                        <div>
+                            <div class="settings-panel-title">会员列表</div>
+                            <div class="dashboard-users-subtitle">管理可登录平台的账号，当前账号不能删除</div>
+                        </div>
+                        <button class="btn btn-accent btn-sm" type="button" data-dashboard-user-action="create">新增会员</button>
+                    </div>
+                    <div class="table-wrap dashboard-users-table-wrap">
+                        <table class="model-table">
+                            <thead><tr><th>用户名</th><th>邮箱</th><th>状态</th><th>最近登录</th><th>操作</th></tr></thead>
+                            <tbody id="dashboard-users-tbody"><tr><td colspan="5" style="color:var(--text-muted);text-align:center;padding:18px;">加载中...</td></tr></tbody>
+                        </table>
+                    </div>
+                    <div id="dashboard-users-status" class="settings-inline-status"></div>
+                </div>
+            </div>
+            </section>
+                </div>
+            </div>
+        </div>
+
+        <!-- Modal: Add/Edit Dashboard User -->
+        <div class="modal-overlay" id="dashboard-user-modal-overlay" style="display:none;">
+            <div class="modal">
+                <div class="modal-header">
+                    <span id="dashboard-user-modal-title">新增会员</span>
+                    <button class="modal-close" type="button" data-dashboard-user-action="close-modal">&times;</button>
+                </div>
+                <div class="modal-body">
+                    <input type="hidden" id="dashboard-user-modal-mode" value="create">
+                    <input type="hidden" id="dashboard-user-original-username" value="">
+                    <div class="settings-form-grid">
+                        <div class="form-group">
+                            <label class="form-label" for="dashboard-user-username">用户名</label>
+                            <input type="text" class="form-input" id="dashboard-user-username" autocomplete="off" placeholder="3-40 位字母/数字/符号">
+                        </div>
+                        <div class="form-group">
+                            <label class="form-label" for="dashboard-user-email">邮箱（可选）</label>
+                            <input type="email" class="form-input" id="dashboard-user-email" autocomplete="off" placeholder="name@example.com">
+                        </div>
+                    </div>
+                    <div class="form-group">
+                        <label class="form-label" for="dashboard-user-password">密码</label>
+                        <input type="password" class="form-input" id="dashboard-user-password" autocomplete="new-password" placeholder="新增时必填，修改时留空表示不改密码">
+                    </div>
+                    <div class="form-group dashboard-user-active-row">
+                        <label class="toggle" title="是否允许该会员登录平台">
+                            <input type="checkbox" id="dashboard-user-active" checked>
+                            <span class="toggle-slider"></span>
+                        </label>
+                        <span>启用该会员</span>
+                    </div>
+                    <div id="dashboard-user-modal-status" class="settings-inline-status"></div>
+                </div>
+                <div class="modal-footer">
+                    <button class="btn btn-sm" type="button" data-dashboard-user-action="close-modal">取消</button>
+                    <button class="btn btn-accent btn-sm" type="button" data-dashboard-user-action="save-modal" id="dashboard-user-save-btn">保存</button>
+                </div>
+            </div>
+        </div>
+
+        <!-- Modal: Add/Edit AI Model -->
+        <div class="modal-overlay" id="model-modal-overlay" style="display:none;">
+            <div class="modal">
+                <div class="modal-header">
+                    <span id="model-modal-title">添加 AI 模型</span>
+                    <button class="modal-close" type="button" data-modal-action="close-model">&times;</button>
+                </div>
+                <div class="modal-body">
+                    <input type="hidden" id="model-edit-orig-name">
+                    <div class="form-group">
+                        <label class="form-label">专家槽位</label>
+                        <input type="text" class="form-input" id="model-cfg-name" readonly>
+                    </div>
+                    <div class="form-group">
+                        <label class="form-label">接口地址</label>
+                        <input type="text" class="form-input" id="model-cfg-api-base" placeholder="https://api.openai.com/v1">
+                    </div>
+                    <div class="form-group">
+                        <label class="form-label">密钥</label>
+                        <input type="password" class="form-input" id="model-cfg-api-key" placeholder="sk-...">
+                    </div>
+                    <div class="form-group">
+                        <label class="form-label">模型名称</label>
+                        <input type="text" class="form-input" id="model-cfg-model" placeholder="gpt-4">
+                    </div>
+                </div>
+                <div class="modal-footer">
+                    <button class="btn btn-sm" type="button" data-modal-action="close-model">取消</button>
+                    <button class="btn btn-accent btn-sm" type="button" data-modal-action="save-model" id="model-save-btn">保存</button>
+                </div>
+            </div>
+        </div>
+
+    </main>
+</div>
+
+<script src="/static/js/ws_client.js?v=20260523c"></script>
+<script src="/static/js/charts.js?v=20261114-pnl-dates"></script>
+<script src="/static/js/dashboard.js?v=20261029-model-permission-v3&cache-bust=20260919-daily-pnl-accounting-v1&quality-contract-v6&opening-funnel-copy-v1&daily-pnl-split-v2&memory-funnel-visibility-v1&execution-position-state=20261014&pnl-ledger=20261016&audit-copy=20261114&page-refresh=20261115&history-read=20261116&execution-outcomes=20261118&analysis-rule-exit=20261119&okx-snapshot=20261122"></script>
+    <script src="/static/js/strategy_learning_view.js?v=20260714-runtime-prior-clarity"></script>
+</body>
+</html>
+
