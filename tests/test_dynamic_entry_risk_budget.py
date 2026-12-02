@@ -615,7 +615,10 @@ def test_size_aware_profit_solver_reduces_even_when_full_size_is_positive() -> N
     )
 
 
-def test_training_size_solver_selects_smaller_size_that_clears_order_economics() -> None:
+def test_training_size_solver_only_requires_the_absolute_review_floor() -> None:
+    # The profit-to-stress ratio is size invariant (expected_net / stress),
+    # so a weak-but-positive signal would be rejected at every size.  Only the
+    # absolute review floor constrains the selected size.
     snapshot = _size_aware_book_snapshot(5_000.0)
     original_cost = execution_cost_estimate(snapshot).to_dict()
     gross_expected = 0.55
@@ -632,14 +635,39 @@ def test_training_size_solver_selects_smaller_size_that_clears_order_economics()
         require_positive_lcb=False,
         stressed_loss_fraction=0.04,
         minimum_expected_profit_usdt=PAPER_TRAINING_MIN_EXPECTED_PROFIT_USDT,
-        minimum_expected_profit_to_stress=PAPER_TRAINING_MIN_EXPECTED_PROFIT_TO_STRESS,
     )
 
     assert solved["production_eligible"] is True
     assert solved["training_economics_passed"] is True
-    assert solved["selected_notional_usdt"] == pytest.approx(500.0)
-    assert solved["expected_net_profit_usdt"] == pytest.approx(2.25, abs=1e-6)
-    assert solved["minimum_expected_profit_usdt"] == pytest.approx(2.0, abs=1e-6)
+    # Without the size-invariant ratio the profit-maximizing full size is
+    # selected; the old ratio gate forced it down to 500.
+    assert solved["selected_notional_usdt"] == pytest.approx(5000.0)
+    assert solved["expected_net_profit_usdt"] == pytest.approx(4.95, abs=1e-6)
+    assert solved["minimum_expected_profit_usdt"] == pytest.approx(0.10, abs=1e-6)
+    assert solved["minimum_expected_profit_to_stress"] == 0.0
+
+
+def test_weak_training_signal_is_not_rejected_by_size_invariant_stress_ratio() -> None:
+    # Live-shaped case: expected 0.15% against a 3.5% stress fraction.  The
+    # old ratio gate needed expected >= 10% of stress and could never pass.
+    snapshot = _size_aware_book_snapshot(5_000.0)
+    original_cost = execution_cost_estimate(snapshot).to_dict()
+    solved = solve_size_aware_positive_expected_net(
+        feature_snapshot=snapshot,
+        side="long",
+        maximum_notional_usdt=5_000.0,
+        minimum_notional_usdt=100.0,
+        contract_step_notional_usdt=100.0,
+        expected_net_return_pct=0.15,
+        return_lcb_pct=-2.0,
+        execution_cost=original_cost,
+        require_positive_lcb=False,
+        stressed_loss_fraction=0.035,
+        minimum_expected_profit_usdt=PAPER_TRAINING_MIN_EXPECTED_PROFIT_USDT,
+    )
+    assert solved["production_eligible"] is True
+    assert solved["return_lcb_pct"] < 0.0
+    assert solved["expected_net_profit_usdt"] + 1e-8 >= PAPER_TRAINING_MIN_EXPECTED_PROFIT_USDT
 
 
 def test_size_aware_profit_solver_never_rounds_up_past_risk_budget() -> None:

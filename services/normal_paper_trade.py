@@ -132,17 +132,26 @@ def normal_paper_entry_return_ready(expected_net: Any, downside_return: Any) -> 
 def paper_training_order_economics(
     notional: float, expected_net_return_pct: float, stressed_loss_fraction: float,
 ) -> dict[str, Any]:
-    """Require training orders to justify an additional position to review."""
+    """Require training orders to justify an additional position to review.
+
+    The absolute floor keeps an order worth reviewing at all.  The
+    profit-to-stress ratio is size invariant (expected_net_return_pct /
+    stressed_loss_fraction), so requiring it here rejects a whole signal
+    class regardless of size and starves the training channel of every
+    sample; it is reported for audit but does not gate the order.
+    """
 
     expected_profit = notional * expected_net_return_pct / 100.0
     stressed_loss = notional * stressed_loss_fraction
-    minimum_profit = max(
-        PAPER_TRAINING_MIN_EXPECTED_PROFIT_USDT,
-        stressed_loss * PAPER_TRAINING_MIN_EXPECTED_PROFIT_TO_STRESS,
-    )
+    stress_ratio_profit = stressed_loss * PAPER_TRAINING_MIN_EXPECTED_PROFIT_TO_STRESS
+    minimum_profit = PAPER_TRAINING_MIN_EXPECTED_PROFIT_USDT
     return {
         "expected_profit_usdt": round(expected_profit, 8),
         "minimum_expected_profit_usdt": round(minimum_profit, 8),
+        "stress_ratio_reference_profit_usdt": round(stress_ratio_profit, 8),
+        "expected_profit_to_stress": (
+            round(expected_profit / stressed_loss, 8) if stressed_loss > 0.0 else None
+        ),
         "stressed_loss_usdt": round(stressed_loss, 8),
         "passed": isfinite(expected_profit)
         and isfinite(stressed_loss)

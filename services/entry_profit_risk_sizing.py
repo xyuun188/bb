@@ -2449,18 +2449,18 @@ class EntryProfitRiskSizingPolicy:
             # slippage floor. Reuse it while repricing size so its delta is
             # applied once, not once in scoring and again in sizing.
             execution_slippage_floor_pct=execution_slippage_floor_pct,
-            # Training entries must be selected at a size whose expected
-            # profit clears the same pressure-loss economics checked again
-            # by the execution contract. Otherwise the profit-maximizing
-            # full size can incorrectly hide a smaller valid size.
+            # The execution contract re-checks the absolute review floor on the
+            # final size. Requiring a size-invariant profit-to-stress ratio here
+            # would reject every size for a weak-but-positive signal, so only
+            # the absolute floor is solved against.
             stressed_loss_fraction=stress_fraction if training_mode else 0.0,
+            # The profit-to-stress ratio (expected_net / stress_fraction) is
+            # size invariant: enforcing it here rejects a whole signal class
+            # at every size and starves the training channel of all samples.
+            # Only the absolute review floor constrains the selected size; the
+            # ratio stays recorded by paper_training_order_economics for audit.
             minimum_expected_profit_usdt=(
                 PAPER_TRAINING_MIN_EXPECTED_PROFIT_USDT
-                if training_mode
-                else 0.0
-            ),
-            minimum_expected_profit_to_stress=(
-                PAPER_TRAINING_MIN_EXPECTED_PROFIT_TO_STRESS
                 if training_mode
                 else 0.0
             ),
