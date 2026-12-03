@@ -335,9 +335,9 @@ async def test_verified_stop_slippage_reduces_size_without_widening_stop(
 
 
 @pytest.mark.asyncio
-async def test_bounded_training_uses_one_tenth_of_the_ordinary_risk_budget() -> None:
+async def test_bounded_training_uses_one_fifth_of_the_ordinary_risk_budget() -> None:
     # A training entry samples a weak edge. It keeps the ordinary stop and
-    # leverage policy but risks a tenth of the budget so one training stop
+    # leverage policy but risks a fifth of the budget so one training stop
     # cannot outweigh the sampled fee-after mean.
     ordinary = _decision()
     training = deepcopy(ordinary)
@@ -354,7 +354,7 @@ async def test_bounded_training_uses_one_tenth_of_the_ordinary_risk_budget() -> 
     assert training_sizing["single_trade_risk_fraction_cap"] == pytest.approx(
         PAPER_TRAINING_SINGLE_TRADE_RISK_FRACTION
     )
-    assert training_sizing["risk_budget_usdt"] == pytest.approx(0.5)
+    assert training_sizing["risk_budget_usdt"] == pytest.approx(1.0)
     assert (
         training_sizing["risk_limited_target_notional_usdt"]
         < ordinary_sizing["risk_limited_target_notional_usdt"]
@@ -1098,7 +1098,7 @@ async def test_training_entry_uses_its_own_bounded_risk_budget() -> None:
     assert sizing["single_trade_risk_fraction_cap"] == pytest.approx(
         PAPER_TRAINING_SINGLE_TRADE_RISK_FRACTION
     )
-    assert sizing["risk_budget_usdt"] == pytest.approx(0.5)
+    assert sizing["risk_budget_usdt"] == pytest.approx(1.0)
     assert sizing["portfolio_risk_limit_applied"] is False
     assert "portfolio_risk_budget_usdt" not in sizing
     assert "remaining_training_portfolio_risk_budget_usdt" not in sizing
@@ -1127,7 +1127,7 @@ async def test_training_exposure_is_diagnostic_without_micro_portfolio_veto(life
     )
     sizing = decision.raw_response["profit_risk_sizing"]
     assert sizing["current_portfolio_stressed_loss_usdt"] == pytest.approx(2.0)
-    assert sizing["risk_budget_usdt"] == pytest.approx(0.5)
+    assert sizing["risk_budget_usdt"] == pytest.approx(1.0)
     assert sizing["portfolio_risk_limit_applied"] is False
     assert sizing["production_eligible"] is True
     assert sizing["final_notional_usdt"] > 0.0
@@ -1441,7 +1441,7 @@ async def test_paper_training_uses_solved_return_for_execution_permission(
         assert sizing["expected_net_return_pct"] > 0.0
         assert solution["selected_notional_usdt"] >= sizing["minimum_order_notional_usdt"]
         assert sizing["final_notional_usdt"] >= sizing["minimum_order_notional_usdt"]
-        assert sizing["risk_budget_usdt"] == pytest.approx(0.5)
+        assert sizing["risk_budget_usdt"] == pytest.approx(1.0)
     else:
         assert sizing["expected_net_return_pct"] <= 0.0
         assert sizing["final_notional_usdt"] == 0.0

@@ -74,9 +74,9 @@ NORMAL_PAPER_TRADE_NEW_ENTRY_SELECTION_REASONS = frozenset(
     {"strategy_edge_selected", "paper_training_entry"}
 )
 # A bounded training entry is a sampling order, not a validated edge.  It
-# shares the ordinary 0.5% cap as its ceiling, but uses a ten times smaller
+# shares the ordinary 0.5% cap as its ceiling, but uses a five times smaller
 # budget so one training stop cannot outweigh the sampled edge.
-PAPER_TRAINING_SINGLE_TRADE_RISK_FRACTION = 0.0005
+PAPER_TRAINING_SINGLE_TRADE_RISK_FRACTION = 0.001
 NORMAL_PAPER_TRADE_MAX_SINGLE_TRADE_RISK_FRACTION = 0.005
 # Persisted training fills retain these caps for settlement only.
 HISTORICAL_PAPER_TRAINING_SINGLE_TRADE_RISK_FRACTION = 0.0001
@@ -100,9 +100,9 @@ NORMAL_PAPER_TRADE_MIN_FILL_DRIFT_RESERVE_FRACTION = 0.0025
 # round) can still cover every open position in a single round.
 PAPER_TRAINING_REVIEW_GROUP_LIMIT = 12
 PAPER_TRAINING_MIN_EXPECTED_PROFIT_USDT = 0.10
-# Scaled with the training risk budget (0.05% vs the ordinary 0.5%) so the
+# Scaled with the training risk budget (0.1% vs the ordinary 0.5%) so the
 # absolute review floor keeps the same proportion of a training stop.
-PAPER_TRAINING_BOUNDED_MIN_EXPECTED_PROFIT_USDT = 0.02
+PAPER_TRAINING_BOUNDED_MIN_EXPECTED_PROFIT_USDT = 0.04
 PAPER_TRAINING_MIN_EXPECTED_PROFIT_TO_STRESS = 0.10
 
 

@@ -2305,7 +2305,7 @@ class EntryProfitRiskSizingPolicy:
             NORMAL_PAPER_TRADE_MAX_SINGLE_TRADE_RISK_FRACTION,
         )
         if training_mode:
-            # A bounded training entry samples the market with a ten times
+            # A bounded training entry samples the market with a five times
             # smaller budget than a validated edge. Its fee-after mean is a
             # fraction of an ordinary entry's, so one training stop must not
             # outweigh the whole sampled edge.

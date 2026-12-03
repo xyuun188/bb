@@ -58,9 +58,9 @@ def test_training_guard_uses_net_pnl_across_symbols_instead_of_majority_vote():
 
 def test_losses_under_another_training_risk_budget_do_not_block_the_current_budget():
     # Live shape: the short cohort lost under the former 0.5% budget while the
-    # channel now sizes training entries at 0.05%.  Those settlements are not
+    # channel now sizes training entries at 0.1%.  Those settlements are not
     # evidence about the entries the current budget produces.
-    old_cap, new_cap = 0.005, 0.0005
+    old_cap, new_cap = 0.005, 0.001
     rows = [_row(i, risk_fraction_cap=old_cap) for i in range(4)]
 
     old = _feedback(rows, risk_fraction_cap=old_cap)
