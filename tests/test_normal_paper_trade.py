@@ -8,6 +8,7 @@ from services.normal_paper_trade import (
     HISTORICAL_NORMAL_PAPER_TRADE_VERSIONS,
     NORMAL_PAPER_ORDER_IDENTITY_VERSION,
     NORMAL_PAPER_TRADE_MAX_SINGLE_TRADE_RISK_FRACTION,
+    PAPER_TRAINING_SINGLE_TRADE_RISK_FRACTION,
     NORMAL_PAPER_TRADE_VERSION,
     _contract_fingerprint_payload,
     _fingerprint,
@@ -592,7 +593,7 @@ def test_current_positive_edge_with_denied_historical_quality_is_training_only()
     assert contract["paper_training_only"] is True
     assert contract["production_permission"] is False
     assert contract["single_trade_risk_fraction_cap"] == (
-        NORMAL_PAPER_TRADE_MAX_SINGLE_TRADE_RISK_FRACTION
+        PAPER_TRAINING_SINGLE_TRADE_RISK_FRACTION
     )
     assert "portfolio_risk_fraction_cap" not in contract
     assert normal_paper_trade_contract_reasons(contract) == []

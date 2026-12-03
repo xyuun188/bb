@@ -30,8 +30,10 @@ from services.normal_paper_trade import (
     NORMAL_PAPER_TRADE_MAX_SINGLE_TRADE_RISK_FRACTION,
     NORMAL_PAPER_TRADE_MIN_FILL_DRIFT_RESERVE_FRACTION,
     NORMAL_PAPER_TRADE_SIZING_VERSION,
+    PAPER_TRAINING_BOUNDED_MIN_EXPECTED_PROFIT_USDT,
     PAPER_TRAINING_MIN_EXPECTED_PROFIT_TO_STRESS,
     PAPER_TRAINING_MIN_EXPECTED_PROFIT_USDT,
+    PAPER_TRAINING_SINGLE_TRADE_RISK_FRACTION,
     is_normal_paper_trade_decision,
     normal_paper_trade_contract_reasons,
     paper_training_order_economics,
@@ -1070,7 +1072,12 @@ def reconcile_profit_risk_sizing(
         sizing.get("paper_training_entry_mode") is True
         and source != "okx_confirmed_entry_fill"
     ):
-        training_economics = paper_training_order_economics(notional, expected_net, stress)
+        training_economics = paper_training_order_economics(
+            notional,
+            expected_net,
+            stress,
+            minimum_profit_usdt=PAPER_TRAINING_BOUNDED_MIN_EXPECTED_PROFIT_USDT,
+        )
         if not training_economics["passed"]:
             reasons.append("paper_training_order_value_below_minimum")
         # The conservative bound must be present so the stressed loss and
@@ -2297,9 +2304,17 @@ class EntryProfitRiskSizingPolicy:
             ),
             NORMAL_PAPER_TRADE_MAX_SINGLE_TRADE_RISK_FRACTION,
         )
+        if training_mode:
+            # A bounded training entry samples the market with a ten times
+            # smaller budget than a validated edge. Its fee-after mean is a
+            # fraction of an ordinary entry's, so one training stop must not
+            # outweigh the whole sampled edge.
+            single_trade_risk_fraction = min(
+                single_trade_risk_fraction,
+                PAPER_TRAINING_SINGLE_TRADE_RISK_FRACTION,
+            )
         single_trade_risk_budget = account_equity * single_trade_risk_fraction
-        # Training eligibility changes evidence requirements, not the paper
-        # account's risk budget. Downside uncertainty still increases stress.
+        # Downside uncertainty still increases stress for every entry.
         risk_budget = single_trade_risk_budget
         risk_limited_notional = risk_budget / stress_fraction if stress_fraction > 0 else 0.0
         risk_and_liquidity_ceiling = min(side_depth, risk_limited_notional)
@@ -2460,7 +2475,7 @@ class EntryProfitRiskSizingPolicy:
             # Only the absolute review floor constrains the selected size; the
             # ratio stays recorded by paper_training_order_economics for audit.
             minimum_expected_profit_usdt=(
-                PAPER_TRAINING_MIN_EXPECTED_PROFIT_USDT
+                PAPER_TRAINING_BOUNDED_MIN_EXPECTED_PROFIT_USDT
                 if training_mode
                 else 0.0
             ),
@@ -2660,7 +2675,12 @@ class EntryProfitRiskSizingPolicy:
             normalize_symbol=normalize_trading_symbol,
         ).paper_training_review_capacity(decision, open_positions)
         training_economics = (
-            paper_training_order_economics(final_notional, expected_net, stress_fraction)
+            paper_training_order_economics(
+                final_notional,
+                expected_net,
+                stress_fraction,
+                minimum_profit_usdt=PAPER_TRAINING_BOUNDED_MIN_EXPECTED_PROFIT_USDT,
+            )
             if training_mode else None
         )
         dynamic_take_profit = max(

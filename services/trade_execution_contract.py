@@ -22,6 +22,8 @@ from services.normal_paper_trade import (
     NORMAL_PAPER_TRADE_MAX_SINGLE_TRADE_RISK_FRACTION,
     NORMAL_PAPER_TRADE_MIN_FILL_DRIFT_RESERVE_FRACTION,
     NORMAL_PAPER_TRADE_SIZING_VERSION,
+    PAPER_TRAINING_BOUNDED_MIN_EXPECTED_PROFIT_USDT,
+    PAPER_TRAINING_SINGLE_TRADE_RISK_FRACTION,
     historical_normalized_contract_reasons,
     normal_paper_entry_contract_reasons,
     normal_paper_trade_observation_contract_reasons,
@@ -600,9 +602,9 @@ def trade_execution_policy() -> dict[str, Any]:
         "paper_training_entry_is_bounded_paper_only": True,
         "paper_training_entry_production_permission": False,
         "paper_training_entry_single_trade_risk_fraction": (
-            NORMAL_PAPER_TRADE_MAX_SINGLE_TRADE_RISK_FRACTION
+            PAPER_TRAINING_SINGLE_TRADE_RISK_FRACTION
         ),
-        "paper_training_entry_uses_normal_paper_risk_budget": True,
+        "paper_training_entry_uses_normal_paper_risk_budget": False,
         "paper_training_entry_portfolio_risk_limit_applied": False,
         "paper_training_entry_portfolio_risk_fraction": None,
         "paper_entry_requires_profit_factor": True,
@@ -1764,7 +1766,15 @@ def validate_normal_paper_entry_contract(
         if executed and not historical_sizing_settlement and sizing_return_lcb is None:
             reasons.append("normal_paper_size_aware_downside_return_missing")
         if not executed and not paper_training_order_economics(
-            final_notional, _safe_float(sizing.get("expected_net_return_pct")), stress,
+            final_notional,
+            _safe_float(sizing.get("expected_net_return_pct")),
+            stress,
+            # The review floor scales with the bounded training budget.
+            minimum_profit_usdt=(
+                PAPER_TRAINING_BOUNDED_MIN_EXPECTED_PROFIT_USDT
+                if historical_sizing_settlement is False
+                else None
+            ),
         )["passed"]:
             reasons.append("paper_training_order_value_below_minimum")
     if not (

@@ -73,6 +73,10 @@ NORMAL_PAPER_TRADE_SELECTION_REASONS = {
 NORMAL_PAPER_TRADE_NEW_ENTRY_SELECTION_REASONS = frozenset(
     {"strategy_edge_selected", "paper_training_entry"}
 )
+# A bounded training entry is a sampling order, not a validated edge.  It
+# shares the ordinary 0.5% cap as its ceiling, but uses a ten times smaller
+# budget so one training stop cannot outweigh the sampled edge.
+PAPER_TRAINING_SINGLE_TRADE_RISK_FRACTION = 0.0005
 NORMAL_PAPER_TRADE_MAX_SINGLE_TRADE_RISK_FRACTION = 0.005
 # Persisted training fills retain these caps for settlement only.
 HISTORICAL_PAPER_TRAINING_SINGLE_TRADE_RISK_FRACTION = 0.0001
@@ -94,6 +98,9 @@ NORMAL_PAPER_TRADE_MIN_FILL_DRIFT_RESERVE_FRACTION = 0.0025
 # Four rounds at the observed two slow reviews per round is the paper workload target.
 PAPER_TRAINING_REVIEW_GROUP_LIMIT = 8
 PAPER_TRAINING_MIN_EXPECTED_PROFIT_USDT = 0.10
+# Scaled with the training risk budget (0.05% vs the ordinary 0.5%) so the
+# absolute review floor keeps the same proportion of a training stop.
+PAPER_TRAINING_BOUNDED_MIN_EXPECTED_PROFIT_USDT = 0.02
 PAPER_TRAINING_MIN_EXPECTED_PROFIT_TO_STRESS = 0.10
 
 
@@ -130,7 +137,11 @@ def normal_paper_entry_return_ready(expected_net: Any, downside_return: Any) -> 
 
 
 def paper_training_order_economics(
-    notional: float, expected_net_return_pct: float, stressed_loss_fraction: float,
+    notional: float,
+    expected_net_return_pct: float,
+    stressed_loss_fraction: float,
+    *,
+    minimum_profit_usdt: float | None = None,
 ) -> dict[str, Any]:
     """Require training orders to justify an additional position to review.
 
@@ -144,7 +155,11 @@ def paper_training_order_economics(
     expected_profit = notional * expected_net_return_pct / 100.0
     stressed_loss = notional * stressed_loss_fraction
     stress_ratio_profit = stressed_loss * PAPER_TRAINING_MIN_EXPECTED_PROFIT_TO_STRESS
-    minimum_profit = PAPER_TRAINING_MIN_EXPECTED_PROFIT_USDT
+    minimum_profit = (
+        PAPER_TRAINING_MIN_EXPECTED_PROFIT_USDT
+        if minimum_profit_usdt is None
+        else max(float(minimum_profit_usdt), 0.0)
+    )
     return {
         "expected_profit_usdt": round(expected_profit, 8),
         "minimum_expected_profit_usdt": round(minimum_profit, 8),
@@ -936,7 +951,14 @@ def build_normal_paper_trade_contract(
         "loss_probability": loss_probability,
         "quant_evidence_families": list(support.get("quant_evidence_families") or []),
         "strong_expert_opposition": bool(support.get("strong_expert_opposition") is True),
-        "single_trade_risk_fraction_cap": NORMAL_PAPER_TRADE_MAX_SINGLE_TRADE_RISK_FRACTION,
+        "single_trade_risk_fraction_cap": (
+            PAPER_TRAINING_SINGLE_TRADE_RISK_FRACTION
+            if paper_training_only
+            else NORMAL_PAPER_TRADE_MAX_SINGLE_TRADE_RISK_FRACTION
+        ),
+        "paper_training_min_expected_profit_usdt": (
+            PAPER_TRAINING_BOUNDED_MIN_EXPECTED_PROFIT_USDT if paper_training_only else None
+        ),
         "leverage_policy": NORMAL_PAPER_TRADE_LEVERAGE_POLICY,
         "model_leverage_role": "upper_bound_when_explicit",
         "uses_shared_order_pipeline": True,
@@ -1358,10 +1380,20 @@ def _normal_strategy_trade_contract_reasons(
     if horizon <= 0.0 or not isclose(valid_for, horizon * 60.0, abs_tol=1e-8):
         reasons.append("normal_paper_trade_horizon_invalid")
     single_cap = _float(contract.get("single_trade_risk_fraction_cap"), 0.0) or 0.0
-    if not isclose(
-        single_cap,
-        NORMAL_PAPER_TRADE_MAX_SINGLE_TRADE_RISK_FRACTION,
-        abs_tol=1e-12,
+    # A bounded training entry carries its own smaller budget. Contracts
+    # persisted before that budget existed keep the ordinary cap and must
+    # stay settleable, so training mode accepts either cap.
+    allowed_single_caps = (
+        {
+            PAPER_TRAINING_SINGLE_TRADE_RISK_FRACTION,
+            NORMAL_PAPER_TRADE_MAX_SINGLE_TRADE_RISK_FRACTION,
+        }
+        if training_mode
+        else {NORMAL_PAPER_TRADE_MAX_SINGLE_TRADE_RISK_FRACTION}
+    )
+    if not any(
+        isclose(single_cap, allowed, rel_tol=1e-12, abs_tol=1e-12)
+        for allowed in allowed_single_caps
     ):
         reasons.append("normal_paper_trade_single_risk_cap_invalid")
     portfolio_cap = _float(contract.get("portfolio_risk_fraction_cap"), None)

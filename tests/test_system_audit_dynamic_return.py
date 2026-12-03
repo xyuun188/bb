@@ -130,10 +130,10 @@ def test_dashboard_policy_cannot_drift_from_execution_policy() -> None:
     assert canonical["paper_training_entry_requires_finite_downside_stress"] is True
     assert canonical["paper_training_entry_production_permission"] is False
     assert canonical["paper_training_entry_single_trade_risk_fraction"] == pytest.approx(
-        0.005
+        0.0005
     )
     assert canonical["paper_training_entry_portfolio_risk_fraction"] is None
-    assert canonical["paper_training_entry_uses_normal_paper_risk_budget"] is True
+    assert canonical["paper_training_entry_uses_normal_paper_risk_budget"] is False
     assert canonical["paper_training_entry_portfolio_risk_limit_applied"] is False
 
 
@@ -327,8 +327,8 @@ def _required_go_no_go_cards() -> list[dict[str, Any]]:
                     "paper_training_entry_allows_non_positive_fee_after_return": False,
                     "paper_training_entry_is_shadow_only": False,
                     "paper_training_entry_production_permission": False,
-                    "paper_training_entry_single_trade_risk_fraction": 0.005,
-                    "paper_training_entry_uses_normal_paper_risk_budget": True,
+                    "paper_training_entry_single_trade_risk_fraction": 0.0005,
+                    "paper_training_entry_uses_normal_paper_risk_budget": False,
                     "paper_training_entry_portfolio_risk_limit_applied": False,
                     "paper_training_entry_portfolio_risk_fraction": None,
                     "paper_entry_requires_profit_factor": True,
