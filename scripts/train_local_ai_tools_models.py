@@ -568,7 +568,7 @@ def _transport_sample(sample: dict[str, Any], *, kind: str) -> dict[str, Any]:
 def _build_training_transport_views(
     training_payload: dict[str, Any],
     *,
-    shadow_limit: int = _REMOTE_TRAINING_MAX_SHADOW_SAMPLES,
+    shadow_budget: int = _REMOTE_TRAINING_MAX_SHADOW_SAMPLES,
 ) -> tuple[dict[str, list[dict[str, Any]]], dict[str, Any]]:
     """Build bounded, audit-linked views for the remote training request."""
 
@@ -582,7 +582,7 @@ def _build_training_transport_views(
         "shadow": [
             _transport_sample(row, kind="shadow")
             for row in _evenly_spaced_rows(
-                source_rows["shadow"], shadow_limit
+                source_rows["shadow"], shadow_budget
             )
         ],
         "trade": [
@@ -627,7 +627,7 @@ def _build_training_transport_views(
         "source_sample_counts": {key: len(value) for key, value in source_rows.items()},
         "sent_sample_counts": {key: len(value) for key, value in selected.items()},
         "limits": {
-            "shadow_samples": shadow_limit,
+            "shadow_samples": shadow_budget,
             "trade_samples": _REMOTE_TRAINING_MAX_TRADE_SAMPLES,
             "sequence_samples": _REMOTE_TRAINING_MAX_SEQUENCE_SAMPLES,
             "sequence_length": _REMOTE_TRAINING_MAX_SEQUENCE_LENGTH,
@@ -1499,13 +1499,13 @@ async def _main() -> None:
             else await shadow_loader()
         )
         comparison_samples, comparison_report = await _load_comparison_shadow_view()
-        shadow_limit = _REMOTE_TRAINING_MAX_SHADOW_SAMPLES
+        shadow_budget = _REMOTE_TRAINING_MAX_SHADOW_SAMPLES
     else:
         shadow_samples = await _load_coverage_shadow_samples(coverage_cutoff)
         comparison_samples, comparison_report = await _load_comparison_shadow_view(
             coverage_cutoff=coverage_cutoff, frozen_at=frozen_at,
         )
-        shadow_limit = _COVERAGE_TRAINING_DAYS * _COVERAGE_SHADOW_SAMPLES_PER_DAY
+        shadow_budget = _COVERAGE_TRAINING_DAYS * _COVERAGE_SHADOW_SAMPLES_PER_DAY
     trade_loader = _load_trade_samples
     trade_samples = (
         await trade_loader(compact=True)
@@ -1526,7 +1526,7 @@ async def _main() -> None:
         text_sentiment_samples=text_sentiment_samples,
     )
     transport_views, training_transport_report = _build_training_transport_views(
-        training_payload, shadow_limit=shadow_limit,
+        training_payload, shadow_budget=shadow_budget,
     )
     training_transport_report["comparison_view"] = comparison_report
     training_transport_report["shadow_sampling"] = {
@@ -1548,7 +1548,7 @@ async def _main() -> None:
         )
         training_transport_report["shadow_sampling"].update({
             "policy": "bounded_daily_primary_horizon_coverage",
-            "candidate_limit": shadow_limit * _EXECUTABLE_SHADOW_CANDIDATE_MULTIPLIER,
+            "candidate_limit": shadow_budget * _EXECUTABLE_SHADOW_CANDIDATE_MULTIPLIER,
             "training_window_start": (coverage_cutoff - timedelta(days=_COVERAGE_TRAINING_DAYS)).isoformat(),
             "training_cutoff": coverage_cutoff.isoformat(),
             "comparison_frozen_at": frozen_at.isoformat(),
