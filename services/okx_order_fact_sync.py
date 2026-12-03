@@ -2057,23 +2057,32 @@ class OkxOrderFactSyncService:
                 skipped_old_count += 1
                 continue
             decision = (decisions_by_id or {}).get(int(getattr(order, "decision_id", 0) or 0))
-            exchange_ids = _order_exchange_ids_with_completed_submit(order, decision)
-            fill = next(
-                (
-                    fills_by_order_id[exchange_id]
-                    for exchange_id in exchange_ids
-                    if exchange_id in fills_by_order_id
-                ),
-                None,
-            )
-            order_row = next(
-                (
-                    order_rows_by_id[exchange_id]
-                    for exchange_id in exchange_ids
-                    if exchange_id in order_rows_by_id
-                ),
-                None,
-            )
+            # The order's own exchange id is authoritative. A completed-submit
+            # receipt may carry the id of a different order of the same
+            # decision (an OKX-triggered close shares the entry decision), so
+            # each candidate id must bind its own fill and order row together;
+            # mixing a fill from one id with a row from another falsely reports
+            # a confirmed fill as unverified and pauses every new entry.
+            ordered_exchange_ids = [
+                exchange_id
+                for exchange_id in (
+                    *_split_exchange_order_ids(order.exchange_order_id),
+                    *_sorted_exchange_ids(
+                        _decision_completed_submit_exchange_order_ids(decision)
+                    ),
+                )
+                if exchange_id
+            ]
+            exchange_ids = set(ordered_exchange_ids)
+            fill = None
+            order_row = None
+            for candidate_id in dict.fromkeys(ordered_exchange_ids):
+                candidate_fill = fills_by_order_id.get(candidate_id)
+                candidate_row = order_rows_by_id.get(candidate_id)
+                if candidate_fill is not None or candidate_row is not None:
+                    fill = candidate_fill
+                    order_row = candidate_row
+                    break
             if fill is not None and not _fill_can_replace_order_fact(order, fill, order_row):
                 if _stored_fill_matches_order_history(order, order_row, fill):
                     # A bounded pull cannot invalidate the same trade rows in
@@ -3550,6 +3559,10 @@ def _decision_completed_submit_exchange_order_ids(
         if exchange_order_id:
             result.add(exchange_order_id)
     return result
+
+
+def _sorted_exchange_ids(value: set[str]) -> list[str]:
+    return sorted(exchange_id for exchange_id in value if exchange_id)
 
 
 def _order_exchange_ids_with_completed_submit(

@@ -1824,6 +1824,72 @@ def test_priority_partial_fill_preserves_only_exact_stored_complete_execution(
     ]
 
 
+def test_shared_decision_receipt_id_cannot_pair_this_order_with_another_orders_row() -> None:
+    # An OKX-triggered close shares the entry decision, so its completed-submit
+    # receipt names the entry order whose order-history row carries the entry's
+    # filled size. Pairing this order's own bounded partial pull with that
+    # foreign row reported an exchange-confirmed fill as unverified and paused
+    # every new entry.
+    now = datetime.now(UTC)
+    own_id, receipt_id = "okx-close-own", "okx-entry-receipt"
+    rows = tuple(
+        {**_fill_row(now, order_id=own_id), "tradeId": f"trade-{index}",
+         "fillSz": "1", "fee": "-0.06"}
+        for index in range(2)
+    )
+    complete = OkxNativeFillGroup(
+        order_id=own_id, trade_ids=("trade-0", "trade-1"),
+        inst_id="BTC-USDT-SWAP", symbol="BTC/USDT", side="buy", pos_side="long",
+        contracts=2, avg_price=60000, fee_abs=0.12, fill_pnl=0,
+        timestamp_ms=now.timestamp() * 1000, timestamp=now, raw_count=2, rows=rows,
+    )
+    order = Order(
+        id=24080, exchange_order_id=own_id, side="buy", symbol="BTC/USDT",
+        quantity=0.02, price=60000, status="filled", created_at=now,
+        decision_id=973608,
+    )
+    OkxOrderFactSyncService._apply_fill_to_order(
+        order, complete, now=now, sync_status=OKX_SYNC_CONFIRMED,
+        contract_size=0.01, contract_size_source="okx_public_instruments",
+    )
+    partial = replace(
+        complete, contracts=1, trade_ids=("trade-0",), raw_count=1,
+        rows=(rows[0],), pagination_complete=False,
+    )
+    decision = AIDecision(
+        id=973608, model_name="ensemble_trader", symbol="BTC/USDT", action="short",
+        confidence=0.5, reasoning="test", is_paper=True,
+        raw_llm_response={
+            "decision_state_machine": {
+                "stages": [{
+                    "stage": "exchange_submit", "status": "passed",
+                    "data": {
+                        "has_execution_result": True, "status": "filled",
+                        "exchange_order_id": receipt_id,
+                    },
+                }],
+            },
+        },
+    )
+
+    result = OkxOrderFactSyncService(mode="paper")._apply_local_order_facts(
+        [order], fills=[partial], fills_by_order_id={own_id: partial},
+        order_rows_by_id={
+            receipt_id: {**_order_row(now, order_id=receipt_id), "accFillSz": "7.3"}
+        },
+        protection_execution_by_order_id={}, contract_sizes={"BTC-USDT-SWAP": 0.01},
+        decisions_by_id={973608: decision},
+        now=now, since=now - timedelta(days=1), authoritative_absence_order_ids=set(),
+    )
+
+    assert result[1] == 0
+    assert order.okx_sync_status == OKX_SYNC_CONFIRMED
+    assert order.okx_fill_contracts == pytest.approx(2)
+    assert order.okx_raw_fills["rows"] == [
+        order_fact_sync_module._authoritative_fill_row(row) for row in rows
+    ]
+
+
 def test_order_fact_report_prioritizes_blocking_samples() -> None:
     samples = [{"kind": "local_order_stored_fill_already_verified"} for _ in range(20)]
     issue = {"kind": "local_order_incomplete_fill_pull_deferred", "local_order_id": 7}
