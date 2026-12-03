@@ -56,6 +56,69 @@ def test_training_guard_uses_net_pnl_across_symbols_instead_of_majority_vote():
     assert _feedback([_row(0, pnl=-50), *[_row(i, pnl=1) for i in range(1, 4)]])["blocked"] is False
 
 
+def test_losses_under_another_training_risk_budget_do_not_block_the_current_budget():
+    # Live shape: the short cohort lost under the former 0.5% budget while the
+    # channel now sizes training entries at 0.05%.  Those settlements are not
+    # evidence about the entries the current budget produces.
+    old_cap, new_cap = 0.005, 0.0005
+    rows = [_row(i, risk_fraction_cap=old_cap) for i in range(4)]
+
+    old = _feedback(rows, risk_fraction_cap=old_cap)
+    assert old["blocked"] and old["reason"] == "cross_symbol_training_loss"
+    assert old["cohort"] == f"model1|long|240|cap{old_cap:g}"
+
+    current = _feedback(rows, risk_fraction_cap=new_cap)
+    assert not current["blocked"]
+    assert current["reason"] == "no_cross_symbol_training_loss"
+    assert current["cohort"] == f"model1|long|240|cap{new_cap:g}"
+    assert "previous_losing_cohort" not in current
+    assert "other_family_losing_cohort" not in current
+
+    # Rows without a persisted cap, and invalid caps, form their own bucket.
+    assert not _feedback(rows)["blocked"]
+    assert not _feedback(
+        [_row(i, risk_fraction_cap="bad") for i in range(4)], risk_fraction_cap=new_cap,
+    )["blocked"]
+    assert not _feedback(
+        [_row(i, risk_fraction_cap=None) for i in range(4)], risk_fraction_cap=new_cap,
+    )["blocked"]
+
+    # Losses inside the same budget still block, for the same version and for
+    # a newer artifact of the same lane.
+    same_budget = [_row(i, risk_fraction_cap=new_cap) for i in range(4)]
+    assert _feedback(same_budget, risk_fraction_cap=new_cap)["blocked"]
+    earlier = "20261120T060000000000Z-11111111"
+    newer = "20261120T100000000000Z-33333333"
+    previous = [_row(i, version=earlier, risk_fraction_cap=new_cap) for i in range(4)]
+    carried = _feedback(previous, version=newer, risk_fraction_cap=new_cap)
+    assert carried["reason"] == "previous_version_cross_symbol_training_loss"
+    assert carried["previous_losing_cohort"]["cohort"] == (
+        f"{earlier}|long|240|cap{new_cap:g}"
+    )
+    # A previous version's loss under another budget does not carry over.
+    previous_old = [_row(i, version=earlier, risk_fraction_cap=old_cap) for i in range(4)]
+    assert not _feedback(previous_old, version=newer, risk_fraction_cap=new_cap)["blocked"]
+    # The other-family comparison stays inside the same budget as well.
+    # The other-family comparison needs a registered artifact version and a
+    # current model that has no evidence of its own yet.
+    other_old = [
+        _row(i, family="local_ai_tools", version=newer, risk_fraction_cap=old_cap)
+        for i in range(4)
+    ]
+    assert not _feedback(
+        other_old, version=newer, risk_fraction_cap=new_cap,
+    )["blocked"]
+    other_same = [
+        _row(i, family="local_ai_tools", version=newer, risk_fraction_cap=new_cap)
+        for i in range(4)
+    ]
+    other = _feedback(other_same, version=newer, risk_fraction_cap=new_cap)
+    assert other["reason"] == "other_model_family_cross_symbol_training_loss"
+    assert other["other_family_losing_cohort"]["cohort"] == (
+        f"local_ai_tools|{newer}|long|240|cap{new_cap:g}"
+    )
+
+
 def test_server_settlements_do_not_contaminate_the_local_model_cohort():
     rows = [_row(i, family="local_ai_tools") for i in range(4)]
     assert _feedback(rows, family="local_ai_tools")["blocked"]
@@ -76,7 +139,10 @@ def test_new_registry_versions_cannot_clear_recent_losses_in_the_same_training_l
     result = _feedback(rows, family="local_ai_tools", version=current)
     assert result["blocked"]
     assert result["reason"] == "previous_version_cross_symbol_training_loss"
-    assert result["previous_losing_cohort"]["cohort"] == f"local_ai_tools|{earlier}|long|240"
+    # Rows without a persisted risk cap live in their own budget bucket.
+    assert result["previous_losing_cohort"]["cohort"] == (
+        f"local_ai_tools|{earlier}|long|240|cap_unknown"
+    )
     assert "sample_count" not in result
     for changes in ({"family": "local_ml"}, {"side": "short"}, {"horizon": 30}):
         params = {"family": "local_ai_tools", "version": current} | changes

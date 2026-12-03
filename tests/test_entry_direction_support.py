@@ -3,6 +3,7 @@ from __future__ import annotations
 import pytest
 
 from services.entry_direction_support import (
+    PAPER_MODEL_TRADE_SCOPE,
     PAPER_TRAINING_ENTRY_SCOPE,
     assess_directional_entry_support,
     assess_paper_model_trade_support,
@@ -10,6 +11,7 @@ from services.entry_direction_support import (
     summarize_paper_quantitative_evidence,
 )
 from services.normal_paper_trade import (
+    PAPER_TRAINING_SINGLE_TRADE_RISK_FRACTION,
     build_normal_paper_trade_contract,
     normal_paper_entry_contract_reasons,
     select_normal_paper_trade_side,
@@ -186,14 +188,22 @@ def test_versioned_cross_symbol_feedback_only_restricts_training(validated, sour
     entry = {**_row(source), "model_version": "a",
              "paper_return_quality_governance": paper_quality_permissions()["local_ml"],
              "paper_training_only": not validated}
+    # Training entries are sized under the training budget, so their guard
+    # compares the settlements of that budget only.
+    training_cohort = f"{cohort}|cap{PAPER_TRAINING_SINGLE_TRADE_RISK_FRACTION:g}"
     strategy = {"paper_training_settlements": {"status": "complete", "profiles": {
-        cohort: {"sample_count": 5, "symbol_count": 4, "losing_symbols": 3, "net_usdt": -4},
+        training_cohort: {"sample_count": 5, "symbol_count": 4, "losing_symbols": 3, "net_usdt": -4},
     }}}
     support = assess_paper_model_trade_support(
         {"long": {"evidence": [entry]}, "short": {"evidence": [_row(source, raw=-1, objective=-1)]}},
         [], "long", execution_cost_pct=0.1, strategy_mode=strategy, symbol="NEW/USDT",
     )
-    assert support["recent_side_loss_guard"]["training_cohort"]["blocked"]
+    feedback = support["recent_side_loss_guard"]["training_cohort"]
+    assert feedback["blocked"]
+    assert feedback["cohort"] == training_cohort
+    assert support["recent_side_loss_guard"]["training_risk_fraction_cap"] == (
+        PAPER_TRAINING_SINGLE_TRADE_RISK_FRACTION
+    )
     assert support["recent_side_loss_guard"]["training_model_versions"] == {family: "a"}
     selection = select_normal_paper_trade_side({"long": support})
     assert selection["selected"] is validated
@@ -202,6 +212,42 @@ def test_versioned_cross_symbol_feedback_only_restricts_training(validated, sour
             symbol="NEW/USDT", side="long", selection_reason="paper_training_entry",
             direction_support=support,
         ) == {}
+
+
+def test_training_loss_feedback_is_scoped_to_the_training_risk_budget():
+    from tests.normal_paper_test_fixtures import paper_quality_permissions
+
+    old_cap = 0.005
+    training_cap = PAPER_TRAINING_SINGLE_TRADE_RISK_FRACTION
+    entry = {**_row("local_ml"), "model_version": "a",
+             "paper_return_quality_governance": paper_quality_permissions()["local_ml"],
+             "paper_training_only": True}
+    losing = {"sample_count": 5, "symbol_count": 4, "losing_symbols": 3, "net_usdt": -4}
+
+    def guard_for(profiles, scope):
+        strategy = {"paper_training_settlements": {"status": "complete", "profiles": profiles}}
+        support = assess_directional_entry_support(
+            {"long": {"evidence": [entry]},
+             "short": {"evidence": [_row("local_ml", raw=-1, objective=-1)]}},
+            [], "long", support_scope=scope,
+            execution_cost_pct=0.1, strategy_mode=strategy, symbol="NEW/USDT",
+        )
+        return support["recent_side_loss_guard"]
+
+    # The live selection path (ordinary scope) and the training scope both gate
+    # training entries, which are sized under the training budget.
+    for scope in (PAPER_MODEL_TRADE_SCOPE, PAPER_TRAINING_ENTRY_SCOPE):
+        old_only = guard_for({f"a|long|30|cap{old_cap:g}": losing}, scope)
+        assert old_only["blocked"] is False, scope
+        assert old_only["training_cohort"]["reason"] == "no_cross_symbol_training_loss"
+        assert old_only["training_risk_fraction_cap"] == training_cap
+        assert old_only["training_cohort"]["cohort"] == f"a|long|30|cap{training_cap:g}"
+        # Losses settled under the training budget itself still block it.
+        same_budget = guard_for({f"a|long|30|cap{training_cap:g}": losing}, scope)
+        assert same_budget["blocked"] is True, scope
+        assert same_budget["training_cohort"]["reason"] == "cross_symbol_training_loss"
+        # Settlements without a persisted cap are not attributed to any budget.
+        assert guard_for({"a|long|30|cap_unknown": losing}, scope)["blocked"] is False
 
 
 @pytest.mark.parametrize("qualified_source", ["local_ml", "server_profit"])

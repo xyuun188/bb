@@ -11,6 +11,7 @@ from typing import Any
 from core.symbols import normalize_trading_symbol
 from services.normal_paper_trade import (
     NORMAL_PAPER_TRADE_MAX_QUALITY_OBSERVATION_LOSS_PROBABILITY,
+    PAPER_TRAINING_SINGLE_TRADE_RISK_FRACTION,
     normal_paper_current_return_ready,
     normal_paper_entry_return_ready,
 )
@@ -82,9 +83,15 @@ def _recent_side_loss_guard(
     strategy = _dict(strategy_mode)
     freshness = _dict(strategy.get("strategy_context_performance"))
     normalized_symbol = normalize_trading_symbol(symbol)
-    profile = _dict(_dict(strategy.get("symbol_side_performance")).get(
-        f"{normalized_symbol}|{side}",
-    )) if normalized_symbol and side in {"long", "short"} else {}
+    profile = (
+        _dict(
+            _dict(strategy.get("symbol_side_performance")).get(
+                f"{normalized_symbol}|{side}",
+            )
+        )
+        if normalized_symbol and side in {"long", "short"}
+        else {}
+    )
     provenance = _dict(profile.get("policy_provenance"))
     sample_count = max(int(_float(profile.get("count")) or 0.0), 0)
     pnl = _float(profile.get("pnl"))
@@ -92,8 +99,10 @@ def _recent_side_loss_guard(
     loss = _float(profile.get("loss"))
     evidence_complete = bool(
         pnl is not None
-        and profit is not None and profit >= 0.0
-        and loss is not None and loss >= 0.0
+        and profit is not None
+        and profit >= 0.0
+        and loss is not None
+        and loss >= 0.0
         and isclose(profit - loss, pnl, abs_tol=1e-5)
     )
     profit_factor = profit / loss if evidence_complete and loss > 0.0 else None
@@ -109,9 +118,7 @@ def _recent_side_loss_guard(
     sufficient = sample_count >= RECENT_SIDE_LOSS_MIN_SAMPLES
     negative_pnl = pnl is not None and pnl < 0.0
     risk_is_not_positive = profit_factor is not None and profit_factor <= 1.0
-    blocked = bool(
-        snapshot_available and sufficient and negative_pnl and risk_is_not_positive
-    )
+    blocked = bool(snapshot_available and sufficient and negative_pnl and risk_is_not_positive)
     return {
         "enabled": snapshot_available,
         "evidence_complete": evidence_complete,
@@ -126,9 +133,7 @@ def _recent_side_loss_guard(
         "lookback_days": profile.get("lookback_days"),
         "last_closed_at": profile.get("last_closed_at"),
         "reason": (
-            "recent_trusted_symbol_side_loss"
-            if blocked
-            else "recent_side_loss_guard_not_triggered"
+            "recent_trusted_symbol_side_loss" if blocked else "recent_side_loss_guard_not_triggered"
         ),
         "execution_scope": "paper_training_entry_only",
         "policy": "recent_trusted_symbol_side_loss_blocks_unvalidated_training_entries",
@@ -136,11 +141,13 @@ def _recent_side_loss_guard(
 
 
 def _weighted_mean(
-    rows: list[dict[str, Any]], key: str, *, require_complete: bool = False,
+    rows: list[dict[str, Any]],
+    key: str,
+    *,
+    require_complete: bool = False,
 ) -> float | None:
     values = [
-        (_float(item.get(key)), _weight(item.get("continuous_weight_multiplier")))
-        for item in rows
+        (_float(item.get(key)), _weight(item.get("continuous_weight_multiplier"))) for item in rows
     ]
     eligible = [(value, weight) for value, weight in values if value is not None]
     if require_complete and len(eligible) != len(values):
@@ -200,9 +207,7 @@ def _quant_family_summaries(
         summaries.append(
             {
                 "family": family,
-                "sources": sorted(
-                    {str(item.get("source") or "").strip() for item in rows}
-                ),
+                "sources": sorted({str(item.get("source") or "").strip() for item in rows}),
                 "raw_expected_return_pct": raw_expected,
                 "objective_expected_return_pct": objective_expected,
                 "expected_net_return_pct": raw_expected - execution_cost_pct,
@@ -244,20 +249,22 @@ def summarize_paper_quantitative_evidence(
             if isinstance(row, dict)
             and row.get("decision_eligible") is True
             and row.get("paper_training_only") is not True
-            and _dict(row.get("paper_return_quality_governance")).get(
-                "paper_execution_permission"
-            ) is True
+            and _dict(row.get("paper_return_quality_governance")).get("paper_execution_permission")
+            is True
             and normal_paper_entry_return_ready(
                 (_float(row.get("raw_expected_return_pct")) or 0.0) - applied_cost,
                 (_float(row.get("objective_expected_return_pct")) or 0.0) - applied_cost,
             )
             and any(
                 _dict(opposite).get("source") == row.get("source")
-                and _float(_dict(opposite).get("horizon_minutes")) == _float(row.get("horizon_minutes"))
+                and _float(_dict(opposite).get("horizon_minutes"))
+                == _float(row.get("horizon_minutes"))
                 and (_float(_dict(opposite).get("raw_expected_return_pct")) is not None)
                 and (_float(_dict(opposite).get("objective_expected_return_pct")) is not None)
-                and float(row["raw_expected_return_pct"]) > float(opposite["raw_expected_return_pct"])
-                and float(row["objective_expected_return_pct"]) > float(opposite["objective_expected_return_pct"])
+                and float(row["raw_expected_return_pct"])
+                > float(opposite["raw_expected_return_pct"])
+                and float(row["objective_expected_return_pct"])
+                > float(opposite["objective_expected_return_pct"])
                 for opposite in opposite_rows
             )
         ]
@@ -276,9 +283,7 @@ def summarize_paper_quantitative_evidence(
         {
             "horizon_minutes": horizon,
             "family_summaries": rows,
-            "expected_net_return_pct": sum(
-                float(item["expected_net_return_pct"]) for item in rows
-            )
+            "expected_net_return_pct": sum(float(item["expected_net_return_pct"]) for item in rows)
             / len(rows),
             "objective_net_return_pct": sum(
                 float(item["objective_net_return_pct"]) for item in rows
@@ -313,19 +318,21 @@ def summarize_paper_quantitative_evidence(
         None,
     )
     if selected_horizon is None and cohort_horizon is None:
-        selected_horizon = max(
-            horizon_candidates,
-            key=lambda item: (
-                float(item["expected_net_return_pct"]),
-                float(item["objective_net_return_pct"]),
-                len(item["family_summaries"]),
-                -float(item["loss_probability"] or 1.0),
-                -float(item["horizon_minutes"]),
-            ),
-        ) if horizon_candidates else None
-    family_summaries = list(
-        _dict(selected_horizon).get("family_summaries") or []
-    )
+        selected_horizon = (
+            max(
+                horizon_candidates,
+                key=lambda item: (
+                    float(item["expected_net_return_pct"]),
+                    float(item["objective_net_return_pct"]),
+                    len(item["family_summaries"]),
+                    -float(item["loss_probability"] or 1.0),
+                    -float(item["horizon_minutes"]),
+                ),
+            )
+            if horizon_candidates
+            else None
+        )
+    family_summaries = list(_dict(selected_horizon).get("family_summaries") or [])
     positive_families = [
         item
         for item in family_summaries
@@ -373,28 +380,20 @@ def summarize_paper_quantitative_evidence(
             if loss_probabilities and len(loss_probabilities) == len(family_summaries)
             else None
         ),
-        "prediction_horizon_minutes": _dict(selected_horizon).get(
-            "horizon_minutes"
-        ),
+        "prediction_horizon_minutes": _dict(selected_horizon).get("horizon_minutes"),
         "available_prediction_horizons": [
             item.get("horizon_minutes")
             for item in cohort_selection.get("available_horizon_groups") or []
             if _float(_dict(item).get("horizon_minutes")) is not None
-        ] or sorted(by_horizon),
+        ]
+        or sorted(by_horizon),
         "horizon_selection_policy": (
-            cohort_selection.get("selection_reason")
-            or "best_fee_after_return_coherent_horizon"
+            cohort_selection.get("selection_reason") or "best_fee_after_return_coherent_horizon"
         ),
         "positive_quant_sources": sorted(
-            {
-                source
-                for item in positive_families
-                for source in item.get("sources") or []
-            }
+            {source for item in positive_families for source in item.get("sources") or []}
         ),
-        "quant_evidence_families": sorted(
-            str(item["family"]) for item in positive_families
-        ),
+        "quant_evidence_families": sorted(str(item["family"]) for item in positive_families),
         "quant_family_summaries": family_summaries,
         "diagnostic_only": True,
         "production_permission": False,
@@ -479,9 +478,7 @@ def assess_directional_entry_support(
     parsed_cost = _float(quantitative.get("execution_cost_pct"))
     execution_cost_complete = quantitative.get("execution_cost_complete") is True
     family_summaries = list(quantitative.get("quant_family_summaries") or [])
-    prediction_horizon_minutes = _float(
-        quantitative.get("prediction_horizon_minutes")
-    )
+    prediction_horizon_minutes = _float(quantitative.get("prediction_horizon_minutes"))
     selected_evidence = _dict(competition.get(side)).get("evidence")
     selected_evidence = selected_evidence if isinstance(selected_evidence, list) else []
     cohort_sources = {
@@ -510,10 +507,9 @@ def assess_directional_entry_support(
     if paper_scope:
         opposite_rows = _dict(competition.get(opposite_side)).get("evidence")
         opposite_summaries = _quant_family_summaries(
-            [
-                row for row in opposite_rows
-                if str(_dict(row).get("source") or "") in cohort_sources
-            ] if isinstance(opposite_rows, list) else [],
+            [row for row in opposite_rows if str(_dict(row).get("source") or "") in cohort_sources]
+            if isinstance(opposite_rows, list)
+            else [],
             float(_float(quantitative.get("execution_cost_pct")) or 0.0),
             include_direction_comparison_observations=True,
         )
@@ -530,9 +526,7 @@ def assess_directional_entry_support(
             selected_raw = _float(item.get("raw_expected_return_pct"))
             selected_objective = _float(item.get("objective_expected_return_pct"))
             opposite_raw = _float(_dict(opposite).get("raw_expected_return_pct"))
-            opposite_objective = _float(
-                _dict(opposite).get("objective_expected_return_pct")
-            )
+            opposite_objective = _float(_dict(opposite).get("objective_expected_return_pct"))
             aligned = bool(
                 opposite is not None
                 and selected_raw is not None
@@ -545,9 +539,7 @@ def assess_directional_entry_support(
             item["direction_aligned"] = aligned
             item["opposite_raw_expected_return_pct"] = opposite_raw
             item["opposite_objective_expected_return_pct"] = opposite_objective
-            positive_expected_net = bool(
-                (_float(item.get("expected_net_return_pct")) or 0.0) > 0.0
-            )
+            positive_expected_net = bool((_float(item.get("expected_net_return_pct")) or 0.0) > 0.0)
             current_contract_ready = bool(
                 positive_expected_net
                 if not training_scope
@@ -579,9 +571,11 @@ def assess_directional_entry_support(
     effective_families = list(directional_families)
     if paper_scope and not training_scope:
         entry_families = [
-            item for item in effective_families
+            item
+            for item in effective_families
             if normal_paper_entry_return_ready(
-                item.get("expected_net_return_pct"), item.get("objective_net_return_pct"),
+                item.get("expected_net_return_pct"),
+                item.get("objective_net_return_pct"),
             )
         ]
         if entry_families:
@@ -590,9 +584,11 @@ def assess_directional_entry_support(
             # cancel an independently cost-complete positive entry family.
             effective_families = entry_families
             conflicting_families = [
-                item for item in conflicting_families
+                item
+                for item in conflicting_families
                 if normal_paper_entry_return_ready(
-                    item.get("expected_net_return_pct"), item.get("objective_net_return_pct"),
+                    item.get("expected_net_return_pct"),
+                    item.get("objective_net_return_pct"),
                 )
             ]
     effective_expected_net_return_pct = _weighted_mean(
@@ -613,45 +609,63 @@ def assess_directional_entry_support(
         require_complete=True,
     )
     quantitative_sources = sorted(
-        {
-            source
-            for item in effective_families
-            for source in item.get("sources") or []
-        }
+        {source for item in effective_families for source in item.get("sources") or []}
     )
     strategy = _dict(strategy_mode)
     if paper_scope and quantitative_sources:
         cohort_rows = [
-            row for row in selected_evidence if isinstance(row, dict)
+            row
+            for row in selected_evidence
+            if isinstance(row, dict)
             and row.get("source") in quantitative_sources
             and row.get("decision_eligible") is True
             and _float(row.get("horizon_minutes")) == prediction_horizon_minutes
         ]
-        if "paper_training_settlements" in strategy or any(row.get("model_version") for row in cohort_rows):
+        if "paper_training_settlements" in strategy or any(
+            row.get("model_version") for row in cohort_rows
+        ):
             versions_by_family: dict[str, set[str | None]] = {}
             for source in quantitative_sources:
                 family = _quant_family(source)
                 versions_by_family.setdefault(family, set()).update(
                     str(row["model_version"]) if row.get("model_version") else None
-                    for row in cohort_rows if row["source"] == source
+                    for row in cohort_rows
+                    if row["source"] == source
                 )
             model_versions = {
                 family: next(iter(versions)) if len(versions) == 1 else None
                 for family, versions in versions_by_family.items()
             }
+            # The loss feedback gates training entries only, and every new
+            # training entry is sized under the training budget.  Both paper
+            # scopes (the live selection path and the training scope) must
+            # therefore compare settlements taken under that same budget:
+            # losses of the former larger budget are a different cohort, and
+            # losses of this budget must still be able to stop the channel.
             feedback_by_family = {
                 family: training_feedback(
                     strategy.get("paper_training_settlements"),
-                    version=version, side=side, horizon=prediction_horizon_minutes, family=family,
+                    version=version,
+                    side=side,
+                    horizon=prediction_horizon_minutes,
+                    family=family,
+                    risk_fraction_cap=(
+                        PAPER_TRAINING_SINGLE_TRADE_RISK_FRACTION if paper_scope else None
+                    ),
                 )
                 for family, version in model_versions.items()
             }
+            recent_side_loss_guard["training_risk_fraction_cap"] = (
+                PAPER_TRAINING_SINGLE_TRADE_RISK_FRACTION if paper_scope else None
+            )
             recent_side_loss_guard["training_model_versions"] = model_versions
             if len(feedback_by_family) == 1:
                 recent_side_loss_guard["training_cohort"] = next(iter(feedback_by_family.values()))
             else:
                 recent_side_loss_guard["training_cohorts"] = feedback_by_family
-            if blocked := next((row for row in feedback_by_family.values() if row["blocked"]), None):
+            if blocked := next(
+                (row for row in feedback_by_family.values() if row["blocked"]), None
+            ):
                 recent_side_loss_guard.update(blocked=True, reason=blocked["reason"])
     quant_quality_permissions = {
         source: permission
@@ -697,9 +711,7 @@ def assess_directional_entry_support(
         else quantitative.get("objective_net_return_pct")
     )
     loss_probability = _float(
-        effective_loss_probability
-        if effective_families
-        else quantitative.get("loss_probability")
+        effective_loss_probability if effective_families else quantitative.get("loss_probability")
     )
     auditable_experts = [
         item
@@ -711,35 +723,23 @@ def assess_directional_entry_support(
         and str(item.get("reasoning") or "").strip()
         and str(item.get("action") or "").lower() in {"long", "short", "hold"}
     ]
-    aligned = [
-        item for item in auditable_experts if str(item.get("action") or "").lower() == side
-    ]
+    aligned = [item for item in auditable_experts if str(item.get("action") or "").lower() == side]
     opposition = [
-        item
-        for item in auditable_experts
-        if str(item.get("action") or "").lower() == opposite_side
+        item for item in auditable_experts if str(item.get("action") or "").lower() == opposite_side
     ]
-    holds = [
-        item
-        for item in auditable_experts
-        if str(item.get("action") or "").lower() == "hold"
-    ]
+    holds = [item for item in auditable_experts if str(item.get("action") or "").lower() == "hold"]
     aligned_groups = sorted({_expert_group(item) for item in aligned})
     opposition_groups = sorted({_expert_group(item) for item in opposition})
     support_groups = sorted(
         {f"quant:{family}" for family in quant_families}
         | {f"expert:{group}" for group in aligned_groups}
     )
-    strong_expert_opposition = bool(
-        len(opposition_groups) >= 2 and len(opposition) > len(aligned)
-    )
+    strong_expert_opposition = bool(len(opposition_groups) >= 2 and len(opposition) > len(aligned))
     # Historical quality governs promotion. Current negative loss quantiles
     # increase the sizing stress budget; they do not negate a positive mean.
     current_edge_validated = bool(
         execution_cost_complete
-        and normal_paper_current_return_ready(
-            expected_net_return_pct, objective_net_return_pct
-        )
+        and normal_paper_current_return_ready(expected_net_return_pct, objective_net_return_pct)
         and quant_families
         and not strong_expert_opposition
     )
@@ -753,15 +753,18 @@ def assess_directional_entry_support(
         for row in selected_evidence:
             reason = _dict(row).get("eligibility_reason")
             if _dict(row).get("source") == "local_ml" and reason in (
-                "model_fee_after_objective_not_positive", "model_fee_after_objective_missing",
+                "model_fee_after_objective_not_positive",
+                "model_fee_after_objective_missing",
             ):
                 blockers.append(reason)
     if side not in {"long", "short"}:
         blockers.append("direction_support_side_missing")
     if paper_scope and not execution_cost_complete:
         blockers.append("direction_support_execution_cost_incomplete")
-    if paper_scope and not training_scope and (
-        expected_net_return_pct is None or expected_net_return_pct <= 0.0
+    if (
+        paper_scope
+        and not training_scope
+        and (expected_net_return_pct is None or expected_net_return_pct <= 0.0)
     ):
         blockers.append("direction_support_expected_net_not_positive")
     if paper_scope and not training_scope and objective_net_return_pct is None:
@@ -774,8 +777,11 @@ def assess_directional_entry_support(
             or loss_probability > MAX_PAPER_QUALITY_OBSERVATION_LOSS_PROBABILITY
         )
     ):
-        blockers.append("direction_support_loss_probability_missing" if loss_probability is None
-                        else "direction_support_quality_observation_loss_probability_too_high")
+        blockers.append(
+            "direction_support_loss_probability_missing"
+            if loss_probability is None
+            else "direction_support_quality_observation_loss_probability_too_high"
+        )
     if not quant_families:
         if not family_summaries:
             blockers.append("direction_support_quant_evidence_missing")
@@ -795,11 +801,7 @@ def assess_directional_entry_support(
         "version": INDEPENDENT_DIRECTION_SUPPORT_VERSION,
         "support_scope": support_scope,
         "eligible": not blockers,
-        "reason": (
-            "independent_positive_direction_support_ready"
-            if not blockers
-            else blockers[0]
-        ),
+        "reason": ("independent_positive_direction_support_ready" if not blockers else blockers[0]),
         "selected_side": side if side in {"long", "short"} else "neutral",
         "execution_cost_pct": parsed_cost,
         "execution_cost_complete": execution_cost_complete,
@@ -811,9 +813,7 @@ def assess_directional_entry_support(
         "available_prediction_horizons": list(
             quantitative.get("available_prediction_horizons") or []
         ),
-        "horizon_selection_policy": quantitative.get(
-            "horizon_selection_policy"
-        ),
+        "horizon_selection_policy": quantitative.get("horizon_selection_policy"),
         "positive_quant_sources": quantitative_sources,
         "quantitative_sources": quantitative_sources,
         "quant_evidence_families": quant_families,
@@ -944,23 +944,19 @@ def directional_entry_support_reasons(value: Any, selected_side: str) -> list[st
         ):
             reasons.append("paper_training_scope_marker_missing")
         if (
-            (
-                observation_only
-                or support.get("support_scope") in {
-                    PAPER_MODEL_TRADE_SCOPE, PAPER_TRAINING_ENTRY_SCOPE
-                }
-            )
-            and (
+            observation_only
+            or support.get("support_scope") in {PAPER_MODEL_TRADE_SCOPE, PAPER_TRAINING_ENTRY_SCOPE}
+        ) and (
             loss_probability is None
             or loss_probability > MAX_PAPER_QUALITY_OBSERVATION_LOSS_PROBABILITY
-            )
         ):
-            reasons.append("direction_support_loss_probability_missing" if loss_probability is None
-                           else "direction_support_quality_observation_loss_probability_too_high")
+            reasons.append(
+                "direction_support_loss_probability_missing"
+                if loss_probability is None
+                else "direction_support_quality_observation_loss_probability_too_high"
+            )
     if support.get("blocking_reasons"):
         reasons.append("direction_support_contains_blockers")
-    if support.get("contract_fingerprint") != _fingerprint(
-        _fingerprint_payload(support)
-    ):
+    if support.get("contract_fingerprint") != _fingerprint(_fingerprint_payload(support)):
         reasons.append("direction_support_fingerprint_mismatch")
     return list(dict.fromkeys(reasons))
