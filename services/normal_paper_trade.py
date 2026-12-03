@@ -95,8 +95,10 @@ NORMAL_PAPER_TRADE_DIRECTION_CONCENTRATION_ALERT_THRESHOLD = 0.80
 NORMAL_PAPER_TRADE_LEVERAGE_POLICY = "dynamic_risk_and_okx_tier"
 NORMAL_PAPER_TRADE_MIN_FILL_DRIFT_RESERVE_FRACTION = 0.0025
 # Training positions consume the same review capacity as validated positions.
-# Four rounds at the observed two slow reviews per round is the paper workload target.
-PAPER_TRAINING_REVIEW_GROUP_LIMIT = 8
+# Twelve groups stay below the medium-load review tier (13 groups), so the
+# base review batch is unchanged and the urgent-exit batch (14 groups per
+# round) can still cover every open position in a single round.
+PAPER_TRAINING_REVIEW_GROUP_LIMIT = 12
 PAPER_TRAINING_MIN_EXPECTED_PROFIT_USDT = 0.10
 # Scaled with the training risk budget (0.05% vs the ordinary 0.5%) so the
 # absolute review floor keeps the same proportion of a training stop.
