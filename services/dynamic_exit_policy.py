@@ -33,6 +33,12 @@ MIN_LOSS_REDUCTION_STOP_USAGE = 0.50
 MIN_LOSS_CONTINUATION_EVIDENCE = 0.25
 STANDARD_EXIT_REASSESSMENT_SECONDS = 10 * 60
 MIN_TARGET_CLOSE_FRACTION_STEP = 0.10
+# A non-hard partial exit must not leave a residual position too small to be
+# worth a review slot.  Slicing profit off a ~50 USDT training position
+# repeatedly left 2-15 USDT remnants that still consumed one of the bounded
+# review slots, so new entries were blocked as "capacity full".  When the
+# remainder after this slice falls below the floor, close the whole remainder.
+MIN_RESIDUAL_POSITION_NOTIONAL_USDT = 20.0
 DYNAMIC_EXIT_EXECUTION_CONTRACT_VERSION = "2026-08-24.dynamic-exit-execution-contract.v1"
 
 
@@ -192,6 +198,7 @@ class DynamicExitAssessment:
     paper_training_horizon_minutes: float
     paper_training_expires_at: str | None
     current_management_contract_versions: tuple[str, ...]
+    residual_position_too_small: bool
     policy_provenance: dict[str, Any]
 
     def to_dict(self) -> dict[str, Any]:
@@ -823,6 +830,19 @@ def assess_dynamic_exit(
         if remaining_lifecycle_fraction > 0.0
         else 0.0
     )
+    current_notional = max(notional, 0.0)
+    residual_notional_after_slice = current_notional * (1.0 - close_fraction)
+    # Close the whole remainder when the slice would leave too little to
+    # review.  This only widens an already-authorized non-hard slice; it
+    # never creates an exit on its own.
+    residual_position_too_small = bool(
+        not hard_risk
+        and 0.0 < close_fraction < 1.0
+        and current_notional > 0.0
+        and residual_notional_after_slice < MIN_RESIDUAL_POSITION_NOTIONAL_USDT
+    )
+    if residual_position_too_small:
+        close_fraction = 1.0
     seconds_since_last_confirmed_exit = (
         max((observed_at - latest_confirmed_exit_at).total_seconds(), 0.0)
         if latest_confirmed_exit_at is not None
@@ -936,6 +956,7 @@ def assess_dynamic_exit(
         "portfolio_concentration_authorizes_loss_exit": False,
         "standard_exit_reassessment_seconds": STANDARD_EXIT_REASSESSMENT_SECONDS,
         "minimum_target_close_fraction_step": MIN_TARGET_CLOSE_FRACTION_STEP,
+        "minimum_residual_position_notional_usdt": MIN_RESIDUAL_POSITION_NOTIONAL_USDT,
         "close_fraction_basis": (
             "max_of_total_lifecycle_target_gap_and_confirmed_profit_lock_target_gap"
         ),
@@ -1066,6 +1087,7 @@ def assess_dynamic_exit(
                 }
             )
         ),
+        residual_position_too_small=residual_position_too_small,
         policy_provenance=provenance,
     )
 

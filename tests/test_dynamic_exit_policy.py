@@ -6,6 +6,7 @@ import pytest
 from ai_brain.base_model import Action, DecisionOutput
 from services.current_position_management import build_current_position_management_contract
 from services.dynamic_exit_policy import (
+    MIN_RESIDUAL_POSITION_NOTIONAL_USDT,
     MIN_TARGET_CLOSE_FRACTION_STEP,
     STANDARD_EXIT_REASSESSMENT_SECONDS,
     apply_dynamic_exit,
@@ -936,6 +937,48 @@ def test_confirmed_profit_lock_target_is_not_reapplied_to_remaining_position() -
     assert result.close_fraction == 0.0
     assert result.eligible is False
     assert "profit_lock_target_already_filled" in result.reason
+
+
+def test_partial_slice_keeps_a_reviewable_residual_position() -> None:
+    # A ~50 USDT position: the fractional slice leaves ~half behind, which is
+    # still large enough to review, so the slice is kept as computed.
+    position = _position(
+        quantity=0.5,
+        current_price=101.0,
+        notional_usdt=50.5,
+        unrealized_pnl=0.5,
+        peak_unrealized_pnl=1.0,
+        entry_fee_usdt=0.05,
+    )
+
+    result = apply_dynamic_exit(_decision(), [position])
+
+    assert result.eligible is True
+    assert 0.0 < result.close_fraction < 1.0
+    assert result.residual_position_too_small is False
+
+
+def test_partial_slice_closes_whole_residual_position_below_review_floor() -> None:
+    # The same proportional slice on a ~10 USDT remnant leaves less than the
+    # review floor, so the whole remainder is closed instead of leaving a
+    # residual position that still occupies a bounded review slot.
+    position = _position(
+        quantity=0.1,
+        current_price=101.0,
+        notional_usdt=10.1,
+        unrealized_pnl=0.1,
+        peak_unrealized_pnl=0.2,
+        entry_fee_usdt=0.01,
+    )
+
+    result = apply_dynamic_exit(_decision(), [position])
+
+    assert result.eligible is True
+    assert result.residual_position_too_small is True
+    assert result.close_fraction == 1.0
+    assert result.policy_provenance[
+        "minimum_residual_position_notional_usdt"
+    ] == MIN_RESIDUAL_POSITION_NOTIONAL_USDT
 
 
 def test_higher_lifecycle_exit_target_submits_only_new_increment() -> None:
