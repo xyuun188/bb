@@ -31,8 +31,6 @@ from services.normal_paper_trade import (
     NORMAL_PAPER_TRADE_MIN_FILL_DRIFT_RESERVE_FRACTION,
     NORMAL_PAPER_TRADE_SIZING_VERSION,
     PAPER_TRAINING_BOUNDED_MIN_EXPECTED_PROFIT_USDT,
-    PAPER_TRAINING_MIN_EXPECTED_PROFIT_TO_STRESS,
-    PAPER_TRAINING_MIN_EXPECTED_PROFIT_USDT,
     PAPER_TRAINING_SINGLE_TRADE_RISK_FRACTION,
     is_normal_paper_trade_decision,
     normal_paper_trade_contract_reasons,
@@ -2746,7 +2744,10 @@ class EntryProfitRiskSizingPolicy:
         if training_mode and raw_signal_return <= 0.0:
             reasons.append("normal_paper_training_raw_return_not_positive")
         if training_capacity is not None and not training_capacity["passed"]:
-            reasons.append("paper_training_review_capacity_full")
+            reasons.append(
+                training_capacity.get("block_reason")
+                or "paper_training_review_capacity_full"
+            )
         if training_economics is not None and not training_economics["passed"]:
             reasons.append("paper_training_order_value_below_minimum")
         if not isfinite(return_lcb):

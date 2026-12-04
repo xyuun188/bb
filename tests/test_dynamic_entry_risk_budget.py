@@ -18,8 +18,6 @@ from services.execution_cost_model import execution_cost_estimate
 from services.execution_service import _return_entry_contract_result
 from services.normal_paper_trade import (
     NORMAL_PAPER_TRADE_MAX_SINGLE_TRADE_RISK_FRACTION,
-    PAPER_TRAINING_MIN_EXPECTED_PROFIT_TO_STRESS,
-    PAPER_TRAINING_BOUNDED_MIN_EXPECTED_PROFIT_USDT,
     PAPER_TRAINING_MIN_EXPECTED_PROFIT_USDT,
     PAPER_TRAINING_REVIEW_GROUP_LIMIT,
     PAPER_TRAINING_SINGLE_TRADE_RISK_FRACTION,
@@ -429,8 +427,13 @@ async def test_full_review_roster_routes_training_to_observation_only() -> None:
     ordinary = _decision()
     training = deepcopy(ordinary)
     _use_bounded_training_entry(training)
+    # Mixed sides keep the same-side training cap out of this roster test.
     positions = [
-        {"symbol": f"ASSET{index}/USDT", "quantity": 1, "side": "long"}
+        {
+            "symbol": f"ASSET{index}/USDT",
+            "quantity": 1,
+            "side": "long" if index % 2 == 0 else "short",
+        }
         for index in range(PAPER_TRAINING_REVIEW_GROUP_LIMIT)
     ]
     policy = EntryProfitRiskSizingPolicy(allocated_order_balance=_balance)

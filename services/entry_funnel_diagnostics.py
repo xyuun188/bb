@@ -172,6 +172,7 @@ def classify_entry_funnel_reason(
     if (
         execution_blocker in {
             "paper_training_review_capacity_full",
+            "paper_training_same_side_capacity_full",
             "paper_training_pending_orders_unavailable",
             "paper_training_same_symbol_pending_entry",
         }

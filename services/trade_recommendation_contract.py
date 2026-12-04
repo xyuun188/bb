@@ -557,6 +557,7 @@ def paper_trade_recommendation_reason_text(reasons: list[str]) -> str:
 
     labels = {
         "paper_training_review_capacity_full": "模拟训练开仓的持仓复盘名额已满",
+        "paper_training_same_side_capacity_full": "模拟训练开仓的同方向仓位已达上限",
         "paper_training_order_value_below_minimum": "模拟训练单的预计费后收益未达到最低价值",
         "paper_training_conservative_return_not_positive": "模拟训练单的费后保守收益未转正",
         "normal_paper_trade_not_authorized": "模拟开仓未获最终授权",

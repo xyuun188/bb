@@ -5020,10 +5020,17 @@ class TradingService(ModelTrainingCoordinatorMixin):
                             {"stage_status": "skipped", **training_capacity},
                         )
                     if training_capacity is not None and not training_capacity["passed"]:
+                        side_capacity_full = (
+                            training_capacity.get("block_reason")
+                            == "paper_training_same_side_capacity_full"
+                        )
                         logger.info("paper training review capacity full", **training_capacity)
                         return PolicyGateResult.block(
-                            "paper_training_review_capacity_full",
-                            "持仓复盘名额已满，本次模拟训练信号继续用于观察。",
+                            training_capacity.get("block_reason")
+                            or "paper_training_review_capacity_full",
+                            "同方向训练仓位已达上限，本次模拟训练信号继续用于观察。"
+                            if side_capacity_full
+                            else "持仓复盘名额已满，本次模拟训练信号继续用于观察。",
                             {"stage_status": "skipped", **training_capacity},
                         )
             okx_sync_reason = self._okx_authoritative_sync_entry_block_reason()
@@ -10896,8 +10903,19 @@ class TradingService(ModelTrainingCoordinatorMixin):
             or training_economics.get("passed") is False
         ):
             if training_capacity.get("passed") is False:
-                skip_kind = "paper_training_review_capacity_full"
-                reason = "持仓复盘名额已满，本次模拟训练信号继续用于观察。"
+                side_capacity_full = (
+                    training_capacity.get("block_reason")
+                    == "paper_training_same_side_capacity_full"
+                )
+                skip_kind = (
+                    training_capacity.get("block_reason")
+                    or "paper_training_review_capacity_full"
+                )
+                reason = (
+                    "同方向训练仓位已达上限，本次模拟训练信号继续用于观察。"
+                    if side_capacity_full
+                    else "持仓复盘名额已满，本次模拟训练信号继续用于观察。"
+                )
             elif training_return_blocked:
                 skip_kind = "paper_training_conservative_return_not_positive"
                 reason = "模拟训练单扣除执行成本后的保守收益未转正，本次信号保留为观察。"

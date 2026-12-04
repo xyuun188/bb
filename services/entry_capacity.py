@@ -2,13 +2,63 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from math import isfinite
 from typing import Any
 
 from ai_brain.base_model import Action, DecisionOutput
+from services.dynamic_exit_policy import MIN_RESIDUAL_POSITION_NOTIONAL_USDT
 from services.normal_paper_trade import PAPER_TRAINING_REVIEW_GROUP_LIMIT
 
 NormalizeSymbol = Callable[[Any], str | None]
 StagedEntryCounts = dict[str, dict[Any, int]]
+
+
+def _positive_number(value: Any, *, absolute: bool = False) -> float | None:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    if absolute:
+        number = abs(number)
+    return number if isfinite(number) and number > 0.0 else None
+
+
+def _position_notional_usdt(position: dict[str, Any]) -> float | None:
+    """Current notional of one open position, or None when it cannot be valued."""
+
+    reported = _positive_number(
+        position.get("notional_usdt")
+        or position.get("notional_usd")
+        or position.get("position_value_usdt"),
+    )
+    if reported is not None:
+        return reported
+    quantity = _positive_number(position.get("quantity"), absolute=True)
+    price = _positive_number(
+        position.get("current_price")
+        or position.get("markPrice")
+        or position.get("lastPrice"),
+    )
+    return quantity * price if quantity is not None and price is not None else None
+
+
+def _position_side(position: dict[str, Any]) -> str:
+    info = position.get("info")
+    info = info if isinstance(info, dict) else {}
+    side = str(position.get("side") or info.get("posSide") or "").lower()
+    if side in {"long", "buy"}:
+        return "long"
+    if side in {"short", "sell"}:
+        return "short"
+    return ""
+
+
+# Training positions on one side share the same market event risk: a single
+# adverse move stops all of them at once.  With twelve slots all filled by
+# shorts, one rally produced thirteen simultaneous stop-outs.
+PAPER_TRAINING_SAME_SIDE_LIMIT = 8
+PAPER_TRAINING_REVIEW_CAPACITY_FULL = "paper_training_review_capacity_full"
+PAPER_TRAINING_SAME_SIDE_CAPACITY_FULL = "paper_training_same_side_capacity_full"
 
 
 @dataclass(frozen=True, slots=True)
@@ -25,13 +75,37 @@ class EntryCapacityPolicy:
     def paper_training_review_groups(
         self, open_positions: list[dict[str, Any]],
     ) -> set[tuple[str, str]]:
+        """Count only positions that are large enough to be worth a review slot.
+
+        A residual position below the exit policy's minimum residual notional
+        cannot be sliced further and is closed as a whole the next time it is
+        eligible.  Until then it must not consume one of the bounded training
+        review slots, otherwise leftover fragments block every new entry as
+        "capacity full".  A position whose size cannot be valued still counts.
+        """
+
         return {
             (str(position.get("model_name") or "ensemble_trader"), symbol)
+            for position in self._review_capacity_positions(open_positions)
+            if (symbol := self.normalize_symbol(position.get("symbol")))
+        }
+
+    def _review_capacity_positions(
+        self, open_positions: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        return [
+            position
             for position in open_positions
             if isinstance(position, dict)
             and self._is_effective_open_position(position)
-            and (symbol := self.normalize_symbol(position.get("symbol")))
-        }
+            and self.normalize_symbol(position.get("symbol"))
+            and self._counts_toward_review_capacity(position)
+        ]
+
+    @staticmethod
+    def _counts_toward_review_capacity(position: dict[str, Any]) -> bool:
+        notional = _position_notional_usdt(position)
+        return notional is None or notional >= MIN_RESIDUAL_POSITION_NOTIONAL_USDT
 
     def paper_training_review_capacity(
         self, decision: DecisionOutput, open_positions: list[dict[str, Any]],
@@ -43,21 +117,56 @@ class EntryCapacityPolicy:
             return None
         if trade.get("selection_reason") != "paper_training_entry":
             return None
+        capacity_positions = self._review_capacity_positions(open_positions)
         open_groups = self.paper_training_review_groups(open_positions)
         open_symbols = {symbol for _, symbol in open_groups}
+        pending_orders = pending_orders or []
         pending_symbols = {
-            symbol for order in (pending_orders or [])
+            symbol for order in pending_orders
             if (symbol := self._pending_entry_symbol(order))
         }
         pending_groups = pending_symbols - open_symbols
         count = len(open_groups) + len(pending_groups)
+        decision_side = "long" if decision.action == Action.LONG else "short"
+        same_side_count = sum(
+            1 for position in capacity_positions
+            if _position_side(position) == decision_side
+        ) + sum(
+            1 for order in pending_orders
+            if self._pending_entry_side(order) == decision_side
+            and self._pending_entry_symbol(order) not in open_symbols
+        )
+        total_passed = count < PAPER_TRAINING_REVIEW_GROUP_LIMIT
+        same_side_passed = same_side_count < PAPER_TRAINING_SAME_SIDE_LIMIT
         return {
             "open_review_groups": len(open_groups),
             "pending_entry_review_groups": len(pending_groups),
             "same_symbol_pending_entry": self.normalize_symbol(decision.symbol) in pending_symbols,
             "training_review_group_limit": PAPER_TRAINING_REVIEW_GROUP_LIMIT,
-            "passed": count < PAPER_TRAINING_REVIEW_GROUP_LIMIT,
+            "same_side_open_review_groups": same_side_count,
+            "training_same_side_limit": PAPER_TRAINING_SAME_SIDE_LIMIT,
+            "total_passed": total_passed,
+            "same_side_passed": same_side_passed,
+            "passed": total_passed and same_side_passed,
+            "block_reason": (
+                PAPER_TRAINING_REVIEW_CAPACITY_FULL
+                if not total_passed
+                else PAPER_TRAINING_SAME_SIDE_CAPACITY_FULL
+                if not same_side_passed
+                else None
+            ),
         }
+
+    def _pending_entry_side(self, order: dict[str, Any]) -> str:
+        if self._pending_entry_symbol(order) is None:
+            return ""
+        info = order.get("info")
+        info = info if isinstance(info, dict) else {}
+        position_side = str(info.get("posSide") or "").lower()
+        if position_side in {"long", "short"}:
+            return position_side
+        side = str(order.get("side") or info.get("side") or "").lower()
+        return "long" if side == "buy" else "short" if side == "sell" else ""
 
     def _pending_entry_symbol(self, order: dict[str, Any]) -> str | None:
         info = order.get("info")
