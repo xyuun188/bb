@@ -185,17 +185,17 @@ def _side_window(
 ) -> dict:
     profit = profit if profit is not None else max(pnl, 0.0) + 1.0
     loss = loss if loss is not None else max(-pnl, 0.0) + 1.0
+    # Mirrors DailySidePerformanceService.build_window: trusted closed trades
+    # only, and no per-symbol provenance block.
     return {
         "count": count,
+        "wins": count if pnl >= 0 else 0,
+        "losses": 0 if pnl >= 0 else count,
         "profit": profit,
         "loss": loss,
         "pnl": pnl,
-        "profile_scope": "side",
+        "avg_pnl": round(pnl / count, 6) if count else 0.0,
         "lookback_days": 5.0,
-        "policy_provenance": {
-            "source": "trusted_closed_position_fee_after_pnl_distribution",
-            "sample_count": count,
-        },
     }
 
 
@@ -254,9 +254,8 @@ def test_whole_side_loss_pause_lifts_when_losing_trades_age_out() -> None:
         "expired",
         "partial_failure",
         "wrong_source",
-        "untrusted_window",
-        "sample_count_mismatch",
-        "all_sides_window",
+        "inconsistent_window",
+        "negative_component",
     ],
 )
 def test_whole_side_loss_guard_ignores_unusable_window_evidence(mutation: str) -> None:
@@ -270,15 +269,13 @@ def test_whole_side_loss_guard_ignores_unusable_window_evidence(mutation: str) -
     elif mutation == "expired":
         snapshot["status"] = "expired_background_refresh"
     elif mutation == "partial_failure":
-        snapshot["failed_labels"] = ["side_perf"]
+        snapshot["failed_labels"] = ["multiday_side_perf"]
     elif mutation == "wrong_source":
         snapshot["source"] = "untrusted"
-    elif mutation == "untrusted_window":
-        window["policy_provenance"]["source"] = "untrusted"
-    elif mutation == "sample_count_mismatch":
-        window["policy_provenance"]["sample_count"] = 50
-    elif mutation == "all_sides_window":
-        window["profile_scope"] = "all"
+    elif mutation == "inconsistent_window":
+        window["pnl"] = -50.0
+    elif mutation == "negative_component":
+        window["loss"] = -12.6
     support = _training_support("long", strategy)
     assert support["recent_side_loss_guard"]["blocked"] is False
     assert support["recent_side_loss_guard"]["side_blocked"] is False

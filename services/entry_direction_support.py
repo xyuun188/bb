@@ -160,18 +160,30 @@ def _recent_side_loss_guard(
         if side in {"long", "short"}
         else {}
     )
-    side_window_provenance = _dict(side_window.get("policy_provenance"))
+    # The multiday window is built only from trusted closed positions and
+    # carries no per-symbol provenance block, so trust it through the shared
+    # snapshot freshness and its own arithmetic consistency.  Requiring a
+    # provenance block here kept the live guard disabled even though the
+    # window already showed 59 losing long trades.
     side_sample_count = max(int(_float(side_window.get("count")) or 0.0), 0)
     side_pnl = _float(side_window.get("pnl"))
+    side_profit = _float(side_window.get("profit"))
+    side_loss = _float(side_window.get("loss"))
+    side_evidence_complete = bool(
+        side_pnl is not None
+        and side_profit is not None
+        and side_profit >= 0.0
+        and side_loss is not None
+        and side_loss >= 0.0
+        and isclose(side_profit - side_loss, side_pnl, abs_tol=1e-4)
+    )
     side_snapshot_available = bool(
         freshness.get("available") is True
         and freshness.get("status") in {"fresh", "stale"}
         and freshness.get("source") == "background_performance_snapshot"
-        and "side_perf" not in (freshness.get("failed_labels") or [])
+        and "multiday_side_perf" not in (freshness.get("failed_labels") or [])
         and side_window.get("profile_scope") in {None, "", "side"}
-        and side_window_provenance.get("source")
-        == "trusted_closed_position_fee_after_pnl_distribution"
-        and side_window_provenance.get("sample_count") in {None, side_sample_count}
+        and side_evidence_complete
     )
     side_blocked = bool(
         side_snapshot_available
@@ -191,6 +203,8 @@ def _recent_side_loss_guard(
             "side_fee_after_pnl_usdt": side_pnl,
             "side_minimum_samples": GLOBAL_SIDE_LOSS_MIN_SAMPLES,
             "side_blocked": side_blocked,
+            "side_enabled": side_snapshot_available,
+            "side_evidence_complete": side_evidence_complete,
             "side_lookback_days": side_window.get("lookback_days"),
         }
     )
