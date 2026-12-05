@@ -17,13 +17,23 @@ from services.normal_paper_trade import (
 )
 from services.paper_training_settlements import training_feedback
 
-INDEPENDENT_DIRECTION_SUPPORT_VERSION = "2026-11-17.scoped-paper-model-direction.v21"
+INDEPENDENT_DIRECTION_SUPPORT_VERSION = "2026-12-05.scoped-paper-model-direction.v22"
 PAPER_MODEL_TRADE_SCOPE = "paper_model_trade"
 PAPER_TRAINING_ENTRY_SCOPE = "paper_training_entry"
 MAX_PAPER_QUALITY_OBSERVATION_LOSS_PROBABILITY = (
     NORMAL_PAPER_TRADE_MAX_QUALITY_OBSERVATION_LOSS_PROBABILITY
 )
 RECENT_SIDE_LOSS_MIN_SAMPLES = 4
+# The per-instrument guard only sees one symbol.  A side that loses across
+# the whole market (long: 60 closed trades, net -11.6 USDT over five days
+# while shorts earned +45.7) never reaches four samples on any single symbol,
+# so training kept adding longs.  Once a side has enough trusted closed
+# trades in the multiday window and their fee-after PnL is negative, pause
+# new training entries on that side only.  The pause is a pure function of
+# the current window: it lifts as soon as the side's window is no longer
+# negative, or the losing trades age out and the sample count falls below
+# the floor.
+GLOBAL_SIDE_LOSS_MIN_SAMPLES = 30
 
 
 def _dict(value: Any) -> dict[str, Any]:
@@ -78,7 +88,14 @@ def _recent_side_loss_guard(
     side: str,
     symbol: str | None = None,
 ) -> dict[str, Any]:
-    """Restrict unvalidated training only for the losing instrument and side."""
+    """Restrict unvalidated training for the losing instrument and side.
+
+    Two scopes block a training entry on one side: the instrument+side
+    profile (four or more trusted closed trades with negative fee-after PnL
+    and a profit factor at or below one) and the whole-side multiday window
+    (``GLOBAL_SIDE_LOSS_MIN_SAMPLES`` or more trusted closed trades with a
+    negative fee-after PnL).  A validated edge is never blocked by either.
+    """
 
     strategy = _dict(strategy_mode)
     freshness = _dict(strategy.get("strategy_context_performance"))
@@ -119,7 +136,7 @@ def _recent_side_loss_guard(
     negative_pnl = pnl is not None and pnl < 0.0
     risk_is_not_positive = profit_factor is not None and profit_factor <= 1.0
     blocked = bool(snapshot_available and sufficient and negative_pnl and risk_is_not_positive)
-    return {
+    result = {
         "enabled": snapshot_available,
         "evidence_complete": evidence_complete,
         "blocked": blocked,
@@ -138,6 +155,46 @@ def _recent_side_loss_guard(
         "execution_scope": "paper_training_entry_only",
         "policy": "recent_trusted_symbol_side_loss_blocks_unvalidated_training_entries",
     }
+    side_window = (
+        _dict(_dict(strategy.get("side_performance_multiday")).get(side))
+        if side in {"long", "short"}
+        else {}
+    )
+    side_window_provenance = _dict(side_window.get("policy_provenance"))
+    side_sample_count = max(int(_float(side_window.get("count")) or 0.0), 0)
+    side_pnl = _float(side_window.get("pnl"))
+    side_snapshot_available = bool(
+        freshness.get("available") is True
+        and freshness.get("status") in {"fresh", "stale"}
+        and freshness.get("source") == "background_performance_snapshot"
+        and "side_perf" not in (freshness.get("failed_labels") or [])
+        and side_window.get("profile_scope") in {None, "", "side"}
+        and side_window_provenance.get("source")
+        == "trusted_closed_position_fee_after_pnl_distribution"
+        and side_window_provenance.get("sample_count") in {None, side_sample_count}
+    )
+    side_blocked = bool(
+        side_snapshot_available
+        and side_sample_count >= GLOBAL_SIDE_LOSS_MIN_SAMPLES
+        and side_pnl is not None
+        and side_pnl < 0.0
+    )
+    if side_blocked and not blocked:
+        result.update(
+            blocked=True,
+            reason="recent_trusted_side_loss",
+            policy="recent_trusted_side_loss_pauses_unvalidated_training_entries",
+        )
+    result.update(
+        {
+            "side_sample_count": side_sample_count,
+            "side_fee_after_pnl_usdt": side_pnl,
+            "side_minimum_samples": GLOBAL_SIDE_LOSS_MIN_SAMPLES,
+            "side_blocked": side_blocked,
+            "side_lookback_days": side_window.get("lookback_days"),
+        }
+    )
+    return result
 
 
 def _weighted_mean(

@@ -45,12 +45,18 @@ def _opinion(name: str, action: str, *, source_group: str) -> dict:
 def _loss_strategy(side: str, symbol: str = "BTC/USDT") -> dict:
     return {
         "strategy_context_performance": {
-            "available": True, "status": "fresh", "age_seconds": 1.0,
-            "source": "background_performance_snapshot", "failed_labels": [],
+            "available": True,
+            "status": "fresh",
+            "age_seconds": 1.0,
+            "source": "background_performance_snapshot",
+            "failed_labels": [],
         },
         "symbol_side_performance": {
             f"{symbol}|{side}": {
-                "count": 4, "profit": 1.0, "loss": 3.0, "pnl": -2.0,
+                "count": 4,
+                "profit": 1.0,
+                "loss": 3.0,
+                "pnl": -2.0,
                 "profile_scope": "symbol_side",
                 "policy_provenance": {
                     "source": "trusted_closed_position_fee_after_pnl_distribution",
@@ -62,8 +68,12 @@ def _loss_strategy(side: str, symbol: str = "BTC/USDT") -> dict:
 
 
 def _training_support(
-    side: str, strategy: dict, *, verified: bool = False,
-    raw: float = 0.6, symbol: str = "BTC/USDT",
+    side: str,
+    strategy: dict,
+    *,
+    verified: bool = False,
+    raw: float = 0.6,
+    symbol: str = "BTC/USDT",
 ) -> dict:
     from tests.normal_paper_test_fixtures import paper_quality_permissions
 
@@ -71,11 +81,18 @@ def _training_support(
     row = _row("local_ml", raw=raw, objective=0.4)
     row["paper_return_quality_governance"] = (
         paper_quality_permissions()["local_ml"]
-        if verified else {"paper_execution_permission": False}
+        if verified
+        else {"paper_execution_permission": False}
     )
     return assess_paper_model_trade_support(
-        {side: {"evidence": [row]}, opposite: {"evidence": [_row("local_ml", raw=-0.6, objective=-0.8)]}},
-        [], side, execution_cost_pct=0.1, strategy_mode=strategy,
+        {
+            side: {"evidence": [row]},
+            opposite: {"evidence": [_row("local_ml", raw=-0.6, objective=-0.8)]},
+        },
+        [],
+        side,
+        execution_cost_pct=0.1,
+        strategy_mode=strategy,
         symbol=symbol,
     )
 
@@ -92,14 +109,31 @@ def test_recent_trusted_side_loss_blocks_training_without_forcing_opposite(side:
     other = _training_support(opposite, strategy, raw=0.05)
     assert select_normal_paper_trade_side({side: support, opposite: other})["selected"] is False
     other = _training_support(opposite, strategy)
-    assert select_normal_paper_trade_side({side: support, opposite: other})["selected_side"] == opposite
+    assert (
+        select_normal_paper_trade_side({side: support, opposite: other})["selected_side"]
+        == opposite
+    )
 
 
-@pytest.mark.parametrize("mutation", [
-    "unavailable", "expired", "partial_failure", "wrong_source", "few_samples",
-    "incomplete", "inconsistent", "recovered", "untrusted_profile", "all_sides_profile",
-    "other_symbol", "missing_symbol", "global_loss_only", "sample_count_mismatch",
-])
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "unavailable",
+        "expired",
+        "partial_failure",
+        "wrong_source",
+        "few_samples",
+        "incomplete",
+        "inconsistent",
+        "recovered",
+        "untrusted_profile",
+        "all_sides_profile",
+        "other_symbol",
+        "missing_symbol",
+        "global_loss_only",
+        "sample_count_mismatch",
+    ],
+)
 def test_side_loss_guard_ignores_unusable_or_recovered_settlement_evidence(mutation: str) -> None:
     strategy = _loss_strategy("short")
     snapshot = strategy["strategy_context_performance"]
@@ -146,15 +180,152 @@ def test_symbol_side_loss_guard_matches_canonical_instrument(symbol: str) -> Non
     assert support["recent_side_loss_guard"]["blocked"] is True
 
 
-def test_losses_in_both_global_sides_do_not_stop_other_instruments() -> None:
-    strategy = _loss_strategy("short")
-    strategy["side_performance_multiday"] = {
-        side: {"count": 500, "profit": 10.0, "loss": 100.0, "pnl": -90.0}
-        for side in ("long", "short")
+def _side_window(
+    count: int, pnl: float, *, profit: float | None = None, loss: float | None = None
+) -> dict:
+    profit = profit if profit is not None else max(pnl, 0.0) + 1.0
+    loss = loss if loss is not None else max(-pnl, 0.0) + 1.0
+    return {
+        "count": count,
+        "profit": profit,
+        "loss": loss,
+        "pnl": pnl,
+        "profile_scope": "side",
+        "lookback_days": 5.0,
+        "policy_provenance": {
+            "source": "trusted_closed_position_fee_after_pnl_distribution",
+            "sample_count": count,
+        },
     }
-    for side in ("long", "short"):
-        support = _training_support(side, strategy, symbol="ETH/USDT")
-        assert select_normal_paper_trade_side({side: support})["selected"] is True
+
+
+@pytest.mark.parametrize("side", ["long", "short"])
+def test_trusted_whole_side_loss_pauses_training_on_every_instrument(side: str) -> None:
+    # A side losing across the whole market never reaches four samples on any
+    # single symbol, so the instrument guard alone kept admitting longs.
+    strategy = _loss_strategy(side)
+    strategy["symbol_side_performance"] = {}
+    strategy["side_performance_multiday"] = {side: _side_window(60, -11.6)}
+    for symbol in ("BTC/USDT", "ETH/USDT", "SOL/USDT"):
+        support = _training_support(side, strategy, symbol=symbol)
+        guard = support["recent_side_loss_guard"]
+        assert guard["blocked"] is True
+        assert guard["reason"] == "recent_trusted_side_loss"
+        assert guard["policy"] == "recent_trusted_side_loss_pauses_unvalidated_training_entries"
+        assert guard["side_blocked"] is True
+        assert guard["side_sample_count"] == 60
+        assert guard["side_fee_after_pnl_usdt"] == pytest.approx(-11.6)
+        assert guard["execution_scope"] == "paper_training_entry_only"
+        selection = select_normal_paper_trade_side({side: support})
+        assert selection["selected_side"] == "neutral"
+        assert "direction_support_recent_side_loss" in selection["blocking_reasons"]
+    opposite = "short" if side == "long" else "long"
+    other = _training_support(opposite, strategy)
+    assert _training_support(opposite, strategy)["recent_side_loss_guard"]["blocked"] is False
+    assert select_normal_paper_trade_side({opposite: other})["selected_side"] == opposite
+
+
+def test_whole_side_loss_pause_lifts_when_the_side_window_recovers() -> None:
+    strategy = _loss_strategy("long")
+    strategy["symbol_side_performance"] = {}
+    strategy["side_performance_multiday"] = {"long": _side_window(60, 0.5)}
+    support = _training_support("long", strategy)
+    guard = support["recent_side_loss_guard"]
+    assert guard["blocked"] is False
+    assert guard["side_blocked"] is False
+    assert guard["reason"] == "recent_side_loss_guard_not_triggered"
+    assert select_normal_paper_trade_side({"long": support})["selected_side"] == "long"
+
+
+def test_whole_side_loss_pause_lifts_when_losing_trades_age_out() -> None:
+    strategy = _loss_strategy("long")
+    strategy["symbol_side_performance"] = {}
+    strategy["side_performance_multiday"] = {"long": _side_window(29, -11.6)}
+    support = _training_support("long", strategy)
+    assert support["recent_side_loss_guard"]["blocked"] is False
+    assert support["recent_side_loss_guard"]["side_blocked"] is False
+    assert select_normal_paper_trade_side({"long": support})["selected_side"] == "long"
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "unavailable",
+        "expired",
+        "partial_failure",
+        "wrong_source",
+        "untrusted_window",
+        "sample_count_mismatch",
+        "all_sides_window",
+    ],
+)
+def test_whole_side_loss_guard_ignores_unusable_window_evidence(mutation: str) -> None:
+    strategy = _loss_strategy("long")
+    strategy["symbol_side_performance"] = {}
+    window = _side_window(60, -11.6)
+    strategy["side_performance_multiday"] = {"long": window}
+    snapshot = strategy["strategy_context_performance"]
+    if mutation == "unavailable":
+        snapshot["available"] = False
+    elif mutation == "expired":
+        snapshot["status"] = "expired_background_refresh"
+    elif mutation == "partial_failure":
+        snapshot["failed_labels"] = ["side_perf"]
+    elif mutation == "wrong_source":
+        snapshot["source"] = "untrusted"
+    elif mutation == "untrusted_window":
+        window["policy_provenance"]["source"] = "untrusted"
+    elif mutation == "sample_count_mismatch":
+        window["policy_provenance"]["sample_count"] = 50
+    elif mutation == "all_sides_window":
+        window["profile_scope"] = "all"
+    support = _training_support("long", strategy)
+    assert support["recent_side_loss_guard"]["blocked"] is False
+    assert support["recent_side_loss_guard"]["side_blocked"] is False
+    assert select_normal_paper_trade_side({"long": support})["selected_side"] == "long"
+
+
+def test_whole_side_loss_pause_cannot_veto_validated_current_entry_or_contracts() -> None:
+    strategy = _loss_strategy("long")
+    strategy["symbol_side_performance"] = {}
+    strategy["side_performance_multiday"] = {"long": _side_window(60, -11.6)}
+    verified = _training_support("long", strategy, verified=True)
+    assert verified["recent_side_loss_guard"]["blocked"] is True
+    selection = select_normal_paper_trade_side({"long": verified})
+    assert selection["selection_reason"] == "strategy_edge_selected"
+    assert (
+        normal_paper_entry_contract_reasons(
+            build_normal_paper_trade_contract(
+                symbol="BTC/USDT",
+                side="long",
+                selection_reason=selection["selection_reason"],
+                direction_support=selection["selected_support"],
+            )
+        )
+        == []
+    )
+
+    training = _training_support("long", strategy)
+    training["paper_training_only"] = True
+    assert (
+        build_normal_paper_trade_contract(
+            symbol="BTC/USDT",
+            side="long",
+            selection_reason="paper_training_entry",
+            direction_support=training,
+        )
+        == {}
+    )
+
+
+def test_instrument_loss_does_not_pause_the_whole_side_on_other_instruments() -> None:
+    strategy = _loss_strategy("short")
+    support = _training_support("short", strategy, symbol="ETH/USDT")
+    guard = support["recent_side_loss_guard"]
+    assert guard["blocked"] is False
+    assert guard["side_blocked"] is False
+    assert guard["side_sample_count"] == 0
+    assert select_normal_paper_trade_side({"short": support})["selected_side"] == "short"
 
 
 def test_recent_side_loss_cannot_veto_independently_validated_current_entry() -> None:
@@ -162,7 +333,9 @@ def test_recent_side_loss_cannot_veto_independently_validated_current_entry() ->
     selection = select_normal_paper_trade_side({"short": support})
     assert selection["selection_reason"] == "strategy_edge_selected"
     contract = build_normal_paper_trade_contract(
-        symbol="BTC/USDT", side="short", selection_reason=selection["selection_reason"],
+        symbol="BTC/USDT",
+        side="short",
+        selection_reason=selection["selection_reason"],
         direction_support=selection["selected_support"],
     )
     assert normal_paper_entry_contract_reasons(contract) == []
@@ -171,32 +344,60 @@ def test_recent_side_loss_cannot_veto_independently_validated_current_entry() ->
 def test_direct_training_contract_cannot_bypass_recent_side_loss_guard() -> None:
     support = _training_support("short", _loss_strategy("short"))
     support["paper_training_only"] = True
-    assert build_normal_paper_trade_contract(
-        symbol="BTC/USDT", side="short", selection_reason="paper_training_entry",
-        direction_support=support,
-    ) == {}
+    assert (
+        build_normal_paper_trade_contract(
+            symbol="BTC/USDT",
+            side="short",
+            selection_reason="paper_training_entry",
+            direction_support=support,
+        )
+        == {}
+    )
 
 
 @pytest.mark.parametrize("validated", [False, True])
-@pytest.mark.parametrize(("source", "cohort", "family"), [
-    ("local_ml", "a|long|30", "local_ml"),
-    ("server_profit", "local_ai_tools|a|long|30", "local_ai_tools"),
-])
+@pytest.mark.parametrize(
+    ("source", "cohort", "family"),
+    [
+        ("local_ml", "a|long|30", "local_ml"),
+        ("server_profit", "local_ai_tools|a|long|30", "local_ai_tools"),
+    ],
+)
 def test_versioned_cross_symbol_feedback_only_restricts_training(validated, source, cohort, family):
     from tests.normal_paper_test_fixtures import paper_quality_permissions
 
-    entry = {**_row(source), "model_version": "a",
-             "paper_return_quality_governance": paper_quality_permissions()["local_ml"],
-             "paper_training_only": not validated}
+    entry = {
+        **_row(source),
+        "model_version": "a",
+        "paper_return_quality_governance": paper_quality_permissions()["local_ml"],
+        "paper_training_only": not validated,
+    }
     # Training entries are sized under the training budget, so their guard
     # compares the settlements of that budget only.
     training_cohort = f"{cohort}|cap{PAPER_TRAINING_SINGLE_TRADE_RISK_FRACTION:g}"
-    strategy = {"paper_training_settlements": {"status": "complete", "profiles": {
-        training_cohort: {"sample_count": 5, "symbol_count": 4, "losing_symbols": 3, "net_usdt": -4},
-    }}}
+    strategy = {
+        "paper_training_settlements": {
+            "status": "complete",
+            "profiles": {
+                training_cohort: {
+                    "sample_count": 5,
+                    "symbol_count": 4,
+                    "losing_symbols": 3,
+                    "net_usdt": -4,
+                },
+            },
+        }
+    }
     support = assess_paper_model_trade_support(
-        {"long": {"evidence": [entry]}, "short": {"evidence": [_row(source, raw=-1, objective=-1)]}},
-        [], "long", execution_cost_pct=0.1, strategy_mode=strategy, symbol="NEW/USDT",
+        {
+            "long": {"evidence": [entry]},
+            "short": {"evidence": [_row(source, raw=-1, objective=-1)]},
+        },
+        [],
+        "long",
+        execution_cost_pct=0.1,
+        strategy_mode=strategy,
+        symbol="NEW/USDT",
     )
     feedback = support["recent_side_loss_guard"]["training_cohort"]
     assert feedback["blocked"]
@@ -208,10 +409,15 @@ def test_versioned_cross_symbol_feedback_only_restricts_training(validated, sour
     selection = select_normal_paper_trade_side({"long": support})
     assert selection["selected"] is validated
     if not validated:
-        assert build_normal_paper_trade_contract(
-            symbol="NEW/USDT", side="long", selection_reason="paper_training_entry",
-            direction_support=support,
-        ) == {}
+        assert (
+            build_normal_paper_trade_contract(
+                symbol="NEW/USDT",
+                side="long",
+                selection_reason="paper_training_entry",
+                direction_support=support,
+            )
+            == {}
+        )
 
 
 def test_training_loss_feedback_is_scoped_to_the_training_risk_budget():
@@ -219,18 +425,27 @@ def test_training_loss_feedback_is_scoped_to_the_training_risk_budget():
 
     old_cap = 0.005
     training_cap = PAPER_TRAINING_SINGLE_TRADE_RISK_FRACTION
-    entry = {**_row("local_ml"), "model_version": "a",
-             "paper_return_quality_governance": paper_quality_permissions()["local_ml"],
-             "paper_training_only": True}
+    entry = {
+        **_row("local_ml"),
+        "model_version": "a",
+        "paper_return_quality_governance": paper_quality_permissions()["local_ml"],
+        "paper_training_only": True,
+    }
     losing = {"sample_count": 5, "symbol_count": 4, "losing_symbols": 3, "net_usdt": -4}
 
     def guard_for(profiles, scope):
         strategy = {"paper_training_settlements": {"status": "complete", "profiles": profiles}}
         support = assess_directional_entry_support(
-            {"long": {"evidence": [entry]},
-             "short": {"evidence": [_row("local_ml", raw=-1, objective=-1)]}},
-            [], "long", support_scope=scope,
-            execution_cost_pct=0.1, strategy_mode=strategy, symbol="NEW/USDT",
+            {
+                "long": {"evidence": [entry]},
+                "short": {"evidence": [_row("local_ml", raw=-1, objective=-1)]},
+            },
+            [],
+            "long",
+            support_scope=scope,
+            execution_cost_pct=0.1,
+            strategy_mode=strategy,
+            symbol="NEW/USDT",
         )
         return support["recent_side_loss_guard"]
 
@@ -258,8 +473,11 @@ def test_qualified_model_keeps_normal_entry_with_unqualified_observation_tools(
     qualified["paper_return_quality_governance"] = {
         "paper_execution_permission": True,
         "paper_execution_evidence": {
-            "sample_count": 30, "average_return": 0.3, "return_lcb": 0.2,
-            "profit_factor": 2.0, "profit_factor_above_break_even": True,
+            "sample_count": 30,
+            "average_return": 0.3,
+            "return_lcb": 0.2,
+            "profit_factor": 2.0,
+            "profit_factor_above_break_even": True,
         },
         "break_even_contract": {
             "average_return_above_zero": True,
@@ -274,14 +492,19 @@ def test_qualified_model_keeps_normal_entry_with_unqualified_observation_tools(
     }
     competition = {
         "long": {"evidence": [qualified, observation]},
-        "short": {"evidence": [
-            _row(qualified_source, raw=-0.6, objective=-0.8),
-            _row("timeseries", raw=10.0, objective=8.0),
-        ]},
+        "short": {
+            "evidence": [
+                _row(qualified_source, raw=-0.6, objective=-0.8),
+                _row("timeseries", raw=10.0, objective=8.0),
+            ]
+        },
     }
 
     support = assess_paper_model_trade_support(
-        competition, [], "long", execution_cost_pct=0.1,
+        competition,
+        [],
+        "long",
+        execution_cost_pct=0.1,
     )
     selection = select_normal_paper_trade_side({"long": support})
 
@@ -294,7 +517,9 @@ def test_qualified_model_keeps_normal_entry_with_unqualified_observation_tools(
     assert competition["long"]["evidence"] == [qualified, observation]
 
     training = summarize_paper_quantitative_evidence(
-        competition, "long", execution_cost_pct=0.1,
+        competition,
+        "long",
+        execution_cost_pct=0.1,
         support_scope=PAPER_TRAINING_ENTRY_SCOPE,
     )
     assert training["positive_quant_sources"] == sorted(
@@ -310,7 +535,9 @@ def test_negative_objective_with_unproven_history_uses_bounded_training_entry() 
             "long": {"evidence": [row]},
             "short": {"evidence": [_row("local_ml", raw=-0.6, objective=-0.8)]},
         },
-        [], "long", execution_cost_pct=0.1,
+        [],
+        "long",
+        execution_cost_pct=0.1,
     )
 
     selection = select_normal_paper_trade_side({"long": support})
@@ -321,11 +548,19 @@ def test_negative_objective_with_unproven_history_uses_bounded_training_entry() 
 
 
 @pytest.mark.parametrize("side", ["long", "short"])
-@pytest.mark.parametrize("raw,loss_probability,selected", [
-    (0.6, 0.3, True), (0.05, 0.3, False), (0.6, 0.7, False),
-])
+@pytest.mark.parametrize(
+    "raw,loss_probability,selected",
+    [
+        (0.6, 0.3, True),
+        (0.05, 0.3, False),
+        (0.6, 0.7, False),
+    ],
+)
 def test_training_direction_never_inherits_ordinary_quality_permission(
-    side, raw, loss_probability, selected,
+    side,
+    raw,
+    loss_probability,
+    selected,
 ) -> None:
     opposite = "short" if side == "long" else "long"
     row = _row("local_ml", raw=raw, objective=raw - 0.1)
@@ -334,8 +569,11 @@ def test_training_direction_never_inherits_ordinary_quality_permission(
     row["paper_return_quality_governance"] = {
         "paper_execution_permission": True,
         "paper_execution_evidence": {
-            "sample_count": 30, "average_return": 0.3, "return_lcb": 0.2,
-            "profit_factor": 2.0, "profit_factor_above_break_even": True,
+            "sample_count": 30,
+            "average_return": 0.3,
+            "return_lcb": 0.2,
+            "profit_factor": 2.0,
+            "profit_factor_above_break_even": True,
         },
         "break_even_contract": {
             "average_return_above_zero": True,
@@ -348,7 +586,9 @@ def test_training_direction_never_inherits_ordinary_quality_permission(
             side: {"evidence": [row]},
             opposite: {"evidence": [_row("local_ml", raw=-raw, objective=-raw - 0.1)]},
         },
-        [], side, execution_cost_pct=0.1,
+        [],
+        side,
+        execution_cost_pct=0.1,
     )
     selection = select_normal_paper_trade_side({side: support})
     assert selection["selected"] is selected
@@ -358,17 +598,23 @@ def test_training_direction_never_inherits_ordinary_quality_permission(
         assert support["paper_training_only"] is True
         assert selection["selection_reason"] == "paper_training_entry"
         contract = build_normal_paper_trade_contract(
-            symbol="BTC/USDT", side=side,
+            symbol="BTC/USDT",
+            side=side,
             selection_reason=selection["selection_reason"],
             direction_support=selection["selected_support"],
         )
         assert contract["authorized"] is True
         assert contract["paper_training_only"] is True
         assert contract["production_permission"] is False
-        assert build_normal_paper_trade_contract(
-            symbol="BTC/USDT", side=side, selection_reason="strategy_edge_selected",
-            direction_support=selection["selected_support"],
-        ) == {}
+        assert (
+            build_normal_paper_trade_contract(
+                symbol="BTC/USDT",
+                side=side,
+                selection_reason="strategy_edge_selected",
+                direction_support=selection["selected_support"],
+            )
+            == {}
+        )
 
 
 @pytest.mark.parametrize("side", ["long", "short"])
@@ -382,12 +628,16 @@ def test_negative_qualified_tool_cannot_hide_positive_training_direction(side) -
     support = assess_paper_model_trade_support(
         {
             side: {"evidence": [training, tool]},
-            opposite: {"evidence": [
-                _row("local_ml", raw=-0.6, objective=-0.8),
-                _row("server_profit", raw=0.6, objective=-0.2),
-            ]},
+            opposite: {
+                "evidence": [
+                    _row("local_ml", raw=-0.6, objective=-0.8),
+                    _row("server_profit", raw=0.6, objective=-0.2),
+                ]
+            },
         },
-        [], side, execution_cost_pct=0.1,
+        [],
+        side,
+        execution_cost_pct=0.1,
     )
     selection = select_normal_paper_trade_side({side: support})
     assert support["eligible"] is True
@@ -398,7 +648,7 @@ def test_negative_qualified_tool_cannot_hide_positive_training_direction(side) -
 
 def test_governed_candidate_still_requires_positive_objective_evidence() -> None:
     support = assess_directional_entry_support(
-        {"long": {"evidence": [_row("local_ml")] }},
+        {"long": {"evidence": [_row("local_ml")]}},
         [
             _opinion("trend", "long", source_group="llm:trend"),
             _opinion("momentum", "long", source_group="llm:momentum"),
@@ -510,9 +760,7 @@ def test_two_independent_expert_groups_can_block_strong_opposition() -> None:
 
     assert support["eligible"] is False
     assert support["strong_expert_opposition"] is True
-    assert "direction_support_strong_expert_opposition" in support[
-        "blocking_reasons"
-    ]
+    assert "direction_support_strong_expert_opposition" in support["blocking_reasons"]
 
 
 def test_observation_only_experts_do_not_count_as_directional_opposition() -> None:
@@ -579,9 +827,7 @@ def test_explicitly_eligible_experts_still_count_as_directional_opposition() -> 
 
     assert support["eligible"] is False
     assert support["strong_expert_opposition"] is True
-    assert "direction_support_strong_expert_opposition" in support[
-        "blocking_reasons"
-    ]
+    assert "direction_support_strong_expert_opposition" in support["blocking_reasons"]
 
 
 def test_observation_only_expert_opposition_does_not_block_governed_candidate() -> None:
@@ -624,7 +870,7 @@ def test_observation_only_expert_opposition_does_not_block_governed_candidate() 
     [
         ({"long": {"evidence": []}}, 0.1, "direction_support_quant_evidence_missing"),
         (
-            {"long": {"evidence": [_row("local_ml")] }},
+            {"long": {"evidence": [_row("local_ml")]}},
             None,
             "direction_support_execution_cost_incomplete",
         ),
@@ -662,7 +908,7 @@ def test_paper_support_rejects_incomplete_market_or_cost_facts(
 
 def test_support_fingerprint_detects_tampering() -> None:
     support = assess_paper_model_trade_support(
-        {"short": {"evidence": [_row("local_ml")] }},
+        {"short": {"evidence": [_row("local_ml")]}},
         [],
         "short",
         execution_cost_pct=0.1,
@@ -679,9 +925,7 @@ def test_paper_quantitative_summary_is_available_before_expert_support() -> None
     server_profit = _row("server_profit", raw=0.35, objective=-0.1)
     timeseries = _row("timeseries", raw=0.25, objective=0.05)
     for row, probability in ((local_ml, 0.5), (server_profit, 0.3), (timeseries, 0.2)):
-        row["return_distribution_contract"] = {
-            "tail_loss_probability": probability
-        }
+        row["return_distribution_contract"] = {"tail_loss_probability": probability}
 
     summary = summarize_paper_quantitative_evidence(
         {"long": {"evidence": [local_ml, server_profit, timeseries]}},
@@ -713,9 +957,7 @@ def test_paper_quantitative_summary_never_averages_different_horizons() -> None:
     assert summary["expected_net_return_pct"] == pytest.approx(0.7)
     assert summary["objective_net_return_pct"] == pytest.approx(0.3)
     assert summary["quant_family_summaries"][0]["sources"] == ["timeseries"]
-    assert summary["horizon_selection_policy"] == (
-        "best_fee_after_return_coherent_horizon"
-    )
+    assert summary["horizon_selection_policy"] == ("best_fee_after_return_coherent_horizon")
 
     support = assess_paper_model_trade_support(
         {"long": {"evidence": [server_profit, timeseries]}},
@@ -787,9 +1029,7 @@ def test_two_independent_quant_families_must_prefer_the_same_side() -> None:
     assert support["eligible"] is True
     assert support["quant_evidence_families"] == ["local_ai_tools", "local_ml"]
 
-    competition["short"]["evidence"][1] = _row(
-        "timeseries", raw=0.8, objective=0.6
-    )
+    competition["short"]["evidence"][1] = _row("timeseries", raw=0.8, objective=0.6)
     conflicted = assess_paper_model_trade_support(
         competition,
         [],
@@ -800,9 +1040,7 @@ def test_two_independent_quant_families_must_prefer_the_same_side() -> None:
     assert conflicted["eligible"] is False
     assert conflicted["quant_evidence_families"] == ["local_ml"]
     assert conflicted["conflicting_quant_families"] == ["local_ai_tools"]
-    assert "direction_support_quant_family_conflict" in conflicted[
-        "blocking_reasons"
-    ]
+    assert "direction_support_quant_family_conflict" in conflicted["blocking_reasons"]
 
 
 def test_paper_positive_mean_uses_negative_downside_as_risk_evidence() -> None:
@@ -887,14 +1125,19 @@ def test_negative_objective_family_cannot_veto_cost_complete_training_entry(side
         }
     competition = {
         side: {"evidence": [positive, negative]},
-        opposite: {"evidence": [
-            _row("local_ml", raw=-1.4951299186, objective=-3.45),
-            _row("timeseries", raw=-1.112952, objective=-3.07),
-        ]},
+        opposite: {
+            "evidence": [
+                _row("local_ml", raw=-1.4951299186, objective=-3.45),
+                _row("timeseries", raw=-1.112952, objective=-3.07),
+            ]
+        },
     }
 
     support = assess_paper_model_trade_support(
-        competition, [], side, execution_cost_pct=0.126794,
+        competition,
+        [],
+        side,
+        execution_cost_pct=0.126794,
     )
     selection = select_normal_paper_trade_side({side: support})
 
@@ -910,17 +1153,24 @@ def test_negative_objective_family_cannot_veto_cost_complete_training_entry(side
 
 def test_negative_objective_families_without_quality_contract_cannot_authorize_entry() -> None:
     competition = {
-        "long": {"evidence": [
-            _row("local_ml", raw=0.6, objective=-0.2),
-            _row("timeseries", raw=0.8, objective=0.05),
-        ]},
-        "short": {"evidence": [
-            _row("local_ml", raw=-0.6, objective=-0.9),
-            _row("timeseries", raw=-0.8, objective=-1.0),
-        ]},
+        "long": {
+            "evidence": [
+                _row("local_ml", raw=0.6, objective=-0.2),
+                _row("timeseries", raw=0.8, objective=0.05),
+            ]
+        },
+        "short": {
+            "evidence": [
+                _row("local_ml", raw=-0.6, objective=-0.9),
+                _row("timeseries", raw=-0.8, objective=-1.0),
+            ]
+        },
     }
     support = assess_paper_model_trade_support(
-        competition, [], "long", execution_cost_pct=0.1,
+        competition,
+        [],
+        "long",
+        execution_cost_pct=0.1,
     )
     selection = select_normal_paper_trade_side({"long": support})
     assert selection["selected"] is False
@@ -942,9 +1192,7 @@ def test_quality_observation_allows_positive_mean_with_negative_lcb() -> None:
             "selected_horizon_minutes": 30.0,
             "horizon_cohort_selection": {"selected_horizon_minutes": 30.0},
             "long": {"evidence": [long_row]},
-            "short": {
-                "evidence": [_row("local_ml", raw=-0.2, objective=-0.4)]
-            },
+            "short": {"evidence": [_row("local_ml", raw=-0.2, objective=-0.4)]},
         },
         [],
         "long",
@@ -1044,9 +1292,7 @@ def test_quality_observation_still_rejects_high_loss_probability() -> None:
     support = assess_paper_model_trade_support(
         {
             "long": {"evidence": [long_row]},
-            "short": {
-                "evidence": [_row("local_ml", raw=-0.2, objective=-0.4)]
-            },
+            "short": {"evidence": [_row("local_ml", raw=-0.2, objective=-0.4)]},
         },
         [],
         "long",
