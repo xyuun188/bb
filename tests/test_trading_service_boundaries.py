@@ -7804,6 +7804,99 @@ async def test_okx_balance_snapshot_reuses_fresh_cache_between_calls() -> None:
 
 
 @pytest.mark.asyncio
+async def test_okx_balance_snapshot_retries_transient_50001_and_recovers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(trading_service, "OKX_BALANCE_TRANSIENT_RETRY_DELAY_SECONDS", 0.0)
+    service = TradingService.__new__(TradingService)
+    service._safe_float = TradingService._safe_float.__get__(service, TradingService)
+    service._okx_live = None
+    service._okx_balance_snapshot_cache = {}
+    service._okx_balance_snapshot_locks = {}
+
+    class Flaky50001Executor:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def get_balance_snapshot(self, _asset: str) -> dict[str, Any]:
+            self.calls += 1
+            if self.calls < 3:
+                return {
+                    "free": 0.0,
+                    "used": 0.0,
+                    "total": 0.0,
+                    "error": 'okx {"code":"50001","data":[],"msg":"Service temporarily unavailable"}',
+                }
+            return {
+                "free": 3831.17,
+                "used": 0.0,
+                "total": 3831.17,
+                "cash": 3831.17,
+                "equity": 3831.17,
+                "allocatable": 3831.17,
+            }
+
+    executor = Flaky50001Executor()
+    service._okx_paper = executor
+
+    snapshot = await service._get_okx_balance_snapshot_for_mode("paper")
+
+    assert snapshot == {
+        "free": 3831.17,
+        "used": 0.0,
+        "total": 3831.17,
+        "cash": 3831.17,
+        "equity": 3831.17,
+        "allocatable": 3831.17,
+    }
+    assert executor.calls == 3
+
+
+@pytest.mark.asyncio
+async def test_okx_balance_snapshot_does_not_retry_non_temporary_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(trading_service, "OKX_BALANCE_TRANSIENT_RETRY_DELAY_SECONDS", 0.0)
+    service = TradingService.__new__(TradingService)
+    service._safe_float = TradingService._safe_float.__get__(service, TradingService)
+    service._okx_live = None
+    service._okx_balance_snapshot_cache = {}
+    service._okx_balance_snapshot_locks = {}
+
+    class NonTransientErrorExecutor:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def get_balance_snapshot(self, _asset: str) -> dict[str, Any]:
+            self.calls += 1
+            return {
+                "free": 0.0,
+                "used": 0.0,
+                "total": 0.0,
+                "error": "Invalid API key",
+            }
+
+    class UnavailableFallbackExecutor:
+        def __init__(self, **_kwargs: Any) -> None:
+            pass
+
+        async def initialize(self) -> None:
+            raise RuntimeError("fallback disabled")
+
+        async def shutdown(self) -> None:
+            pass
+
+    monkeypatch.setattr(trading_service, "OKXExecutor", UnavailableFallbackExecutor)
+    executor = NonTransientErrorExecutor()
+    service._okx_paper = executor
+
+    snapshot = await service._get_okx_balance_snapshot_for_mode("paper")
+
+    assert snapshot is None
+    assert executor.calls == 1
+
+
+@pytest.mark.asyncio
 async def test_okx_balance_snapshot_waits_for_inflight_refresh_without_account_gap() -> None:
     service = TradingService.__new__(TradingService)
     service._safe_float = TradingService._safe_float.__get__(service, TradingService)

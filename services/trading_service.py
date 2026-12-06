@@ -502,6 +502,12 @@ LOCAL_QUANT_MARKET_PREFILTER_ENABLED = True
 OKX_BALANCE_SNAPSHOT_FRESH_SECONDS = 15.0
 OKX_BALANCE_SNAPSHOT_STALE_SECONDS = 120.0
 OKX_BALANCE_SNAPSHOT_CONTENTION_WAIT_SECONDS = 12.0
+# The OKX demo balance endpoint intermittently answers 50001 within a few
+# hundred milliseconds while the very next request succeeds.  Retry only that
+# fast exchange-side temporary error; a timeout keeps the single-attempt
+# budget and the fresh-executor fallback below.
+OKX_BALANCE_TRANSIENT_RETRY_ATTEMPTS = 3
+OKX_BALANCE_TRANSIENT_RETRY_DELAY_SECONDS = 0.5
 MARKET_OPEN_POSITIONS_CONTEXT_TTL_SECONDS = 30.0
 NEW_PAIR_PAUSE_CONTEXT_TTL_SECONDS = 5.0
 # Shadow maintenance is low priority; keep each market-only batch within the
@@ -16304,9 +16310,10 @@ class TradingService(ModelTrainingCoordinatorMixin):
             fallback = OKXExecutor(mode=selected_mode, load_markets_on_initialize=False)
             try:
                 await asyncio.wait_for(fallback.initialize(), timeout=12.0)
-                snapshot = await asyncio.wait_for(
-                    fallback.get_balance_snapshot("USDT"),
-                    timeout=10.0,
+                snapshot = await self._fetch_okx_balance_snapshot_with_transient_retry(
+                    fallback,
+                    selected_mode,
+                    timeout_seconds=10.0,
                 )
                 remembered = self._remember_okx_balance_snapshot_for_mode(selected_mode, snapshot)
                 if remembered is None:
@@ -16420,8 +16427,10 @@ class TradingService(ModelTrainingCoordinatorMixin):
                     return fallback_snapshot
                 return None
             try:
-                snapshot = await asyncio.wait_for(
-                    executor.get_balance_snapshot("USDT"), timeout=8.0
+                snapshot = await self._fetch_okx_balance_snapshot_with_transient_retry(
+                    executor,
+                    selected_mode,
+                    timeout_seconds=8.0,
                 )
                 remembered = self._remember_okx_balance_snapshot_for_mode(selected_mode, snapshot)
                 if remembered is None:
@@ -16458,6 +16467,43 @@ class TradingService(ModelTrainingCoordinatorMixin):
                 if fallback_snapshot:
                     return fallback_snapshot
                 return None
+
+    async def _fetch_okx_balance_snapshot_with_transient_retry(
+        self,
+        executor: Any,
+        mode: str,
+        *,
+        timeout_seconds: float,
+    ) -> dict[str, Any] | None:
+        """Read one OKX balance snapshot, retrying only fast temporary errors.
+
+        One attempt made every read fail closed whenever OKX answered 50001,
+        even though a verified snapshot was available moments later.  The
+        retry is bounded and re-reads the exchange; it never reuses an
+        unverified snapshot.
+        """
+
+        snapshot: dict[str, Any] | None = None
+        for attempt in range(1, OKX_BALANCE_TRANSIENT_RETRY_ATTEMPTS + 1):
+            snapshot = await asyncio.wait_for(
+                executor.get_balance_snapshot("USDT"),
+                timeout=timeout_seconds,
+            )
+            if self._remember_okx_balance_snapshot_for_mode(mode, snapshot) is not None:
+                return snapshot
+            error = snapshot.get("error") if isinstance(snapshot, dict) else None
+            if (
+                attempt >= OKX_BALANCE_TRANSIENT_RETRY_ATTEMPTS
+                or not is_okx_temporary_service_error(error)
+            ):
+                return snapshot
+            logger.info(
+                "OKX balance temporary service error, retrying balance read",
+                mode=mode,
+                attempt=attempt,
+            )
+            await asyncio.sleep(OKX_BALANCE_TRANSIENT_RETRY_DELAY_SECONDS)
+        return snapshot
 
     def _schedule_okx_balance_snapshot_refresh(self, mode: str) -> None:
         selected_mode = "live" if mode == "live" else "paper"
