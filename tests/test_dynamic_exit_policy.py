@@ -141,8 +141,7 @@ def test_dynamic_exit_execution_contract_allows_explicit_planned_stop() -> None:
 
 
 def test_execution_last_crossed_stop_cannot_be_hidden_by_profitable_mark() -> None:
-    position = _position(current_price=101.0, unrealized_pnl=10.0,
-                         protection_trigger_price=97.0)
+    position = _position(current_price=101.0, unrealized_pnl=10.0, protection_trigger_price=97.0)
     result = apply_dynamic_exit(_decision(), [position])
     assert result.planned_stop_crossed is True
     assert result.hard_risk is True
@@ -151,8 +150,12 @@ def test_execution_last_crossed_stop_cannot_be_hidden_by_profitable_mark() -> No
 
 def test_current_taker_exit_fee_prevents_false_profit_after_discounted_entry() -> None:
     position = _position(
-        current_price=100.05, notional_usdt=1000.5, unrealized_pnl=0.5,
-        peak_unrealized_pnl=0.5, entry_fee_usdt=0.2, exit_fee_rate=0.0005,
+        current_price=100.05,
+        notional_usdt=1000.5,
+        unrealized_pnl=0.5,
+        peak_unrealized_pnl=0.5,
+        entry_fee_usdt=0.2,
+        exit_fee_rate=0.0005,
     )
 
     result = apply_dynamic_exit(_decision(), [position])
@@ -165,7 +168,9 @@ def test_current_taker_exit_fee_prevents_false_profit_after_discounted_entry() -
 
 def test_missing_account_exit_fee_cannot_block_a_crossed_planned_stop() -> None:
     position = _position(
-        current_price=97.0, notional_usdt=970.0, unrealized_pnl=-30.0,
+        current_price=97.0,
+        notional_usdt=970.0,
+        unrealized_pnl=-30.0,
         peak_unrealized_pnl=0.0,
     )
     position["current_management_contract"]["management_eligible"] = False
@@ -210,6 +215,43 @@ def test_profit_retrace_generates_continuous_fraction_and_overrides_legacy_size(
     assert result.policy_provenance["fallback_reason"] == ""
     assert result.execution_cost_complete is True
     assert result.current_management_contract_complete is True
+
+
+def test_profit_lock_scales_from_one_r_to_take_profit_distance() -> None:
+    # The default fixture declares a 100 USDT take-profit distance against a
+    # 20 USDT planned risk (5R).  Locking must stay at zero through 1R and
+    # then rise gradually instead of harvesting the whole gain at 1R.
+    def assessment_at(net_pnl_ratio: float):
+        position = _position(
+            current_price=100.0 + 2.0 * net_pnl_ratio,
+            notional_usdt=1000.0 * (1 + 0.02 * net_pnl_ratio),
+            unrealized_pnl=20.0 * net_pnl_ratio,
+            peak_unrealized_pnl=20.0 * net_pnl_ratio,
+        )
+        return apply_dynamic_exit(_decision(), [position])
+
+    below_trigger = assessment_at(0.5)
+    assert below_trigger.lifecycle_net_pnl_usdt > 0.0
+    assert below_trigger.profit_lock_pressure == 0.0
+    assert below_trigger.eligible is False
+
+    at_one_r = assessment_at(1.0)
+    assert at_one_r.profit_lock_pressure == 0.0
+
+    partial = assessment_at(2.0)
+    assert 0.0 < partial.profit_lock_pressure < 0.5
+    assert partial.eligible is True
+    assert partial.close_fraction == pytest.approx(partial.profit_lock_pressure)
+
+    large = assessment_at(4.5)
+    assert 0.8 < large.profit_lock_pressure < 1.0
+    assert large.close_fraction == pytest.approx(large.profit_lock_pressure)
+
+    # Once the fee-after profit reaches the take-profit distance the lock is
+    # complete.  (The fixture's management contract turns incomplete once the
+    # price passes the take-profit price, so only pressure is asserted here.)
+    full = assessment_at(5.5)
+    assert full.profit_lock_pressure == 1.0
 
 
 def test_recent_confirmed_partial_exit_waits_for_a_new_observation_window() -> None:
@@ -369,8 +411,10 @@ def test_explicit_model_close_recommendation_enters_risk_comparison() -> None:
     assert result.model_requested_close_fraction == pytest.approx(0.25)
     assert result.model_exit_confidence == pytest.approx(0.8)
     assert result.model_exit_pressure == pytest.approx(0.2)
-    assert result.profit_lock_pressure > 0.0
-    assert result.close_fraction > result.profit_lock_pressure
+    # A 0.5R fee-after gain is below the 1R profit-lock trigger, so the exit
+    # comes from the model's explicit close request rather than the lock.
+    assert result.profit_lock_pressure == 0.0
+    assert result.close_fraction == pytest.approx(0.2)
     assert result.close_fraction < 1.0
 
 
@@ -462,7 +506,8 @@ def test_loss_alone_cannot_trigger_system_reduction_before_planned_stop() -> Non
 @pytest.mark.parametrize("side", ["long", "short"])
 @pytest.mark.parametrize("concentration", [1e-8, 0.01, 0.5, 1.0])
 def test_concentration_cannot_authorize_loss_reduction_from_its_own_pressure(
-    side: str, concentration: float,
+    side: str,
+    concentration: float,
 ) -> None:
     decision = _decision()
     decision.action = Action.CLOSE_LONG if side == "long" else Action.CLOSE_SHORT
@@ -510,7 +555,8 @@ def test_concentration_still_amplifies_independently_authorized_loss_exit(
     decision.feature_snapshot = {"returns_1": -0.001, "returns_5": -0.002}
     if authority == "model":
         decision.raw_response["model_exit_recommendation"] = {
-            "requested_close_fraction": 0.4, "confidence": 0.8,
+            "requested_close_fraction": 0.4,
+            "confidence": 0.8,
         }
     price = {"market": 98.9, "model": 99.7, "hard_stop": 97.0}[authority]
     position = _position(
@@ -536,21 +582,28 @@ def test_concentration_still_amplifies_independently_authorized_loss_exit(
 @pytest.mark.parametrize("side", ["long", "short"])
 @pytest.mark.parametrize("historical_quality_ready", [True, False])
 def test_paper_entry_hold_profit_and_stop_contracts_remain_compatible(
-    side: str, historical_quality_ready: bool,
+    side: str,
+    historical_quality_ready: bool,
 ) -> None:
     permissions = paper_quality_permissions()
     permissions["local_ml"]["paper_execution_permission"] = historical_quality_ready
     support = {
-        "eligible": True, "selected_side": side,
-        "prediction_horizon_minutes": 240, "expected_net_return_pct": 0.4,
-        "raw_expected_return_pct": 0.5, "objective_net_return_pct": 0.1,
-        "loss_probability": 0.4, "quant_evidence_families": ["local_ml"],
-        "quant_quality_permissions": permissions, "current_edge_validated": True,
+        "eligible": True,
+        "selected_side": side,
+        "prediction_horizon_minutes": 240,
+        "expected_net_return_pct": 0.4,
+        "raw_expected_return_pct": 0.5,
+        "objective_net_return_pct": 0.1,
+        "loss_probability": 0.4,
+        "quant_evidence_families": ["local_ml"],
+        "quant_quality_permissions": permissions,
+        "current_edge_validated": True,
         "strong_expert_opposition": False,
     }
     selection = select_normal_paper_trade_side({side: support})
     contract = build_normal_paper_trade_contract(
-        symbol="BTC/USDT", side=side,
+        symbol="BTC/USDT",
+        side=side,
         selection_reason=selection["selection_reason"],
         direction_support=selection["selected_support"],
     )
@@ -559,7 +612,8 @@ def test_paper_entry_hold_profit_and_stop_contracts_remain_compatible(
     assert normal_paper_entry_contract_reasons(contract) == []
 
     lost_edge = reconcile_normal_paper_trade_contract(
-        contract, {"expected_net_return_pct": -0.1, "return_lcb_pct": -0.2},
+        contract,
+        {"expected_net_return_pct": -0.1, "return_lcb_pct": -0.2},
     )
     assert lost_edge["authorized"] is False
     assert normal_paper_entry_contract_reasons(lost_edge)
@@ -568,8 +622,11 @@ def test_paper_entry_hold_profit_and_stop_contracts_remain_compatible(
     for stage, move in (("noise", 0.3), ("profit", -1.0), ("stop", 3.0)):
         price = 100 + sign * move
         position = _position(
-            side=side, current_price=price, notional_usdt=price * 10,
-            unrealized_pnl=-move * 10, peak_unrealized_pnl=0.0,
+            side=side,
+            current_price=price,
+            notional_usdt=price * 10,
+            unrealized_pnl=-move * 10,
+            peak_unrealized_pnl=0.0,
             stop_loss=98.0 if side == "long" else 102.0,
             take_profit=110.0 if side == "long" else 90.0,
         )
@@ -584,8 +641,10 @@ def test_paper_entry_hold_profit_and_stop_contracts_remain_compatible(
             assert allowed is False
         elif stage == "profit":
             assert assessment.lifecycle_net_pnl_usdt > 0
-            assert assessment.profit_lock_pressure > 0
-            assert allowed is True
+            # Profit locking starts only after the fee-after profit covers the
+            # planned risk; a sub-1R gain alone must not be harvested.
+            assert assessment.profit_lock_pressure == 0.0
+            assert allowed is False
         else:
             assert assessment.hard_risk is True
             assert assessment.close_fraction == 1.0
@@ -620,8 +679,8 @@ def test_trusted_funding_profit_adds_lifecycle_profit_lock_pressure() -> None:
     )
     position["current_management_contract"] = {
         **position["current_management_contract"],
-            "funding_fee_usdt": 10.0,
-            "settled_funding_fee": 10.0,
+        "funding_fee_usdt": 10.0,
+        "settled_funding_fee": 10.0,
         "funding_bill_count": 2,
         "funding_fee_source": "okx_account_bills",
         "funding_evidence_complete": True,
@@ -640,9 +699,11 @@ def test_trusted_funding_profit_adds_lifecycle_profit_lock_pressure() -> None:
     )
     assert result.funding_evidence_eligible is True
     assert result.lifecycle_net_pnl_usdt == pytest.approx(9.0)
-    assert result.profit_lock_pressure == pytest.approx(0.45)
-    assert result.eligible is True
-    assert result.close_fraction == pytest.approx(0.45)
+    # 9 USDT of trusted funding income is below the 20 USDT planned risk, so
+    # it is tracked but does not yet trigger profit locking.
+    assert result.profit_lock_pressure == 0.0
+    assert result.eligible is False
+    assert result.close_fraction == 0.0
 
 
 def test_fee_after_price_profit_adds_profit_lock_without_funding_income() -> None:
@@ -659,9 +720,11 @@ def test_fee_after_price_profit_adds_profit_lock_without_funding_income() -> Non
     assert result.settled_funding_fee == 0.0
     assert result.current_lifecycle_net_pnl > 0.0
     assert result.profit_retrace_ratio == 0.0
-    assert result.profit_lock_pressure > 0.0
-    assert result.eligible is True
-    assert result.close_fraction == pytest.approx(result.profit_lock_pressure)
+    # A 4 USDT fee-after gain is below the 1R profit-lock trigger; it must be
+    # left running instead of being harvested as a ~1:1 payoff.
+    assert result.profit_lock_pressure == 0.0
+    assert result.eligible is False
+    assert result.close_fraction == 0.0
 
 
 def test_untrusted_funding_is_audited_but_cannot_drive_exit() -> None:
@@ -673,8 +736,8 @@ def test_untrusted_funding_is_audited_but_cannot_drive_exit() -> None:
     )
     position["current_management_contract"] = {
         **position["current_management_contract"],
-            "funding_fee_usdt": 2030.93,
-            "settled_funding_fee": 2030.93,
+        "funding_fee_usdt": 2030.93,
+        "settled_funding_fee": 2030.93,
         "funding_bill_count": 4,
         "funding_fee_source": "okx_account_bills",
         "funding_evidence_complete": True,
@@ -703,8 +766,8 @@ def test_trusted_adverse_funding_loss_consumes_planned_risk_and_forces_exit() ->
     )
     position["current_management_contract"] = {
         **position["current_management_contract"],
-            "funding_fee_usdt": -25.0,
-            "settled_funding_fee": -25.0,
+        "funding_fee_usdt": -25.0,
+        "settled_funding_fee": -25.0,
         "funding_bill_count": 1,
         "funding_fee_source": "okx_account_bills",
         "funding_evidence_complete": True,
@@ -902,9 +965,7 @@ def test_adverse_return_alignment_is_scaled_by_consumed_stop_budget() -> None:
 
     assert result.eligible is True
     assert 0.0 < result.stop_risk_usage < 1.0
-    assert result.continuation_deterioration == pytest.approx(
-        result.stop_risk_usage
-    )
+    assert result.continuation_deterioration == pytest.approx(result.stop_risk_usage)
     assert result.loss_reduction_evidence_complete is True
     assert result.close_fraction > result.stop_risk_usage
     assert result.close_fraction < 1.0
@@ -976,9 +1037,10 @@ def test_partial_slice_closes_whole_residual_position_below_review_floor() -> No
     assert result.eligible is True
     assert result.residual_position_too_small is True
     assert result.close_fraction == 1.0
-    assert result.policy_provenance[
-        "minimum_residual_position_notional_usdt"
-    ] == MIN_RESIDUAL_POSITION_NOTIONAL_USDT
+    assert (
+        result.policy_provenance["minimum_residual_position_notional_usdt"]
+        == MIN_RESIDUAL_POSITION_NOTIONAL_USDT
+    )
 
 
 def test_higher_lifecycle_exit_target_submits_only_new_increment() -> None:
@@ -1125,7 +1187,12 @@ def test_expired_paper_canary_horizon_does_not_force_full_close() -> None:
 
     result = apply_dynamic_exit(_decision(), [position])
 
-    assert result.eligible is True
+    # Canary expiry is audit-only; there is no independent forced-exit path,
+    # and a 0.5R peak gain no longer drives profit locking.  The position is
+    # only flagged, not closed.
+    assert result.paper_canary_horizon_elapsed is True
+    assert result.eligible is False
+    assert result.close_fraction == 0.0
 
 
 def test_prior_loss_reduction_does_not_consume_later_profit_lock_target() -> None:
@@ -1264,14 +1331,14 @@ def test_ordinary_position_is_not_closed_only_because_it_is_old() -> None:
     result = apply_dynamic_exit(
         _decision(),
         [
-                _position(
-                    execution_mode="paper",
-                    created_at=datetime.now(UTC) - timedelta(days=1),
-                    current_price=100.0,
-                    notional_usdt=1000.0,
-                    unrealized_pnl=0.0,
-                    peak_unrealized_pnl=0.0,
-                )
+            _position(
+                execution_mode="paper",
+                created_at=datetime.now(UTC) - timedelta(days=1),
+                current_price=100.0,
+                notional_usdt=1000.0,
+                unrealized_pnl=0.0,
+                peak_unrealized_pnl=0.0,
+            )
         ],
     )
 

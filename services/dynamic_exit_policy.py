@@ -40,6 +40,63 @@ MIN_TARGET_CLOSE_FRACTION_STEP = 0.10
 # remainder after this slice falls below the floor, close the whole remainder.
 MIN_RESIDUAL_POSITION_NOTIONAL_USDT = 20.0
 DYNAMIC_EXIT_EXECUTION_CONTRACT_VERSION = "2026-08-24.dynamic-exit-execution-contract.v1"
+# Profit locking scales against the declared take-profit distance.  Locking
+# fully at one stop distance capped every training position at roughly a 1:1
+# reward-to-risk payoff, because a 1.5x-stop take profit was already fully
+# harvested before the price could reach it.  Reaching the take-profit price
+# is not required; the pressure rises gradually from 1R and is complete only
+# at the take-profit distance.
+PROFIT_LOCK_FULL_LOCK_AT_TAKE_PROFIT = True
+
+
+def _profit_lock_pressure(
+    lifecycle_net_pnl: float,
+    planned_risk: float,
+    *,
+    take_profit_distance: float,
+) -> float:
+    """Return the fraction of the position the profit lock should close.
+
+    ``lifecycle_net_pnl / planned_risk`` is the classic 1R trigger, but as a
+    continuous target it forced a ~1:1 payoff.  Pressure now stays at zero
+    until net profit covers the planned risk (1R), then rises linearly to 1.0
+    at the take-profit distance (>= 2R when the plan is 2:1).
+    """
+
+    if planned_risk <= 0.0 or lifecycle_net_pnl <= 0.0:
+        return 0.0
+
+    full_lock_pnl = max(take_profit_distance, planned_risk)
+    if lifecycle_net_pnl <= planned_risk:
+        return 0.0
+    span = max(full_lock_pnl - planned_risk, 0.0)
+    if span <= 0.0:
+        return 1.0
+    return _clamp((lifecycle_net_pnl - planned_risk) / span)
+
+
+def _take_profit_distance(
+    positions: list[dict[str, Any]],
+    lifecycle_entry_quantity: float,
+) -> float:
+    """Return the planned take-profit cash distance across a position group.
+
+    The take-profit price may be absent or stale on a position; callers fall
+    back to one planned risk (``planned_risk``), which reproduces the legacy
+    1R-scaled lock when no target is declared.
+    """
+
+    total = 0.0
+    for position in positions:
+        if not isinstance(position, dict):
+            continue
+        entry = max(_safe_float(position.get("entry_price")), 0.0)
+        target = max(_safe_float(position.get("take_profit")), 0.0)
+        qty = max(_safe_float(position.get("quantity")), 0.0)
+        if entry <= 0.0 or target <= 0.0 or qty <= 0.0:
+            return 0.0
+        total += abs(target - entry) * qty
+    return total
 
 
 def _safe_dict(value: Any) -> dict[str, Any]:
@@ -200,6 +257,7 @@ class DynamicExitAssessment:
     current_management_contract_versions: tuple[str, ...]
     residual_position_too_small: bool
     policy_provenance: dict[str, Any]
+    profit_lock_reference: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -233,9 +291,7 @@ def evaluate_dynamic_exit_execution_contract(assessment: Any) -> dict[str, Any]:
         reasons.append("dynamic_exit_close_fraction_not_positive")
 
     explicit_hard_evidence = {
-        "planned_stop_crossed": bool(
-            getattr(assessment, "planned_stop_crossed", False)
-        ),
+        "planned_stop_crossed": bool(getattr(assessment, "planned_stop_crossed", False)),
         "funding_loss_budget_crossed": bool(
             getattr(assessment, "funding_loss_budget_crossed", False)
         ),
@@ -420,9 +476,13 @@ def assess_dynamic_exit(
         stop_price = max(_safe_float(position.get("stop_loss"), 0.0), 0.0)
         if stop_distance <= 0 and stop_price > 0 and entry > 0:
             stop_distance = abs(entry - stop_price) / entry
-        trigger_price = max(
-            _safe_float(position.get("protection_trigger_price"), 0.0), 0.0,
-        ) or current
+        trigger_price = (
+            max(
+                _safe_float(position.get("protection_trigger_price"), 0.0),
+                0.0,
+            )
+            or current
+        )
         if stop_price > 0 and trigger_price > 0:
             planned_stop_crossed = planned_stop_crossed or (
                 (_position_side(position) == "long" and trigger_price <= stop_price)
@@ -448,10 +508,7 @@ def assess_dynamic_exit(
         if (
             exit_intent.get("state") == "exchange_progress_confirmed"
             and exit_updated_at is not None
-            and (
-                latest_confirmed_exit_at is None
-                or exit_updated_at > latest_confirmed_exit_at
-            )
+            and (latest_confirmed_exit_at is None or exit_updated_at > latest_confirmed_exit_at)
         ):
             latest_confirmed_exit_intent = dict(exit_intent)
             latest_confirmed_exit_at = exit_updated_at
@@ -466,9 +523,7 @@ def assess_dynamic_exit(
                 0.0,
             )
             contract_lifecycle_quantity = (
-                full_entry_notional / entry
-                if full_entry_notional > 0.0 and entry > 0.0
-                else qty
+                full_entry_notional / entry if full_entry_notional > 0.0 and entry > 0.0 else qty
             )
         lifecycle_entry_quantity = max(
             lifecycle_entry_quantity,
@@ -477,9 +532,7 @@ def assess_dynamic_exit(
         )
         funding_identity = str(
             _safe_dict(management.get("policy_provenance")).get("contract_fingerprint")
-            or ",".join(
-                str(value) for value in management.get("position_fragment_ids") or []
-            )
+            or ",".join(str(value) for value in management.get("position_fragment_ids") or [])
             or id(management)
         )
         if funding_identity not in seen_funding_contracts:
@@ -510,9 +563,7 @@ def assess_dynamic_exit(
             or position.get("entry_timestamp")
         )
         if opened_at is not None:
-            position_ages_minutes.append(
-                max((observed_at - opened_at).total_seconds(), 0.0) / 60.0
-            )
+            position_ages_minutes.append(max((observed_at - opened_at).total_seconds(), 0.0) / 60.0)
         if management.get("management_eligible") is True and not management.get("blockers"):
             management_pressure_values.append(
                 _clamp(_safe_float(management.get("portfolio_concentration_pressure"), 0.0))
@@ -533,8 +584,7 @@ def assess_dynamic_exit(
     estimated_exit_cost = notional * estimated_exit_cost_rate
     price_fee_after_pnl = gross_pnl - fee_buffer
     funding_evidence_eligible = bool(
-        funding_contract_count > 0
-        and eligible_funding_contract_count == funding_contract_count
+        funding_contract_count > 0 and eligible_funding_contract_count == funding_contract_count
     )
     funding_fee_included = funding_evidence_eligible
     included_funding_fee = funding_fee_eligible if funding_fee_included else 0.0
@@ -543,9 +593,7 @@ def assess_dynamic_exit(
         if execution_cost.get("production_eligible") is True
         else 0.0
     )
-    current_lifecycle_net_pnl = (
-        price_fee_after_pnl + included_funding_fee - estimated_exit_slippage
-    )
+    current_lifecycle_net_pnl = price_fee_after_pnl + included_funding_fee - estimated_exit_slippage
     lifecycle_net_pnl = current_lifecycle_net_pnl
     peak_profit = max(peak_profit, gross_pnl)
     retrace = _clamp((peak_profit - gross_pnl) / peak_profit) if peak_profit > 0 else 0.0
@@ -584,9 +632,7 @@ def assess_dynamic_exit(
     )
     expected_future_price_pnl = notional * expected_future_price_return_pct / 100.0
     projected_hold_net_pnl = (
-        current_lifecycle_net_pnl
-        + expected_future_price_pnl
-        + expected_future_funding_cashflow
+        current_lifecycle_net_pnl + expected_future_price_pnl + expected_future_funding_cashflow
     )
     funding_evidence_status = (
         "complete"
@@ -607,9 +653,7 @@ def assess_dynamic_exit(
     funding_adjusted_loss = price_loss + adverse_funding_loss
     remaining_planned_risk = max(planned_risk - funding_adjusted_loss, 0.0)
     funding_loss_budget_crossed = bool(
-        funding_fee_included
-        and planned_risk > 0.0
-        and funding_adjusted_loss + 1e-9 >= planned_risk
+        funding_fee_included and planned_risk > 0.0 and funding_adjusted_loss + 1e-9 >= planned_risk
     )
     projected_funding_budget_crossed = bool(
         funding_projection.production_eligible
@@ -618,14 +662,10 @@ def assess_dynamic_exit(
         and projected_funding_cost + 1e-9 >= remaining_planned_risk
     )
     projected_funding_risk_usage = (
-        _clamp(projected_funding_cost / planned_risk)
-        if planned_risk > 0.0
-        else 0.0
+        _clamp(projected_funding_cost / planned_risk) if planned_risk > 0.0 else 0.0
     )
     hard_risk = bool(
-        planned_stop_crossed
-        or funding_loss_budget_crossed
-        or projected_funding_budget_crossed
+        planned_stop_crossed or funding_loss_budget_crossed or projected_funding_budget_crossed
     )
     elapsed_canary_horizons = [
         item
@@ -658,9 +698,7 @@ def assess_dynamic_exit(
         for value in market_returns
         if (target_side == "long" and value < 0.0) or (target_side == "short" and value > 0.0)
     )
-    adverse_direction_share = (
-        _clamp(adverse_move / total_move) if total_move > 0.0 else 0.0
-    )
+    adverse_direction_share = _clamp(adverse_move / total_move) if total_move > 0.0 else 0.0
     # Directional agreement is not loss magnitude. Scale it by the fraction of
     # the position's planned stop budget already consumed so tiny aligned moves
     # cannot force a full close in one review.
@@ -698,27 +736,18 @@ def assess_dynamic_exit(
         and replacement_expected_loss_value >= 0.0
         and replacement_cost.get("production_eligible") is True
         and _normalized_symbol(replacement.get("symbol"))
-        and _normalized_symbol(replacement.get("symbol"))
-        != _normalized_symbol(decision.symbol)
+        and _normalized_symbol(replacement.get("symbol")) != _normalized_symbol(decision.symbol)
         and str(replacement.get("side") or "").lower() in {"long", "short"}
     )
-    current_fee_after_return_pct = (
-        lifecycle_net_pnl / notional * 100.0 if notional > 0 else 0.0
-    )
+    current_fee_after_return_pct = lifecycle_net_pnl / notional * 100.0 if notional > 0 else 0.0
     replacement_advantage = (
-        max(replacement_lcb - current_fee_after_return_pct, 0.0)
-        if replacement_eligible
-        else 0.0
+        max(replacement_lcb - current_fee_after_return_pct, 0.0) if replacement_eligible else 0.0
     )
     replacement_scale = (
-        abs(replacement_lcb)
-        + abs(current_fee_after_return_pct)
-        + replacement_expected_loss
+        abs(replacement_lcb) + abs(current_fee_after_return_pct) + replacement_expected_loss
     )
     replacement_pressure = (
-        _clamp(replacement_advantage / replacement_scale)
-        if replacement_scale > 0.0
-        else 0.0
+        _clamp(replacement_advantage / replacement_scale) if replacement_scale > 0.0 else 0.0
     )
     opposite = replacement_pressure
     current_management_contract_complete = bool(
@@ -750,14 +779,17 @@ def assess_dynamic_exit(
         else 0.0
     )
     profit_lock_eligible = bool(
-        current_management_contract_complete
-        and execution_cost_complete
-        and lifecycle_net_pnl > 0.0
+        current_management_contract_complete and execution_cost_complete and lifecycle_net_pnl > 0.0
     )
-    profit_lock_pressure = (
-        _clamp(max(lifecycle_net_pnl, 0.0) / planned_risk)
-        if profit_lock_eligible and planned_risk > 0.0
-        else 0.0
+    take_profit_distance = _take_profit_distance(
+        positions,
+        lifecycle_entry_quantity,
+    )
+    profit_lock_full_lock_pnl = max(take_profit_distance, planned_risk)
+    profit_lock_pressure = _profit_lock_pressure(
+        lifecycle_net_pnl,
+        planned_risk,
+        take_profit_distance=take_profit_distance,
     )
     profit_management_pressure = max(retrace, profit_lock_pressure)
     position_loss = lifecycle_net_pnl < 0.0
@@ -766,8 +798,7 @@ def assess_dynamic_exit(
         and continuation + 1e-9 >= MIN_LOSS_CONTINUATION_EVIDENCE
     )
     independent_loss_reduction_evidence = bool(
-        model_exit_pressure + 1e-9 >= MIN_AUTOMATED_EXIT_FRACTION
-        or opposite > 0.0
+        model_exit_pressure + 1e-9 >= MIN_AUTOMATED_EXIT_FRACTION or opposite > 0.0
     )
     # Concentration scales pressure derived from this same position's loss.
     # It cannot independently authorize that loss as evidence for an exit.
@@ -805,9 +836,13 @@ def assess_dynamic_exit(
         if lifecycle_entry_quantity > 0.0
         else 0.0
     )
-    profit_lock_target_fraction = (
-        profit_management_pressure if profit_lock_eligible else 0.0
-    )
+    profit_lock_target_fraction = profit_management_pressure if profit_lock_eligible else 0.0
+    profit_lock_reference = {
+        "planned_risk_usdt": round(planned_risk, 8),
+        "take_profit_distance_usdt": round(take_profit_distance, 8),
+        "lock_fully_at_net_pnl_usdt": round(profit_lock_full_lock_pnl, 8),
+        "lock_fully_at_net_pnl_usdt_fallback": round(planned_risk, 8),
+    }
     lifecycle_target_gap = max(
         target_close_fraction - lifecycle_closed_fraction,
         0.0,
@@ -824,9 +859,7 @@ def assess_dynamic_exit(
     close_fraction = (
         1.0
         if hard_risk
-        else _clamp(
-            required_incremental_lifecycle_fraction / remaining_lifecycle_fraction
-        )
+        else _clamp(required_incremental_lifecycle_fraction / remaining_lifecycle_fraction)
         if remaining_lifecycle_fraction > 0.0
         else 0.0
     )
@@ -863,14 +896,11 @@ def assess_dynamic_exit(
         or latest_confirmed_exit_at is None
         or (
             seconds_since_last_confirmed_exit is not None
-            and seconds_since_last_confirmed_exit + 1e-9
-            >= STANDARD_EXIT_REASSESSMENT_SECONDS
+            and seconds_since_last_confirmed_exit + 1e-9 >= STANDARD_EXIT_REASSESSMENT_SECONDS
         )
         or target_close_fraction_step + 1e-9 >= MIN_TARGET_CLOSE_FRACTION_STEP
     )
-    position_age_evidence_complete = bool(
-        matches and len(position_ages_minutes) == len(matches)
-    )
+    position_age_evidence_complete = bool(matches and len(position_ages_minutes) == len(matches))
     position_age_minutes = min(position_ages_minutes) if position_ages_minutes else None
     funding_favored_early_observation = bool(
         not hard_risk
@@ -903,10 +933,7 @@ def assess_dynamic_exit(
     if not hard_risk and target_close_fraction <= 0:
         reasons.append("dynamic_exit_pressure_zero")
     elif not hard_risk and close_fraction <= 0:
-        if (
-            profit_lock_target_fraction > 0.0
-            and profit_lock_target_gap <= 1e-9
-        ):
+        if profit_lock_target_fraction > 0.0 and profit_lock_target_gap <= 1e-9:
             reasons.append("profit_lock_target_already_filled")
         else:
             reasons.append("dynamic_exit_risk_target_already_realized")
@@ -928,11 +955,7 @@ def assess_dynamic_exit(
         reasons.append("fee_after_profit_not_positive")
     if not hard_risk and not execution_cost_complete:
         reasons.append("exit_execution_cost_missing")
-    if (
-        not hard_risk
-        and close_fraction > 0.0
-        and not exit_reassessment_ready
-    ):
+    if not hard_risk and close_fraction > 0.0 and not exit_reassessment_ready:
         reasons.append("dynamic_exit_observation_interval_active")
     if not hard_risk and matches and not position_age_evidence_complete:
         reasons.append("position_age_evidence_missing")
@@ -981,9 +1004,7 @@ def assess_dynamic_exit(
         target_close_fraction=round(target_close_fraction, 8),
         incremental_close_fraction=round(close_fraction, 8),
         last_confirmed_exit_at=(
-            latest_confirmed_exit_at.isoformat()
-            if latest_confirmed_exit_at is not None
-            else None
+            latest_confirmed_exit_at.isoformat() if latest_confirmed_exit_at is not None else None
         ),
         seconds_since_last_confirmed_exit=(
             round(seconds_since_last_confirmed_exit, 3)
@@ -1030,12 +1051,8 @@ def assess_dynamic_exit(
         continuation_deterioration=round(continuation, 8),
         opposite_pressure=round(opposite, 8),
         replacement_opportunity_eligible=replacement_eligible,
-        replacement_symbol=(
-            str(replacement.get("symbol")) if replacement_eligible else None
-        ),
-        replacement_side=(
-            str(replacement.get("side")) if replacement_eligible else None
-        ),
+        replacement_symbol=(str(replacement.get("symbol")) if replacement_eligible else None),
+        replacement_side=(str(replacement.get("side")) if replacement_eligible else None),
         replacement_expected_net_return_pct=round(replacement_expected, 8),
         replacement_return_lcb_pct=round(replacement_lcb, 8),
         replacement_advantage_pct=round(replacement_advantage, 8),
@@ -1089,6 +1106,7 @@ def assess_dynamic_exit(
         ),
         residual_position_too_small=residual_position_too_small,
         policy_provenance=provenance,
+        profit_lock_reference=profit_lock_reference,
     )
 
 
@@ -1165,9 +1183,7 @@ def attach_dynamic_exit_observation(
             field: round(sum(_safe_float(item.get(field), 0.0) for item in children), 8)
             for field in additive_fields
         }
-        evidence_complete = all(
-            item.get("funding_evidence_eligible") is True for item in children
-        )
+        evidence_complete = all(item.get("funding_evidence_eligible") is True for item in children)
         future_complete = all(
             item.get("funding_cost_projection_eligible") is True for item in children
         )
