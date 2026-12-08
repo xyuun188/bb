@@ -34,6 +34,14 @@ RECENT_SIDE_LOSS_MIN_SAMPLES = 4
 # negative, or the losing trades age out and the sample count falls below
 # the floor.
 GLOBAL_SIDE_LOSS_MIN_SAMPLES = 30
+# A whole-side pause must follow a meaningful loss, not a net value a fraction
+# of a dollar below zero.  The first version paused on any negative net PnL, so
+# a side with a 74% win rate that was net -3.47 USDT over 762 trades was
+# paused.  With both sides paused nothing could open, the window could not
+# change, and the pause never lifted.  The pause now also needs the window's
+# profit factor (profit / loss) to be materially below one; per-instrument and
+# same-cohort loss guards keep their own thresholds and still block.
+GLOBAL_SIDE_LOSS_MAX_PROFIT_FACTOR = 0.9
 
 
 def _dict(value: Any) -> dict[str, Any]:
@@ -94,7 +102,8 @@ def _recent_side_loss_guard(
     profile (four or more trusted closed trades with negative fee-after PnL
     and a profit factor at or below one) and the whole-side multiday window
     (``GLOBAL_SIDE_LOSS_MIN_SAMPLES`` or more trusted closed trades with a
-    negative fee-after PnL).  A validated edge is never blocked by either.
+    meaningful fee-after loss, see ``GLOBAL_SIDE_LOSS_MAX_PROFIT_FACTOR``).
+    A validated edge is never blocked by either.
     """
 
     strategy = _dict(strategy_mode)
@@ -185,11 +194,21 @@ def _recent_side_loss_guard(
         and side_window.get("profile_scope") in {None, "", "side"}
         and side_evidence_complete
     )
+    # ``side_evidence_complete`` guarantees loss >= 0, so a zero-loss window
+    # (no losing trades) can never be a loss pause.
+    side_profit_factor = (
+        side_profit / side_loss if side_evidence_complete and side_loss > 0.0 else None
+    )
+    side_significant_loss = bool(
+        side_pnl is not None
+        and side_pnl < 0.0
+        and side_profit_factor is not None
+        and side_profit_factor <= GLOBAL_SIDE_LOSS_MAX_PROFIT_FACTOR
+    )
     side_blocked = bool(
         side_snapshot_available
         and side_sample_count >= GLOBAL_SIDE_LOSS_MIN_SAMPLES
-        and side_pnl is not None
-        and side_pnl < 0.0
+        and side_significant_loss
     )
     if side_blocked and not blocked:
         result.update(
@@ -204,6 +223,8 @@ def _recent_side_loss_guard(
             "side_minimum_samples": GLOBAL_SIDE_LOSS_MIN_SAMPLES,
             "side_blocked": side_blocked,
             "side_enabled": side_snapshot_available,
+            "side_profit_factor": side_profit_factor,
+            "side_maximum_profit_factor": GLOBAL_SIDE_LOSS_MAX_PROFIT_FACTOR,
             "side_evidence_complete": side_evidence_complete,
             "side_lookback_days": side_window.get("lookback_days"),
         }

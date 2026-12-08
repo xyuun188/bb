@@ -262,7 +262,11 @@ def test_priority_keeps_confirmed_lifecycle_and_profit_lock_quantities() -> None
     assert scan["dynamic_exit_policy"]["execution_cost_complete"] is True
     assert scan["dynamic_exit_policy"]["lifecycle_closed_fraction"] == pytest.approx(0.9)
     assert scan["dynamic_exit_policy"]["profit_lock_realized_fraction"] == pytest.approx(0.5)
-    assert scan["reason"] == "profit_lock_target_already_filled"
+    # The position is already 90% closed, so no exit is scheduled either way.
+    # A 10 USDT gain on ~20 USDT of planned risk is 0.5R; profit locking now
+    # starts at 1R, so the remaining gain produces no lock pressure at all
+    # rather than a target that is already filled.
+    assert scan["reason"] == "dynamic_exit_pressure_zero"
     assert scan["dynamic_exit_eligible"] is False
     assert scan["priority_score"] == 0.0
 

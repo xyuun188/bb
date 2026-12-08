@@ -247,6 +247,60 @@ def test_whole_side_loss_pause_lifts_when_losing_trades_age_out() -> None:
     assert select_normal_paper_trade_side({"long": support})["selected_side"] == "long"
 
 
+def test_whole_side_pause_ignores_a_barely_negative_window() -> None:
+    # Live shape: 762 closed shorts, 74% win rate, net -3.47 USDT.  The first
+    # version of the pause blocked on any negative net, which paused both
+    # sides at once; nothing could then open and the window could not recover.
+    strategy = _loss_strategy("short")
+    strategy["symbol_side_performance"] = {}
+    window = _side_window(762, -3.47, profit=565.0, loss=568.47)
+    strategy["side_performance_multiday"] = {"short": window}
+    support = _training_support("short", strategy)
+    guard = support["recent_side_loss_guard"]
+    assert guard["side_enabled"] is True
+    assert guard["side_sample_count"] == 762
+    assert guard["side_profit_factor"] == pytest.approx(565.0 / 568.47)
+    assert guard["side_blocked"] is False
+    assert select_normal_paper_trade_side({"short": support})["selected_side"] == "short"
+
+
+@pytest.mark.parametrize(
+    "profit,loss",
+    [
+        (90.0, 100.0),  # exactly at the maximum profit factor: still a loss pause
+        (5.0, 100.0),  # heavy loss
+        (0.0, 100.0),  # no winning trades at all
+    ],
+)
+def test_whole_side_pause_still_blocks_a_meaningful_loss(profit: float, loss: float) -> None:
+    strategy = _loss_strategy("short")
+    strategy["symbol_side_performance"] = {}
+    pnl = profit - loss
+    strategy["side_performance_multiday"] = {
+        "short": _side_window(60, pnl, profit=profit, loss=loss)
+    }
+    support = _training_support("short", strategy)
+    guard = support["recent_side_loss_guard"]
+    assert guard["side_blocked"] is True
+    assert guard["reason"] == "recent_trusted_side_loss"
+    assert select_normal_paper_trade_side({"short": support})["selected_side"] == "neutral"
+
+
+def test_whole_side_pause_keeps_per_instrument_and_cohort_loss_guards() -> None:
+    # Relaxing the whole-side threshold must not open a symbol that is itself
+    # losing.
+    strategy = _loss_strategy("short")
+    strategy["side_performance_multiday"] = {
+        "short": _side_window(762, -3.47, profit=565.0, loss=568.47)
+    }
+    support = _training_support("short", strategy)
+    guard = support["recent_side_loss_guard"]
+    assert guard["side_blocked"] is False
+    assert guard["blocked"] is True
+    assert guard["reason"] == "recent_trusted_symbol_side_loss"
+    assert select_normal_paper_trade_side({"short": support})["selected_side"] == "neutral"
+
+
 @pytest.mark.parametrize(
     "mutation",
     [
