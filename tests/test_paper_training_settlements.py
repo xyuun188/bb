@@ -3,12 +3,15 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from services.paper_training_settlements import (
+    TAKE_PROFIT_LOCK_FIX_DEPLOYED_AT,
     _settled_model_versions,
     build_training_profiles,
     training_feedback,
 )
 
-NOW = datetime(2026, 11, 20, 18, tzinfo=UTC)
+# Kept well after the take-profit lock fix so every settlement in this file
+# falls inside the window the cross-symbol guard reads.
+NOW = datetime(2026, 12, 10, 18, tzinfo=UTC)
 
 
 def _row(i, **changes):
@@ -39,6 +42,31 @@ def test_training_guard_recovers_and_does_not_use_future_or_expired_settlements(
     for closed in (NOW + timedelta(seconds=1), NOW - timedelta(days=1, seconds=1)):
         assert not _feedback([*rows, _row(4, closed=closed)])["blocked"]
     assert not _feedback([*rows, _row(4), _row(5, pnl=9.0)])["blocked"]
+
+
+def test_settlements_closed_before_the_take_profit_lock_fix_do_not_block():
+    # Live shape: nine shorts of one model cohort closed before the fix, eight
+    # losing symbols, net -12.94 USDT.  They were closed by the former exit
+    # policy that harvested nearly the whole position at one stop distance, so
+    # they say nothing about whether the fixed policy earns.  Keeping them
+    # blocked every new short and the window could never turn positive.
+    losing = [_row(i, pnl=-1.44) for i in range(9)]
+    before = [
+        _row(i, pnl=-1.44, closed=TAKE_PROFIT_LOCK_FIX_DEPLOYED_AT - timedelta(minutes=1))
+        for i in range(9)
+    ]
+    assert _feedback(losing)["blocked"] is True
+    assert _feedback(before)["blocked"] is False
+    assert _feedback(before)["reason"] == "no_cross_symbol_training_loss"
+    # A loss closed after the fix, inside the one-day window, still blocks.
+    after = [_row(i, pnl=-2.0) for i in range(4)]
+    assert _feedback([*before, *after])["blocked"] is True
+    # The audit field shows which window was actually read: the fix instant
+    # while it is less than a day old, the rolling one-day window afterwards.
+    profiles = build_training_profiles([*before, *after], now=NOW)
+    assert profiles["window_start"] == (NOW - timedelta(days=1)).isoformat()
+    early = build_training_profiles([], now=TAKE_PROFIT_LOCK_FIX_DEPLOYED_AT + timedelta(hours=1))
+    assert early["window_start"] == TAKE_PROFIT_LOCK_FIX_DEPLOYED_AT.isoformat()
 
 
 def test_training_guard_uses_net_pnl_across_symbols_instead_of_majority_vote():

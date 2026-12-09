@@ -8,6 +8,15 @@ from math import isclose, isfinite
 WINDOW = timedelta(days=1)
 MIN_LIFECYCLES = 4
 ROW_LIMIT = 500
+# Cross-symbol loss feedback starts at the take-profit lock fix.  Before it,
+# a gain of one stop distance closed 93% of a training position, which capped
+# every payoff near 1:1 and left 39 shorts net -13.86 USDT in one day.  Those
+# settlements stayed inside the one-day window and kept blocking the very
+# entries that would show whether the fixed exit policy earns, so the window
+# could never turn positive.  Settlements closed before this instant are not
+# evidence about the current exit policy.  Losses closed after it still block
+# exactly as before, and the per-instrument guard is unchanged.
+TAKE_PROFIT_LOCK_FIX_DEPLOYED_AT = datetime(2026, 12, 9, 7, 16, 40, tzinfo=UTC)
 _REGISTRY_VERSION = re.compile(r"(?P<created>\d{8}T\d{12}Z)-[0-9a-f]{8}")
 
 
@@ -65,6 +74,7 @@ def build_training_profiles(rows, *, now):
             key
             and row["symbol"]
             and now - WINDOW < row["closed"] <= now
+            and row["closed"] >= TAKE_PROFIT_LOCK_FIX_DEPLOYED_AT
             and row["pnl"] is not None
             and isfinite(row["pnl"])
         ):
@@ -80,7 +90,12 @@ def build_training_profiles(rows, *, now):
             "losing_symbols": sum(pnl < 0 for pnl in by_symbol.values()),
             "net_usdt": sum(by_symbol.values()),
         }
-    return {"status": "complete", "as_of": now.isoformat(), "profiles": profiles}
+    return {
+        "status": "complete",
+        "as_of": now.isoformat(),
+        "window_start": max(now - WINDOW, TAKE_PROFIT_LOCK_FIX_DEPLOYED_AT).isoformat(),
+        "profiles": profiles,
+    }
 
 
 def _cross_symbol_loss(row):
@@ -232,6 +247,10 @@ async def load_paper_training_profiles():
                     H.close_status == "full",
                     H.updated_at_okx > now - WINDOW,
                     H.updated_at_okx <= now,
+                    # See TAKE_PROFIT_LOCK_FIX_DEPLOYED_AT: settlements closed
+                    # under the former exit policy are not evidence about the
+                    # current one.
+                    H.updated_at_okx >= TAKE_PROFIT_LOCK_FIX_DEPLOYED_AT,
                 )
                 .limit(ROW_LIMIT + 1)
             )
