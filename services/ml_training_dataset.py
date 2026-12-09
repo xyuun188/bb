@@ -10,7 +10,9 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import String, and_, func, or_, select
+from sqlalchemy.ext.compiler import compiles
+from sqlalchemy.sql.functions import FunctionElement
 
 from core.okx_instrument_filter import (
     OKX_CRYPTO_UNIVERSE_POLICY as OKX_CRYPTO_UNIVERSE_POLICY,
@@ -36,6 +38,32 @@ LOCAL_ML_TRAINING_READ_PAGE_SIZE = 500
 SHADOW_SELECTION_POLICY_VERSION = "2026-11-12.crypto-task-eligible-shadow-budget.v4"
 
 
+class _json_path_text(FunctionElement):
+    """Text extraction of one JSON path (``->>`` on PostgreSQL).
+
+    The result is text, so an equality against a text literal matches the
+    predicate of a partial index.  Index-qualified jsonb equality compares
+    jsonb to jsonb and cannot be proven against that predicate.
+    """
+
+    type = String()
+    inherit_cache = True
+    name = "jsonb_extract_path_text"
+
+
+@compiles(_json_path_text)
+def _compile_json_path_text(element: Any, compiler: Any, **kw: Any) -> str:
+    return compiler.visit_function(element, **kw)
+
+
+@compiles(_json_path_text, "sqlite")
+def _compile_json_path_text_sqlite(element: Any, compiler: Any, **kw: Any) -> str:
+    # SQLite keeps the same semantics through its own single-argument route.
+    column, *path = element.clauses
+    route = "$." + ".".join(str(getattr(item, "value", item)) for item in path)
+    return f"json_extract({compiler.process(column, **kw)}, '{route}')"
+
+
 def crypto_shadow_candidate_filters() -> tuple[Any, ...]:
     """Require an explicit crypto asset classification in each frozen sample.
 
@@ -43,9 +71,20 @@ def crypto_shadow_candidate_filters() -> tuple[Any, ...]:
     infer a historical asset class from today's exchange response or symbol name.
     """
     return (
-        ShadowBacktest.training_feature_snapshot["market_fact"][
-            "native_identity"
-        ]["contract_spec"]["inst_category"].as_string()
+        # ``->>`` yields text and matches the partial index predicate
+        # (``... ->> 'inst_category' = '1'``).  Index-qualified jsonb equality
+        # (``['inst_category'] = '1'``) compares jsonb to jsonb; the planner
+        # cannot prove it against the text predicate and falls back to a
+        # sequential scan that deforms every row's JSON document.  On the
+        # production table (1.2M rows, 102 GB with TOAST) that took 85 seconds
+        # and cancelled every automatic retraining run.
+        _json_path_text(
+            ShadowBacktest.training_feature_snapshot,
+            "market_fact",
+            "native_identity",
+            "contract_spec",
+            "inst_category",
+        )
         == "1",
     )
 
@@ -206,12 +245,12 @@ def shadow_training_candidate_filters(
     return (
         *filters,
         or_(
-            ShadowBacktest.training_feature_snapshot[
-                "historical_market_path_only"
-            ].as_boolean().is_(None),
-            ShadowBacktest.training_feature_snapshot[
-                "historical_market_path_only"
-            ].as_boolean().is_(False),
+            ShadowBacktest.training_feature_snapshot["historical_market_path_only"]
+            .as_boolean()
+            .is_(None),
+            ShadowBacktest.training_feature_snapshot["historical_market_path_only"]
+            .as_boolean()
+            .is_(False),
         ),
     )
 
@@ -230,14 +269,14 @@ async def load_shadow_training_rows(
     epoch_start = load_training_data_start()
     base_filters = (
         *shadow_training_candidate_filters(
-            epoch_start, horizons=horizons, executable_features_only=True,
+            epoch_start,
+            horizons=horizons,
+            executable_features_only=True,
         ),
         *crypto_shadow_candidate_filters(),
     )
     horizon_count = (
-        len(SHADOW_LABEL_HORIZONS_MINUTES)
-        if horizons is None
-        else max(len(tuple(horizons)), 1)
+        len(SHADOW_LABEL_HORIZONS_MINUTES) if horizons is None else max(len(tuple(horizons)), 1)
     )
     columns = shadow_training_columns()
     async with get_read_session_ctx() as session:
@@ -279,23 +318,19 @@ async def load_shadow_training_rows(
         if group_count > LOCAL_ML_TRAINING_MAX_DECISION_GROUPS:
             budget = LOCAL_ML_TRAINING_MAX_DECISION_GROUPS
             selected_group_ranks = {
-                round(index * (group_count - 1) / (budget - 1)) + 1
-                for index in range(budget)
+                round(index * (group_count - 1) / (budget - 1)) + 1 for index in range(budget)
             }
-            ranked_groups = (
-                select(
-                    group_heads.c.decision_group_key,
-                    func.row_number()
-                    .over(
-                        order_by=(
-                            group_heads.c.created_at.desc(),
-                            group_heads.c.sample_id.desc(),
-                        )
+            ranked_groups = select(
+                group_heads.c.decision_group_key,
+                func.row_number()
+                .over(
+                    order_by=(
+                        group_heads.c.created_at.desc(),
+                        group_heads.c.sample_id.desc(),
                     )
-                    .label("group_rank"),
                 )
-                .subquery()
-            )
+                .label("group_rank"),
+            ).subquery()
             selected_group_result = await session.execute(
                 select(ranked_groups.c.decision_group_key)
                 .where(ranked_groups.c.group_rank.in_(selected_group_ranks))
@@ -308,9 +343,7 @@ async def load_shadow_training_rows(
                     group_heads.c.sample_id.desc(),
                 )
             )
-        selected_group_keys = [
-            int(row[0]) for row in selected_group_result.all()
-        ]
+        selected_group_keys = [int(row[0]) for row in selected_group_result.all()]
         if not selected_group_keys:
             return []
 
@@ -331,12 +364,8 @@ async def load_shadow_training_rows(
         rows: list[ShadowTrainingRow] = []
         for offset in range(0, len(selected_ids), LOCAL_ML_TRAINING_READ_PAGE_SIZE):
             page_ids = selected_ids[offset : offset + LOCAL_ML_TRAINING_READ_PAGE_SIZE]
-            result = await session.execute(
-                select(*columns).where(ShadowBacktest.id.in_(page_ids))
-            )
-            rows.extend(
-                shadow_training_row_from_mapping(row) for row in result.mappings()
-            )
+            result = await session.execute(select(*columns).where(ShadowBacktest.id.in_(page_ids)))
+            rows.extend(shadow_training_row_from_mapping(row) for row in result.mappings())
     return select_shadow_training_rows(rows)
 
 

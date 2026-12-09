@@ -1,11 +1,15 @@
 from datetime import timedelta
 
 import pytest
+import re
+
 from sqlalchemy import select
+from sqlalchemy.dialects import postgresql
 
 from config.settings import settings
 from core.market_facts import MARKET_FACT_SCHEMA_VERSION
 from core.training_contracts import SHADOW_LABEL_VERSION
+from db import session as session_module
 from db.session import close_db, get_session_ctx, init_db
 from models.learning import ShadowBacktest
 from services import ml_signal_service, ml_training_dataset
@@ -33,15 +37,54 @@ async def test_crypto_training_scope_requires_frozen_asset_classification() -> N
     assert "inst_category" in query.params.values()
 
 
+@pytest.mark.asyncio
+async def test_crypto_scope_filter_matches_the_partial_index_predicate() -> None:
+    # Production: jsonb-equality (``['inst_category'] = '1'``) could not be
+    # matched to the text predicate of idx_shadow_backtests_crypto_training.
+    # The planner chose a sequential scan over 1.2M rows (85 s), every
+    # automatic retraining run hit the statement timeout, and the model was
+    # never retrained.  Text extraction (``->>``) is index-usable.
+    epoch = ml_training_dataset.load_training_data_start()
+    postgres = (
+        select(ShadowBacktest.id)
+        .where(
+            *ml_training_dataset.shadow_training_candidate_filters(
+                epoch,
+                executable_features_only=True,
+            ),
+            *ml_training_dataset.crypto_shadow_candidate_filters(),
+        )
+        .compile(dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True})
+    )
+    sql = re.sub(r"\s+", "", str(postgres))
+    index = re.sub(r"\s+", "", session_module.SHADOW_CRYPTO_TRAINING_INDEX_DDL)
+    assert "jsonb_extract_path_text" in sql
+    assert "['inst_category']=" not in sql
+    # Every predicate of the count query must be implied by the partial
+    # index predicate.  Otherwise the planner uses the index but still has to
+    # de-toast and parse each matching row's JSON document (51 s on
+    # production) instead of answering from the index alone.
+    for fragment in (
+        "status='completed'",
+        "long_return_pctISNOTNULL",
+        "short_return_pctISNOTNULL",
+        "historical_market_path_only",
+    ):
+        assert fragment in sql
+        assert fragment in index
+
+
 @pytest.mark.usefixtures("initialized_training_epoch")
 @pytest.mark.asyncio
 async def test_training_scope_counts_only_frozen_crypto_asset_class(
-    tmp_path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     await close_db()
     database_path = tmp_path / "training-asset-class.db"
     monkeypatch.setattr(
-        settings, "database_url",
+        settings,
+        "database_url",
         f"sqlite+aiosqlite:///{database_path.as_posix()}",
     )
     await init_db()
@@ -92,10 +135,10 @@ async def test_training_scope_counts_only_frozen_crypto_asset_class(
         filters = ml_training_dataset.crypto_shadow_candidate_filters()
         async with get_session_ctx() as session:
             selected = (
-                await session.execute(
-                    select(ShadowBacktest.symbol).where(*filters)
-                )
-            ).scalars().all()
+                (await session.execute(select(ShadowBacktest.symbol).where(*filters)))
+                .scalars()
+                .all()
+            )
 
         assert selected == ["BTC/USDT"]
         assert await ml_training_dataset.count_shadow_training_rows() == 1

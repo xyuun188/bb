@@ -52,13 +52,18 @@ SHADOW_EXECUTABLE_TRAINING_INDEX_DDL = (
     "OR (training_feature_snapshot->>'historical_market_path_only')::boolean IS FALSE)"
 )
 SHADOW_CRYPTO_TRAINING_INDEX_NAME = "idx_shadow_backtests_crypto_training"
+# The query predicate must match the index predicate exactly; otherwise the
+# planner still chooses the index but must de-toast every matching row's
+# JSON document to evaluate the extra filter, which took 51 seconds.
 SHADOW_CRYPTO_TRAINING_INDEX_DDL = (
     f"CREATE INDEX IF NOT EXISTS {SHADOW_CRYPTO_TRAINING_INDEX_NAME} "
     "ON shadow_backtests (created_at DESC, id DESC) INCLUDE (decision_id) "
     "WHERE status = 'completed' "
     "AND long_return_pct IS NOT NULL AND short_return_pct IS NOT NULL "
     "AND training_feature_snapshot->'market_fact'->'native_identity'"
-    "->'contract_spec'->>'inst_category' = '1'"
+    "->'contract_spec'->>'inst_category' = '1' "
+    "AND ((training_feature_snapshot->>'historical_market_path_only')::boolean IS NULL "
+    "OR (training_feature_snapshot->>'historical_market_path_only')::boolean IS FALSE)"
 )
 
 
