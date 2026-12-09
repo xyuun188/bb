@@ -56,8 +56,8 @@ async def test_crypto_scope_filter_matches_the_partial_index_predicate() -> None
         )
         .compile(dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True})
     )
-    sql = re.sub(r"\s+", "", str(postgres))
-    index = re.sub(r"\s+", "", session_module.SHADOW_CRYPTO_TRAINING_INDEX_DDL)
+    sql = re.sub(r"\s+", "", str(postgres)).replace("shadow_backtests.", "").lower()
+    index = re.sub(r"\s+", "", session_module.SHADOW_CRYPTO_TRAINING_INDEX_DDL).lower()
     assert "jsonb_extract_path_text" in sql
     assert "['inst_category']=" not in sql
     # Every predicate of the count query must be implied by the partial
@@ -66,9 +66,10 @@ async def test_crypto_scope_filter_matches_the_partial_index_predicate() -> None
     # production) instead of answering from the index alone.
     for fragment in (
         "status='completed'",
-        "long_return_pctISNOTNULL",
-        "short_return_pctISNOTNULL",
-        "historical_market_path_only",
+        "long_return_pctisnotnull",
+        "short_return_pctisnotnull",
+        "(cast(jsonb_extract_path_text(training_feature_snapshot,'historical_market_path_only')asboolean)isnullorcast(jsonb_extract_path_text(training_feature_snapshot,'historical_market_path_only')asboolean)isfalse)",
+        "jsonb_extract_path_text(training_feature_snapshot,'market_fact','native_identity','contract_spec','inst_category')='1'",
     ):
         assert fragment in sql
         assert fragment in index

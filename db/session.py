@@ -38,9 +38,7 @@ _session_gate_limit: int | None = None
 logger = structlog.get_logger(__name__)
 # A version bump must re-project every stored snapshot, so the repair key is
 # derived from the target compaction version instead of a frozen date string.
-_SHADOW_TRAINING_REPAIR_KEY = (
-    f"shadow-training-provenance.v{TRAINING_FEATURE_SNAPSHOT_VERSION}"
-)
+_SHADOW_TRAINING_REPAIR_KEY = f"shadow-training-provenance.v{TRAINING_FEATURE_SNAPSHOT_VERSION}"
 SHADOW_EXECUTABLE_TRAINING_INDEX_NAME = "idx_shadow_backtests_executable_training"
 SHADOW_EXECUTABLE_TRAINING_INDEX_DDL = (
     f"CREATE INDEX IF NOT EXISTS {SHADOW_EXECUTABLE_TRAINING_INDEX_NAME} "
@@ -60,10 +58,10 @@ SHADOW_CRYPTO_TRAINING_INDEX_DDL = (
     "ON shadow_backtests (created_at DESC, id DESC) INCLUDE (decision_id) "
     "WHERE status = 'completed' "
     "AND long_return_pct IS NOT NULL AND short_return_pct IS NOT NULL "
-    "AND training_feature_snapshot->'market_fact'->'native_identity'"
-    "->'contract_spec'->>'inst_category' = '1' "
-    "AND ((training_feature_snapshot->>'historical_market_path_only')::boolean IS NULL "
-    "OR (training_feature_snapshot->>'historical_market_path_only')::boolean IS FALSE)"
+    "AND (CAST(jsonb_extract_path_text(training_feature_snapshot, 'historical_market_path_only') AS BOOLEAN) IS NULL "
+    "OR CAST(jsonb_extract_path_text(training_feature_snapshot, 'historical_market_path_only') AS BOOLEAN) IS FALSE) "
+    "AND jsonb_extract_path_text(training_feature_snapshot, 'market_fact', 'native_identity', "
+    "'contract_spec', 'inst_category') = '1'"
 )
 
 
@@ -308,7 +306,9 @@ async def get_read_session_ctx(
                         {"value": f"{statement_timeout}ms"},
                     )
                     await session.execute(
-                        text("SELECT set_config('idle_in_transaction_session_timeout', :value, true)"),
+                        text(
+                            "SELECT set_config('idle_in_transaction_session_timeout', :value, true)"
+                        ),
                         {"value": f"{idle_timeout}ms"},
                     )
                 yield session
@@ -381,7 +381,8 @@ async def init_db(*, migrate_schema: bool = True) -> None:
                 await conn.execute(
                     text("ALTER TABLE ai_decisions ADD COLUMN analysis_type VARCHAR(20)")
                 )
-            await conn.execute(text("""
+            await conn.execute(
+                text("""
                     UPDATE ai_decisions
                     SET execution_reason = CASE
                         WHEN action = 'hold' THEN 'AI 选择观望，未提交订单。'
@@ -389,8 +390,10 @@ async def init_db(*, migrate_schema: bool = True) -> None:
                     END
                     WHERE was_executed = 0
                       AND (execution_reason IS NULL OR execution_reason = '')
-                    """))
-            await conn.execute(text("""
+                    """)
+            )
+            await conn.execute(
+                text("""
                     UPDATE ai_decisions
                     SET analysis_type = CASE
                         WHEN lower(coalesce(json_extract(raw_llm_response, '$.analysis_type'), '')) IN
@@ -407,14 +410,16 @@ async def init_db(*, migrate_schema: bool = True) -> None:
                     END
                     WHERE model_name = 'ensemble_trader'
                       AND (analysis_type IS NULL OR analysis_type = '')
-                    """))
+                    """)
+            )
             result = await conn.execute(text("PRAGMA table_info(trade_reflections)"))
             reflection_columns = {row[1] for row in result.fetchall()}
             if "closed_at" not in reflection_columns:
                 await conn.execute(
                     text("ALTER TABLE trade_reflections ADD COLUMN closed_at DATETIME")
                 )
-            await conn.execute(text("""
+            await conn.execute(
+                text("""
                     UPDATE trade_reflections
                     SET closed_at = (
                         SELECT positions.closed_at
@@ -423,13 +428,15 @@ async def init_db(*, migrate_schema: bool = True) -> None:
                     )
                     WHERE closed_at IS NULL
                       AND position_id IS NOT NULL
-                    """))
+                    """)
+            )
         elif "postgresql" in settings.database_url:
             # PostgreSQL deployments must receive the same historical
             # analysis-type normalization as SQLite.  Without this backfill,
             # the opening funnel's canonical query silently drops all rows
             # written before analysis_type became mandatory.
-            await conn.execute(text("""
+            await conn.execute(
+                text("""
                     UPDATE ai_decisions
                     SET analysis_type = CASE
                         WHEN lower(coalesce(raw_llm_response->>'analysis_type', '')) IN
@@ -447,7 +454,8 @@ async def init_db(*, migrate_schema: bool = True) -> None:
                     END
                     WHERE model_name = 'ensemble_trader'
                       AND (analysis_type IS NULL OR analysis_type = '')
-                    """))
+                    """)
+            )
         await _ensure_trade_fact_columns(conn)
         await _drop_removed_expert_memory_policy_columns(conn)
         await _delete_non_authoritative_expert_memories(conn)
@@ -908,7 +916,6 @@ async def _repair_duplicate_exchange_order_facts(conn: Any) -> None:
         """)
     )
 
-
     # Older settlement mirrors stored several exchange order ids as a comma
     # separated lifecycle.  The single-order pass above cannot match those
     # values to ``orders.exchange_order_id``.  Retire only exact duplicate
@@ -1057,9 +1064,7 @@ async def _repair_duplicate_exchange_order_facts(conn: Any) -> None:
     )
 
 
-_DUPLICATE_EXCHANGE_FACT_REPAIR_MIGRATION = (
-    "2026-08-24.exchange-order-fact-idempotency.v1"
-)
+_DUPLICATE_EXCHANGE_FACT_REPAIR_MIGRATION = "2026-08-24.exchange-order-fact-idempotency.v1"
 
 
 async def _repair_duplicate_exchange_order_facts_once(conn: Any) -> None:
@@ -1206,10 +1211,7 @@ async def _ensure_runtime_data_retention_columns(conn: Any) -> None:
             )
         if missing_compacted_at:
             await conn.execute(
-                text(
-                    f"ALTER TABLE {table_name} ADD COLUMN "
-                    "runtime_payload_compacted_at DATETIME"
-                )
+                text(f"ALTER TABLE {table_name} ADD COLUMN runtime_payload_compacted_at DATETIME")
             )
         if missing_version or missing_compacted_at:
             await conn.execute(
@@ -1284,20 +1286,14 @@ async def _ensure_ai_decision_idempotency_column(conn: Any) -> None:
         existing = await _postgres_table_columns(conn, "ai_decisions")
         if "analysis_idempotency_key" not in existing:
             await conn.execute(
-                text(
-                    "ALTER TABLE ai_decisions ADD COLUMN "
-                    "analysis_idempotency_key VARCHAR(255)"
-                )
+                text("ALTER TABLE ai_decisions ADD COLUMN analysis_idempotency_key VARCHAR(255)")
             )
     else:
         result = await conn.execute(text("PRAGMA table_info(ai_decisions)"))
         existing = {str(row[1]) for row in result.fetchall()}
         if "analysis_idempotency_key" not in existing:
             await conn.execute(
-                text(
-                    "ALTER TABLE ai_decisions ADD COLUMN "
-                    "analysis_idempotency_key VARCHAR(255)"
-                )
+                text("ALTER TABLE ai_decisions ADD COLUMN analysis_idempotency_key VARCHAR(255)")
             )
     await conn.execute(
         text(
@@ -1318,7 +1314,10 @@ async def _ensure_ai_decision_model_health_columns(conn: Any) -> None:
             "ALTER TABLE ai_decisions ADD COLUMN model_health_fallback_timings JSONB",
         ),
         ("model_health_experts", "ALTER TABLE ai_decisions ADD COLUMN model_health_experts JSONB"),
-        ("model_health_opinions", "ALTER TABLE ai_decisions ADD COLUMN model_health_opinions JSONB"),
+        (
+            "model_health_opinions",
+            "ALTER TABLE ai_decisions ADD COLUMN model_health_opinions JSONB",
+        ),
         (
             "model_health_has_ml_signal",
             "ALTER TABLE ai_decisions ADD COLUMN model_health_has_ml_signal BOOLEAN NOT NULL DEFAULT FALSE",
@@ -1701,10 +1700,7 @@ async def _ensure_shadow_backtest_training_snapshot_columns(conn: Any) -> None:
             )
         if label_added or label_spec.get("is_nullable") != "NO":
             await conn.execute(
-                text(
-                    "ALTER TABLE shadow_backtests "
-                    "ALTER COLUMN label_version SET NOT NULL"
-                )
+                text("ALTER TABLE shadow_backtests ALTER COLUMN label_version SET NOT NULL")
             )
         index_names = await _postgres_index_names(conn)
         if "uq_shadow_decision_horizon_label_version" not in index_names:
@@ -1756,14 +1752,16 @@ async def _ensure_shadow_backtest_training_snapshot_columns(conn: Any) -> None:
         )
         # Historical JSON must not be read under the startup schema lock.
         # The trading process resumes this finite repair in separate transactions.
-        await conn.execute(text("""
+        await conn.execute(
+            text("""
             CREATE TABLE IF NOT EXISTS bb_shadow_training_repair_progress (
                 repair_key VARCHAR(160) PRIMARY KEY,
                 last_id BIGINT NOT NULL DEFAULT 0,
                 upper_id BIGINT NOT NULL,
                 completed BOOLEAN NOT NULL DEFAULT FALSE
             )
-        """))
+        """)
+        )
         await conn.execute(
             text("""
                 INSERT INTO bb_shadow_training_repair_progress (repair_key, upper_id)
@@ -1784,7 +1782,9 @@ async def _ensure_shadow_backtest_training_snapshot_columns(conn: Any) -> None:
         ("label_version", "VARCHAR(80)"),
     ):
         if name not in existing:
-            await conn.execute(text(f"ALTER TABLE shadow_backtests ADD COLUMN {name} {column_type}"))
+            await conn.execute(
+                text(f"ALTER TABLE shadow_backtests ADD COLUMN {name} {column_type}")
+            )
     await conn.execute(
         text(
             "UPDATE shadow_backtests "
@@ -1956,9 +1956,7 @@ async def repair_shadow_training_snapshots() -> None:
     while True:
         try:
             async with engine.begin() as conn:
-                report = await _repair_shadow_training_snapshot_batch(
-                    conn, batch_size=batch_size
-                )
+                report = await _repair_shadow_training_snapshot_batch(conn, batch_size=batch_size)
         except Exception as exc:
             # Rollback also preserves the cursor. Smaller retries allow large
             # historical payloads to make progress within the statement budget.
@@ -2025,22 +2023,24 @@ async def _ensure_okx_position_history_column_widths(conn: Any) -> None:
     if current_length is None or int(current_length) >= 160:
         return
     await conn.execute(
-        text(
-            "ALTER TABLE okx_position_history "
-            "ALTER COLUMN match_status TYPE VARCHAR(160)"
-        )
+        text("ALTER TABLE okx_position_history ALTER COLUMN match_status TYPE VARCHAR(160)")
     )
 
 
 async def _ensure_okx_history_evidence_clock(conn: Any) -> None:
     """Timestamp material mirror revisions independently of sync heartbeats."""
     if "postgresql" in settings.database_url:
-        if "settlement_facts_known_at" not in await _postgres_table_columns(conn, "okx_position_history"):
-            await conn.execute(text(
-                "ALTER TABLE okx_position_history ADD COLUMN IF NOT EXISTS "
-                "settlement_facts_known_at TIMESTAMPTZ"
-            ))
-        await conn.execute(text("""
+        if "settlement_facts_known_at" not in await _postgres_table_columns(
+            conn, "okx_position_history"
+        ):
+            await conn.execute(
+                text(
+                    "ALTER TABLE okx_position_history ADD COLUMN IF NOT EXISTS "
+                    "settlement_facts_known_at TIMESTAMPTZ"
+                )
+            )
+        await conn.execute(
+            text("""
             CREATE OR REPLACE FUNCTION bb_stamp_history_settlement() RETURNS trigger
             LANGUAGE plpgsql AS $$
             DECLARE ignored text[] := ARRAY['synced_at','updated_at','sync_status',
@@ -2056,23 +2056,32 @@ async def _ensure_okx_history_evidence_clock(conn: Any) -> None:
                 END IF;
                 RETURN NEW;
             END; $$
-        """))
-        await conn.execute(text("""
+        """)
+        )
+        await conn.execute(
+            text("""
             CREATE OR REPLACE TRIGGER bb_history_settlement_clock
             BEFORE INSERT OR UPDATE ON okx_position_history
             FOR EACH ROW EXECUTE FUNCTION bb_stamp_history_settlement()
-        """))
+        """)
+        )
         return
     cols = await conn.execute(text("PRAGMA table_info(okx_position_history)"))
     names = {row[1] for row in cols.fetchall()}
     if "settlement_facts_known_at" not in names:
-        await conn.execute(text(
-            "ALTER TABLE okx_position_history ADD COLUMN settlement_facts_known_at DATETIME"
-        ))
+        await conn.execute(
+            text("ALTER TABLE okx_position_history ADD COLUMN settlement_facts_known_at DATETIME")
+        )
     from models.trade import OkxPositionHistory
 
-    ignored = {"settlement_facts_known_at", "updated_at", "synced_at", "sync_status",
-               "last_sync_error", "source"}
+    ignored = {
+        "settlement_facts_known_at",
+        "updated_at",
+        "synced_at",
+        "sync_status",
+        "last_sync_error",
+        "source",
+    }
     fields = [col.name for col in OkxPositionHistory.__table__.columns if col.name not in ignored]
     changed = " OR ".join(f'NEW."{field}" IS NOT OLD."{field}"' for field in fields)
     now = "strftime('%Y-%m-%d %H:%M:%f','now')"
@@ -2084,7 +2093,7 @@ async def _ensure_okx_history_evidence_clock(conn: Any) -> None:
     """
     update_sql = f"""
         CREATE TRIGGER IF NOT EXISTS bb_history_clock_update AFTER UPDATE OF
-        {','.join([*fields, 'synced_at'])} ON okx_position_history
+        {",".join([*fields, "synced_at"])} ON okx_position_history
         WHEN OLD.settlement_facts_known_at IS NULL OR {changed}
         BEGIN UPDATE okx_position_history SET settlement_facts_known_at=CASE
             WHEN {changed} THEN {now} ELSE COALESCE(max(ifnull(OLD.updated_at,OLD.created_at),

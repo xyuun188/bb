@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
-from sqlalchemy import String, and_, func, or_, select
+from sqlalchemy import Boolean, String, and_, cast, func, or_, select
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.sql.functions import FunctionElement
 
@@ -245,12 +245,20 @@ def shadow_training_candidate_filters(
     return (
         *filters,
         or_(
-            ShadowBacktest.training_feature_snapshot["historical_market_path_only"]
-            .as_boolean()
-            .is_(None),
-            ShadowBacktest.training_feature_snapshot["historical_market_path_only"]
-            .as_boolean()
-            .is_(False),
+            cast(
+                _json_path_text(
+                    ShadowBacktest.training_feature_snapshot,
+                    "historical_market_path_only",
+                ),
+                Boolean,
+            ).is_(None),
+            cast(
+                _json_path_text(
+                    ShadowBacktest.training_feature_snapshot,
+                    "historical_market_path_only",
+                ),
+                Boolean,
+            ).is_(False),
         ),
     )
 
