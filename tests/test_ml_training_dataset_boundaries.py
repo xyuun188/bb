@@ -3,7 +3,7 @@ from datetime import timedelta
 import pytest
 import re
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.dialects import postgresql
 
 from config.settings import settings
@@ -45,18 +45,28 @@ async def test_crypto_scope_filter_matches_the_partial_index_predicate() -> None
     # automatic retraining run hit the statement timeout, and the model was
     # never retrained.  Text extraction (``->>``) is index-usable.
     epoch = ml_training_dataset.load_training_data_start()
-    postgres = (
-        select(ShadowBacktest.id)
-        .where(
-            *ml_training_dataset.shadow_training_candidate_filters(
-                epoch,
-                executable_features_only=True,
-            ),
-            *ml_training_dataset.crypto_shadow_candidate_filters(),
-        )
-        .compile(dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True})
+    # Compile what the two counters really execute, not a hand-built query.
+    # The production failure: the counters ran WITHOUT the executable-feature
+    # flag, so no index predicate implied them.  The planner chose a
+    # sequential scan over 1.2M rows (19 s) and the 12-second scheduler read
+    # budget cancelled every automatic retraining run.
+    group_key = func.coalesce(func.nullif(ShadowBacktest.decision_id, 0), -ShadowBacktest.id)
+    counter_queries = (
+        select(func.count(ShadowBacktest.id)).where(
+            *ml_training_dataset._trainable_candidate_filters(epoch)
+        ),
+        select(func.count(func.distinct(group_key))).where(
+            *ml_training_dataset._trainable_candidate_filters(epoch)
+        ),
     )
-    sql = re.sub(r"\s+", "", str(postgres)).replace("shadow_backtests.", "").lower()
+    compiled = [
+        query.compile(dialect=postgresql.dialect(), compile_kwargs={"literal_binds": True})
+        for query in counter_queries
+    ]
+    assert "count(distinct(coalesce(nullif(shadow_backtests.decision_id, 0)" in str(compiled[1])
+    postgres = compiled[0]
+    normalized_sql = str(postgres).replace("shadow_backtests.", "").lower()
+    sql = re.sub(r"\s+", "", normalized_sql)
     index = re.sub(r"\s+", "", session_module.SHADOW_CRYPTO_TRAINING_INDEX_DDL).lower()
     assert "jsonb_extract_path_text" in sql
     assert "['inst_category']=" not in sql
@@ -64,14 +74,33 @@ async def test_crypto_scope_filter_matches_the_partial_index_predicate() -> None
     # index predicate.  Otherwise the planner uses the index but still has to
     # de-toast and parse each matching row's JSON document (51 s on
     # production) instead of answering from the index alone.
+    #
+    # The list is derived from the compiled query instead of being written by
+    # hand: a hand-written list once omitted label_version and horizon_minutes,
+    # which cost 19.45 s per count and cancelled every scheduled retraining.
+    predicates = [
+        re.sub(r"\s+", "", predicate)
+        for predicate in re.split(r"\s+and\s+", normalized_sql.split("where", 1)[1])
+        if predicate.strip()
+    ]
+    assert len(predicates) >= 6
+    # Every predicate except the time bound must be implied by the index
+    # predicate.  created_at is a key column of the index, so its range is
+    # evaluated from the index without touching the row.
+    time_bounds = [predicate for predicate in predicates if predicate.startswith("created_at>=")]
+    assert len(time_bounds) == 1
+    assert "created_atdesc" in index.split("where", 1)[0]
+    unmatched = [
+        predicate
+        for predicate in predicates
+        if predicate not in index and predicate not in time_bounds
+    ]
+    assert unmatched == [], unmatched
     for fragment in (
-        "status='completed'",
-        "long_return_pctisnotnull",
-        "short_return_pctisnotnull",
-        "(cast(jsonb_extract_path_text(training_feature_snapshot,'historical_market_path_only')asboolean)isnullorcast(jsonb_extract_path_text(training_feature_snapshot,'historical_market_path_only')asboolean)isfalse)",
+        "label_version=",
+        "horizon_minutesin(",
         "jsonb_extract_path_text(training_feature_snapshot,'market_fact','native_identity','contract_spec','inst_category')='1'",
     ):
-        assert fragment in sql
         assert fragment in index
 
 

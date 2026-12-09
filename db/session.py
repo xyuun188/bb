@@ -24,6 +24,8 @@ from core.training_contracts import (
     AUTHORITATIVE_EXPERT_MEMORY_SOURCE,
     AUTHORITATIVE_TRADE_OUTCOME_AUTHORITY,
     AUTHORITATIVE_TRADE_OUTCOME_VERSION,
+    SHADOW_LABEL_HORIZONS_MINUTES,
+    SHADOW_LABEL_VERSION,
 )
 from core.training_feature_snapshot import (
     TRAINING_FEATURE_SNAPSHOT_VERSION,
@@ -49,15 +51,23 @@ SHADOW_EXECUTABLE_TRAINING_INDEX_DDL = (
     "AND ((training_feature_snapshot->>'historical_market_path_only')::boolean IS NULL "
     "OR (training_feature_snapshot->>'historical_market_path_only')::boolean IS FALSE)"
 )
-SHADOW_CRYPTO_TRAINING_INDEX_NAME = "idx_shadow_backtests_crypto_training"
+# v2 also carries label_version and horizon_minutes, which every training
+# count filters on.  Without them in the predicate the planner used the index
+# but still de-toasted all 560k matching JSON documents to evaluate those two
+# conditions (19.45 s on production), so the 12-second scheduler read budget
+# cancelled every automatic retraining run.
+SHADOW_CRYPTO_TRAINING_INDEX_NAME = "idx_shadow_backtests_crypto_training_v2"
 # The query predicate must match the index predicate exactly; otherwise the
 # planner still chooses the index but must de-toast every matching row's
 # JSON document to evaluate the extra filter, which took 51 seconds.
 SHADOW_CRYPTO_TRAINING_INDEX_DDL = (
     f"CREATE INDEX IF NOT EXISTS {SHADOW_CRYPTO_TRAINING_INDEX_NAME} "
-    "ON shadow_backtests (created_at DESC, id DESC) INCLUDE (decision_id) "
+    "ON shadow_backtests (label_version, horizon_minutes, created_at DESC, id DESC) "
+    "INCLUDE (decision_id) "
     "WHERE status = 'completed' "
     "AND long_return_pct IS NOT NULL AND short_return_pct IS NOT NULL "
+    f"AND label_version = '{SHADOW_LABEL_VERSION}' "
+    f"AND horizon_minutes IN ({', '.join(str(value) for value in SHADOW_LABEL_HORIZONS_MINUTES)}) "
     "AND (CAST(jsonb_extract_path_text(training_feature_snapshot, 'historical_market_path_only') AS BOOLEAN) IS NULL "
     "OR CAST(jsonb_extract_path_text(training_feature_snapshot, 'historical_market_path_only') AS BOOLEAN) IS FALSE) "
     "AND jsonb_extract_path_text(training_feature_snapshot, 'market_fact', 'native_identity', "

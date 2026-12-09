@@ -32,8 +32,14 @@ async def test_training_index_recovers_only_failed_concurrent_build(validity, in
     assert "CREATE INDEX CONCURRENTLY" in commands[-1]
     assert "INCLUDE (decision_id)" in commands[-1]
     if "crypto_training" in index[0]:
-        assert "inst_category' = '1'" in commands[-1]
+        assert "inst_category') = '1'" in commands[-1] or "inst_category' = '1'" in commands[-1]
         assert "long_return_pct IS NOT NULL AND short_return_pct IS NOT NULL" in commands[-1]
+        # v2 also filters on label_version and horizon_minutes, which every
+        # training count requires; without them the planner used the index but
+        # still de-toasted all 560k JSON documents (19.45 s) and the scheduler
+        # cancelled each automatic retraining run.
+        assert "label_version" in commands[-1]
+        assert "horizon_minutes IN" in commands[-1]
     else:
         assert "historical_market_path_only" in commands[-1]
 

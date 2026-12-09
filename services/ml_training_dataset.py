@@ -263,6 +263,28 @@ def shadow_training_candidate_filters(
     )
 
 
+def _trainable_candidate_filters(
+    epoch_start: datetime,
+    *,
+    horizons: tuple[int, ...] | None = None,
+) -> tuple[Any, ...]:
+    """One predicate shared by the loader and both counters.
+
+    Keeping a single definition prevents the counters from drifting away from
+    the partial index predicate, which is what cancelled every scheduled
+    retraining run on production.
+    """
+
+    return (
+        *shadow_training_candidate_filters(
+            epoch_start,
+            horizons=horizons,
+            executable_features_only=True,
+        ),
+        *crypto_shadow_candidate_filters(),
+    )
+
+
 async def load_shadow_training_rows(
     *,
     horizons: tuple[int, ...] | None = None,
@@ -275,14 +297,7 @@ async def load_shadow_training_rows(
     """
 
     epoch_start = load_training_data_start()
-    base_filters = (
-        *shadow_training_candidate_filters(
-            epoch_start,
-            horizons=horizons,
-            executable_features_only=True,
-        ),
-        *crypto_shadow_candidate_filters(),
-    )
+    base_filters = _trainable_candidate_filters(epoch_start, horizons=horizons)
     horizon_count = (
         len(SHADOW_LABEL_HORIZONS_MINUTES) if horizons is None else max(len(tuple(horizons)), 1)
     )
@@ -378,13 +393,18 @@ async def load_shadow_training_rows(
 
 
 async def count_shadow_training_rows() -> int:
+    """Count the trainable rows that the loader would select.
+
+    The predicate must be identical to ``load_shadow_training_rows`` so the
+    count answers from the crypto training partial index.  Counting without the
+    executable-feature flag matched no index predicate, scanned the whole
+    table (19 s) and was cancelled by the 12-second scheduler read budget.
+    """
+
     epoch_start = load_training_data_start()
     async with get_read_session_ctx() as session:
         result = await session.execute(
-            select(func.count(ShadowBacktest.id)).where(
-                *shadow_training_candidate_filters(epoch_start),
-                *crypto_shadow_candidate_filters(),
-            )
+            select(func.count(ShadowBacktest.id)).where(*_trainable_candidate_filters(epoch_start))
         )
         return int(result.scalar() or 0)
 
@@ -402,10 +422,7 @@ async def count_shadow_training_decision_groups() -> int:
                         )
                     )
                 )
-            ).where(
-                *shadow_training_candidate_filters(epoch_start),
-                *crypto_shadow_candidate_filters(),
-            )
+            ).where(*_trainable_candidate_filters(epoch_start))
         )
         return int(result.scalar() or 0)
 
