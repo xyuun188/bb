@@ -32,6 +32,7 @@ from services.normal_paper_trade import (
     NORMAL_PAPER_TRADE_SIZING_VERSION,
     PAPER_TRAINING_BOUNDED_MIN_EXPECTED_PROFIT_USDT,
     PAPER_TRAINING_SINGLE_TRADE_RISK_FRACTION,
+    PAPER_TRAINING_TAKE_PROFIT_STOP_MULTIPLE,
     is_normal_paper_trade_decision,
     normal_paper_trade_contract_reasons,
     paper_training_order_economics,
@@ -130,9 +131,7 @@ def solve_size_aware_positive_expected_net(
         _safe_float(minimum_expected_profit_to_stress, 0.0),
         0.0,
     )
-    economics_enabled = bool(
-        economics_minimum_profit > 0.0 or economics_profit_to_stress > 0.0
-    )
+    economics_enabled = bool(economics_minimum_profit > 0.0 or economics_profit_to_stress > 0.0)
     result = {
         "production_eligible": False,
         "reason": "size_aware_inputs_incomplete",
@@ -207,26 +206,16 @@ def solve_size_aware_positive_expected_net(
             execution_cost.get("slippage_pct"),
             execution_slippage_floor_pct,
         )
-        expected_profit = candidate_notional * (
-            original_expected - cost_delta
-        ) / 100.0
+        expected_profit = candidate_notional * (original_expected - cost_delta) / 100.0
         minimum_profit = max(
             economics_minimum_profit,
-            candidate_notional
-            * economics_stress_fraction
-            * economics_profit_to_stress,
+            candidate_notional * economics_stress_fraction * economics_profit_to_stress,
         )
-        economics_passed = (
-            not economics_enabled
-            or (
-                isfinite(expected_profit)
-                and isfinite(minimum_profit)
-                and (
-                    economics_profit_to_stress <= 0.0
-                    or economics_stress_fraction > 0.0
-                )
-                and expected_profit + 1e-8 >= minimum_profit
-            )
+        economics_passed = not economics_enabled or (
+            isfinite(expected_profit)
+            and isfinite(minimum_profit)
+            and (economics_profit_to_stress <= 0.0 or economics_stress_fraction > 0.0)
+            and expected_profit + 1e-8 >= minimum_profit
         )
         return {
             "notional": candidate_notional,
@@ -307,10 +296,7 @@ def solve_size_aware_positive_expected_net(
         )
 
     def passes_selection_gate(candidate: dict[str, Any] | None) -> bool:
-        return bool(
-            passes_return_gate(candidate)
-            and candidate.get("economics_passed") is True
-        )
+        return bool(passes_return_gate(candidate) and candidate.get("economics_passed") is True)
 
     if step > 0.0 and not passes_return_gate(upper):
         best_passing = max(
@@ -336,12 +322,8 @@ def solve_size_aware_positive_expected_net(
     if not evaluated:
         result["reason"] = "round_trip_size_cost_incomplete"
         return result
-    return_profitable = [
-        candidate for candidate in evaluated if passes_return_gate(candidate)
-    ]
-    profitable = [
-        candidate for candidate in evaluated if passes_selection_gate(candidate)
-    ]
+    return_profitable = [candidate for candidate in evaluated if passes_return_gate(candidate)]
+    profitable = [candidate for candidate in evaluated if passes_selection_gate(candidate)]
     selection_pool = profitable or return_profitable or evaluated
     selected = (
         max(
@@ -456,11 +438,14 @@ def select_okx_leverage_tier(
             0.0,
         )
     elif size_bounded and contract_unit_notional > 0:
-        maximum_additional_notional = max(
-            max(_tier_value(row, "maxSz", "max_size") for row in size_bounded)
-            - current_contracts,
-            0.0,
-        ) * contract_unit_notional
+        maximum_additional_notional = (
+            max(
+                max(_tier_value(row, "maxSz", "max_size") for row in size_bounded)
+                - current_contracts,
+                0.0,
+            )
+            * contract_unit_notional
+        )
     if not reasons and notional_bounded:
         selected = min(
             (
@@ -624,13 +609,10 @@ def _same_mode_stop_slippage_distribution(
     if (
         calibration.get("source_authority") not in AUTHORITATIVE_TRADE_OUTCOME_SOURCES
         or calibration.get("profile_source") != "symbol_side"
-        or normalize_trading_symbol(str(calibration.get("symbol") or ""))
-        != target_symbol
+        or normalize_trading_symbol(str(calibration.get("symbol") or "")) != target_symbol
         or str(calibration.get("side") or "").strip().lower() != target_side
-        or str(calibration.get("execution_mode") or "").strip().lower()
-        != target_mode
-        or calibration.get("stop_loss_slippage_source")
-        != OKX_STOP_LOSS_SLIPPAGE_SOURCE
+        or str(calibration.get("execution_mode") or "").strip().lower() != target_mode
+        or calibration.get("stop_loss_slippage_source") != OKX_STOP_LOSS_SLIPPAGE_SOURCE
         or not credential_scope
         or calibration.get("stop_loss_slippage_credential_scope") != credential_scope
         or _safe_float(distribution.get("count"), 0.0) <= 0.0
@@ -899,9 +881,7 @@ def confirmed_fill_has_valid_submission(
         and 0 < filled <= submitted + 1e-8
         and price > 0
         and contract_size > 0
-        and isclose(
-            contract_size, _safe_float(pre_facts.get("contract_size"), 0.0), rel_tol=1e-9
-        )
+        and isclose(contract_size, _safe_float(pre_facts.get("contract_size"), 0.0), rel_tol=1e-9)
         and notional > 0
         and isclose(notional, filled * contract_size * price, rel_tol=1e-7, abs_tol=1e-8)
     )
@@ -958,7 +938,10 @@ def reconcile_profit_risk_sizing(
         _safe_float(latest_order_rules.get("min_notional_usdt"), 0.0),
         0.0,
     )
-    if source in {"okx_pre_submit_order_shape", "okx_pre_submit_protection_risk"} and latest_minimum_order_notional > 0.0:
+    if (
+        source in {"okx_pre_submit_order_shape", "okx_pre_submit_protection_risk"}
+        and latest_minimum_order_notional > 0.0
+    ):
         minimum_order_notional = latest_minimum_order_notional
     margin_basis = max(_safe_float(sizing.get("available_margin_usdt"), 0.0), 0.0)
     expected_net = max(_safe_float(sizing.get("expected_net_return_pct"), 0.0), 0.0)
@@ -978,8 +961,7 @@ def reconcile_profit_risk_sizing(
     # Missing legacy flags must not default to "explicit". A historical 1x
     # value is only a schema baseline, never a fresh model hard cap.
     model_leverage_is_explicit = (
-        model_requested_leverage > 1.0
-        and sizing.get("model_leverage_is_explicit") is True
+        model_requested_leverage > 1.0 and sizing.get("model_leverage_is_explicit") is True
     )
     model_position_fraction = _clamp(
         _safe_float(sizing.get("model_requested_position_fraction"), 0.0)
@@ -1016,14 +998,10 @@ def reconcile_profit_risk_sizing(
             ceiling_candidates.append(model_notional_cap)
         canonical_fill_ceiling = min(ceiling_candidates)
         reserved_target = (
-            canonical_fill_ceiling / (1.0 + reserve)
-            if canonical_fill_ceiling > 0.0
-            else 0.0
+            canonical_fill_ceiling / (1.0 + reserve) if canonical_fill_ceiling > 0.0 else 0.0
         )
         canonical_target = (
-            min(original_target, reserved_target)
-            if original_target > 0.0
-            else reserved_target
+            min(original_target, reserved_target) if original_target > 0.0 else reserved_target
         )
         canonicalized_protection_contract = True
         original_target = canonical_target
@@ -1066,10 +1044,7 @@ def reconcile_profit_risk_sizing(
     if risk_budget <= 0 or planned_loss > risk_budget + 1e-8:
         reasons.append("execution_stressed_loss_exceeds_risk_budget")
     training_economics = None
-    if (
-        sizing.get("paper_training_entry_mode") is True
-        and source != "okx_confirmed_entry_fill"
-    ):
+    if sizing.get("paper_training_entry_mode") is True and source != "okx_confirmed_entry_fill":
         training_economics = paper_training_order_economics(
             notional,
             expected_net,
@@ -1107,20 +1082,18 @@ def reconcile_profit_risk_sizing(
     )
     position_size = notional / max(margin_basis * leverage, 1e-12) if eligible else 0.0
     contract_updates = {
-            "production_eligible": eligible,
-            "reason": "execution_notional_reconciled" if eligible else ",".join(reasons),
-            "position_size_pct": round(position_size, 8),
-            "final_notional_usdt": round(notional, 8),
-            "final_margin_usdt": round(notional / leverage, 8) if leverage > 0 else 0.0,
-            "final_leverage": round(leverage, 8),
-            "minimum_order_notional_usdt": round(minimum_order_notional, 8),
-            "planned_stressed_loss_usdt": round(planned_loss, 8),
-            "minimum_order_supported": bool(
-                settled_fill or notional + 1e-8 >= minimum_order_notional
-            ),
-            "stressed_loss_fraction": stress,
-            "expected_profit_usdt": round(notional * expected_net / 100.0, 8),
-            "execution_reconciliations": history,
+        "production_eligible": eligible,
+        "reason": "execution_notional_reconciled" if eligible else ",".join(reasons),
+        "position_size_pct": round(position_size, 8),
+        "final_notional_usdt": round(notional, 8),
+        "final_margin_usdt": round(notional / leverage, 8) if leverage > 0 else 0.0,
+        "final_leverage": round(leverage, 8),
+        "minimum_order_notional_usdt": round(minimum_order_notional, 8),
+        "planned_stressed_loss_usdt": round(planned_loss, 8),
+        "minimum_order_supported": bool(settled_fill or notional + 1e-8 >= minimum_order_notional),
+        "stressed_loss_fraction": stress,
+        "expected_profit_usdt": round(notional * expected_net / 100.0, 8),
+        "execution_reconciliations": history,
     }
     if canonicalized_protection_contract:
         contract_updates.update(
@@ -1313,9 +1286,7 @@ class EntryProfitRiskSizingPolicy:
             return
 
         raw = _safe_dict(decision.raw_response)
-        gate_validation = validate_production_trade_gate(
-            raw.get("production_trade_gate")
-        )
+        gate_validation = validate_production_trade_gate(raw.get("production_trade_gate"))
         if (
             str(model_mode or "").lower() != "paper"
             and gate_validation.valid
@@ -1474,10 +1445,7 @@ class EntryProfitRiskSizingPolicy:
         # remains enforced by current return quality, realized-history quality,
         # liquidity, stress loss, and the remaining portfolio budget.
         single_trade_budget_fraction = _clamp(
-            return_quality
-            * survival_quality
-            * realized_history_capacity
-            * liquidity_budget_share
+            return_quality * survival_quality * realized_history_capacity * liquidity_budget_share
         )
         portfolio_budget_fraction = _clamp(single_trade_budget_fraction * dependency_capacity)
         single_trade_budget = account_equity * single_trade_budget_fraction
@@ -1522,10 +1490,7 @@ class EntryProfitRiskSizingPolicy:
         )
 
         reasons: list[str] = []
-        if (
-            str(model_mode or "").lower() != "paper"
-            and not gate_validation.valid
-        ):
+        if str(model_mode or "").lower() != "paper" and not gate_validation.valid:
             reasons.append(gate_validation.reason)
         if facts.get("production_eligible") is not True:
             reasons.append("exchange_risk_facts_ineligible")
@@ -1733,9 +1698,7 @@ class EntryProfitRiskSizingPolicy:
         decision.raw_response = raw
         decision.position_size_pct = final_size if eligible else 0.0
         decision.suggested_leverage = leverage if eligible else 1.0
-        decision.stop_loss_pct = (
-            protection_stop_fraction if eligible else decision.stop_loss_pct
-        )
+        decision.stop_loss_pct = protection_stop_fraction if eligible else decision.stop_loss_pct
         decision.take_profit_pct = dynamic_take_profit if eligible else decision.take_profit_pct
 
     async def _apply_live_rules_canary_sizing(
@@ -1831,9 +1794,7 @@ class EntryProfitRiskSizingPolicy:
         side_depth = max(
             _safe_float(
                 snapshot.get(
-                    "orderbook_ask_depth"
-                    if _side(decision) == "long"
-                    else "orderbook_bid_depth"
+                    "orderbook_ask_depth" if _side(decision) == "long" else "orderbook_bid_depth"
                 ),
                 0.0,
             ),
@@ -1919,10 +1880,7 @@ class EntryProfitRiskSizingPolicy:
             reasons.append("stressed_loss_fraction_missing")
         if leverage_tier_selection.get("production_eligible") is not True:
             reasons.append(
-                str(
-                    leverage_tier_selection.get("reason")
-                    or "okx_leverage_tier_ineligible"
-                )
+                str(leverage_tier_selection.get("reason") or "okx_leverage_tier_ineligible")
             )
         reasons.extend(portfolio_blockers)
         if risk_budget <= 0 or target_notional <= 0:
@@ -1934,9 +1892,7 @@ class EntryProfitRiskSizingPolicy:
         final_leverage = 1.0
         final_margin = final_notional
         position_size = (
-            final_margin / available_margin
-            if eligible and available_margin > 0
-            else 0.0
+            final_margin / available_margin if eligible and available_margin > 0 else 0.0
         )
         planned_loss = final_notional * stressed_loss_fraction
         generated_at = datetime.now(UTC).isoformat()
@@ -1959,9 +1915,7 @@ class EntryProfitRiskSizingPolicy:
             "stop_gap_stressed_loss_fraction": stop_gap_stress_fraction,
             "stop_trigger_to_entry_price_ratio": stop_trigger_to_entry_price_ratio,
             "execution_cost_pct": cost_pct,
-            "current_portfolio_stressed_loss_usdt": portfolio[
-                "current_stressed_loss_usdt"
-            ],
+            "current_portfolio_stressed_loss_usdt": portfolio["current_stressed_loss_usdt"],
             "leverage_tier_input_fingerprint": _safe_dict(
                 leverage_tier_selection.get("policy_provenance")
             ).get("input_fingerprint"),
@@ -2091,13 +2045,10 @@ class EntryProfitRiskSizingPolicy:
         raw = _safe_dict(decision.raw_response)
         normal_trade = _safe_dict(raw.get("normal_paper_trade"))
         training_mode = (
-            str(normal_trade.get("selection_reason") or "").strip()
-            == "paper_training_entry"
+            str(normal_trade.get("selection_reason") or "").strip() == "paper_training_entry"
         )
         strategy = _safe_dict(raw.get("strategy_mode"))
-        drawdown_pressure = _clamp(
-            _safe_float(strategy.get("drawdown_pressure"), 0.0)
-        )
+        drawdown_pressure = _clamp(_safe_float(strategy.get("drawdown_pressure"), 0.0))
         opportunity = _safe_dict(raw.get("opportunity_score"))
         execution_cost = _safe_dict(opportunity.get("execution_cost"))
         opportunity = reprice_execution_opportunity(opportunity, execution_cost=execution_cost)
@@ -2154,23 +2105,18 @@ class EntryProfitRiskSizingPolicy:
         # force every training entry to one-times leverage. Values above the
         # baseline remain explicit upper bounds and are still reduced by the
         # dynamic allocator and exchange tier.
-        model_leverage_is_explicit = (
-            model_requested_leverage > 1.0
-            and (
-                bool(leverage_contributors)
-                and "suggested_leverage" not in recommendation_fallback_fields
-                if recommendation
-                else False
-            )
+        model_leverage_is_explicit = model_requested_leverage > 1.0 and (
+            bool(leverage_contributors)
+            and "suggested_leverage" not in recommendation_fallback_fields
+            if recommendation
+            else False
         )
         recommendation_position = (
             recommendation.get("position_size_pct")
             if "position_size_pct" in recommendation
             else decision.position_size_pct
         )
-        model_position_fraction = _clamp(
-            _safe_float(recommendation_position, 0.0)
-        )
+        model_position_fraction = _clamp(_safe_float(recommendation_position, 0.0))
         model_position_is_explicit = (
             bool(position_contributors)
             and "position_size_pct" not in recommendation_fallback_fields
@@ -2217,8 +2163,7 @@ class EntryProfitRiskSizingPolicy:
             current_portfolio_risk / account_equity if account_equity > 0.0 else 0.0
         )
         direction_concentration_alert = bool(
-            direction_concentration
-            >= NORMAL_PAPER_TRADE_DIRECTION_CONCENTRATION_ALERT_THRESHOLD
+            direction_concentration >= NORMAL_PAPER_TRADE_DIRECTION_CONCENTRATION_ALERT_THRESHOLD
         )
         declared_stop = _normalized_ratio(decision.stop_loss_pct)
         declared_take_profit = _normalized_ratio(decision.take_profit_pct)
@@ -2273,8 +2218,7 @@ class EntryProfitRiskSizingPolicy:
                 tick = max(_safe_float(target_contract_spec.get("tickSz"), 0.0), 0.0)
                 if tick > 0.0:
                     native_stop = (
-                        floor(native_stop / tick) if side == "long"
-                        else ceil(native_stop / tick)
+                        floor(native_stop / tick) if side == "long" else ceil(native_stop / tick)
                     ) * tick
                 worst_entry = (
                     max(target_price, _safe_float(snapshot.get("buy_price_limit")))
@@ -2282,7 +2226,8 @@ class EntryProfitRiskSizingPolicy:
                     else min(target_price, _safe_float(snapshot.get("sell_price_limit")))
                 )
                 stress_fraction = max(
-                    stress_fraction, abs(native_stop - worst_entry) / worst_entry,
+                    stress_fraction,
+                    abs(native_stop - worst_entry) / worst_entry,
                 )
                 stop_trigger_to_entry_price_ratio = max(
                     native_stop / worst_entry,
@@ -2355,11 +2300,10 @@ class EntryProfitRiskSizingPolicy:
         tier_entry_capacity = leverage_tier_selection.get("maximum_additional_notional_usdt")
         if tier_entry_capacity is not None:
             risk_and_liquidity_ceiling = min(
-                risk_and_liquidity_ceiling, max(_safe_float(tier_entry_capacity), 0.0),
+                risk_and_liquidity_ceiling,
+                max(_safe_float(tier_entry_capacity), 0.0),
             )
-            tier_target_notional = (
-                risk_and_liquidity_ceiling / (1.0 + fill_drift_reserve_fraction)
-            )
+            tier_target_notional = risk_and_liquidity_ceiling / (1.0 + fill_drift_reserve_fraction)
             leverage_tier_selection = select_okx_leverage_tier(
                 facts.get("leverage_tiers"),
                 target_notional_usdt=tier_target_notional,
@@ -2422,22 +2366,15 @@ class EntryProfitRiskSizingPolicy:
                 float("nan"),
             )
         if not isfinite(return_lcb):
-            return_lcb = _safe_float(
-                normal_trade.get("objective_net_return_pct"), 0.0
-            )
-        distribution_transformations = _safe_dict(
-            distribution.get("transformations")
-        )
+            return_lcb = _safe_float(normal_trade.get("objective_net_return_pct"), 0.0)
+        distribution_transformations = _safe_dict(distribution.get("transformations"))
         slippage_cost_basis = str(
-            distribution_transformations.get("authoritative_slippage_cost_basis")
-            or ""
+            distribution_transformations.get("authoritative_slippage_cost_basis") or ""
         )
         execution_slippage_floor_pct = (
             max(
                 _safe_float(
-                    distribution_transformations.get(
-                        "authoritative_slippage_expected_pct"
-                    ),
+                    distribution_transformations.get("authoritative_slippage_expected_pct"),
                     0.0,
                 ),
                 0.0,
@@ -2473,15 +2410,11 @@ class EntryProfitRiskSizingPolicy:
             # Only the absolute review floor constrains the selected size; the
             # ratio stays recorded by paper_training_order_economics for audit.
             minimum_expected_profit_usdt=(
-                PAPER_TRAINING_BOUNDED_MIN_EXPECTED_PROFIT_USDT
-                if training_mode
-                else 0.0
+                PAPER_TRAINING_BOUNDED_MIN_EXPECTED_PROFIT_USDT if training_mode else 0.0
             ),
         )
         selected_size_cost = _safe_dict(size_aware_solution.get("execution_cost"))
-        size_aware_solution_eligible = (
-            size_aware_solution.get("production_eligible") is True
-        )
+        size_aware_solution_eligible = size_aware_solution.get("production_eligible") is True
         raw_signal_return = _safe_float(
             normal_trade.get("current_raw_expected_return_pct"),
             _safe_float(distribution.get("raw_expected_return_pct"), 0.0),
@@ -2567,8 +2500,10 @@ class EntryProfitRiskSizingPolicy:
         decision.raw_response = raw
         training_shadow_only = False
         negative_lcb_stress_fraction = max(
-            negative_lcb_stress_fraction, -return_lcb / 100.0,
-            -_safe_float(distribution.get("lower_quantile_return_pct"), 0.0) / 100.0, 0.0,
+            negative_lcb_stress_fraction,
+            -return_lcb / 100.0,
+            -_safe_float(distribution.get("lower_quantile_return_pct"), 0.0) / 100.0,
+            0.0,
         )
         stress_fraction = max(stress_fraction, negative_lcb_stress_fraction)
         risk_limited_notional = risk_budget / stress_fraction
@@ -2662,10 +2597,7 @@ class EntryProfitRiskSizingPolicy:
         # ceiling proved it can support one complete contract.  A fractional
         # solver step can otherwise leave the final notional a few decimals
         # below the minimum and reject an otherwise valid paper entry.
-        if (
-            minimum_order_supported
-            and final_notional + 1e-8 < minimum_order_notional
-        ):
+        if minimum_order_supported and final_notional + 1e-8 < minimum_order_notional:
             final_notional = minimum_order_notional
             target_notional = max(target_notional, minimum_order_notional)
         planned_loss = final_notional * stress_fraction
@@ -2679,12 +2611,25 @@ class EntryProfitRiskSizingPolicy:
                 stress_fraction,
                 minimum_profit_usdt=PAPER_TRAINING_BOUNDED_MIN_EXPECTED_PROFIT_USDT,
             )
-            if training_mode else None
+            if training_mode
+            else None
         )
+        # The take profit must reward more than the stop risks.  Taking the
+        # largest of the model's declared target, its expected return and one
+        # stop distance left the target equal to the stop whenever the model
+        # asked for less, so every training payoff was capped at 1:1 and the
+        # progressive profit lock had no room between 1R and the target.
+        # Training entries therefore target at least 1.5 stop distances; a
+        # larger model target or expected return still wins.
         dynamic_take_profit = max(
             declared_take_profit,
             abs(expected_net) / 100.0,
             protection_stop_fraction,
+            (
+                protection_stop_fraction * PAPER_TRAINING_TAKE_PROFIT_STOP_MULTIPLE
+                if training_mode
+                else 0.0
+            ),
         )
         reasons: list[str] = []
         reasons.extend(contract_reasons)
@@ -2695,17 +2640,14 @@ class EntryProfitRiskSizingPolicy:
             dict.fromkeys(
                 [
                     item.strip()
-                    for item in str(
-                        exchange_fact_provenance.get("fallback_reason") or ""
-                    ).split(",")
+                    for item in str(exchange_fact_provenance.get("fallback_reason") or "").split(
+                        ","
+                    )
                     if item.strip()
                 ]
                 + [
                     str(
-                        _safe_dict(
-                            facts.get("entry_instrument_availability")
-                        ).get("reason")
-                        or ""
+                        _safe_dict(facts.get("entry_instrument_availability")).get("reason") or ""
                     ).strip()
                 ]
                 + [
@@ -2715,9 +2657,7 @@ class EntryProfitRiskSizingPolicy:
                 ]
             )
         )
-        exchange_fact_blockers = [
-            item for item in exchange_fact_blockers if item
-        ]
+        exchange_fact_blockers = [item for item in exchange_fact_blockers if item]
         if facts.get("production_eligible") is not True:
             reasons.append("normal_paper_exchange_facts_ineligible")
             reasons.extend(exchange_fact_blockers)
@@ -2729,14 +2669,11 @@ class EntryProfitRiskSizingPolicy:
             reasons.append("normal_paper_orderbook_depth_missing")
         if leverage_tier_selection.get("production_eligible") is not True:
             reasons.append("normal_paper_leverage_tier_incomplete")
-        if (
-            leverage_decision.policy_provenance.get("production_eligible") is not True
-        ):
+        if leverage_decision.policy_provenance.get("production_eligible") is not True:
             reasons.extend(leverage_decision.reasons)
         if not size_aware_solution_eligible:
             size_reason = str(
-                size_aware_solution.get("reason")
-                or "full_risk_size_profitability_not_proven"
+                size_aware_solution.get("reason") or "full_risk_size_profitability_not_proven"
             )
             reasons.append(f"normal_paper_size_aware_{size_reason}")
         if not isfinite(expected_net) or expected_net <= 0.0:
@@ -2745,8 +2682,7 @@ class EntryProfitRiskSizingPolicy:
             reasons.append("normal_paper_training_raw_return_not_positive")
         if training_capacity is not None and not training_capacity["passed"]:
             reasons.append(
-                training_capacity.get("block_reason")
-                or "paper_training_review_capacity_full"
+                training_capacity.get("block_reason") or "paper_training_review_capacity_full"
             )
         if training_economics is not None and not training_economics["passed"]:
             reasons.append("paper_training_order_value_below_minimum")
@@ -2771,10 +2707,7 @@ class EntryProfitRiskSizingPolicy:
             _safe_float(execution_cost.get("total_pct"), 0.0) <= 0.0
         ):
             reasons.append("normal_paper_execution_cost_incomplete")
-        eligible = not reasons and (
-            not training_mode
-            or raw_signal_return > 0.0
-        )
+        eligible = not reasons and (not training_mode or raw_signal_return > 0.0)
         generated_at = datetime.now(UTC).isoformat()
         audit_inputs = {
             "account_equity_usdt": account_equity,
@@ -2849,9 +2782,7 @@ class EntryProfitRiskSizingPolicy:
             "execution_scope": "paper_only",
             "production_permission": False,
             "production_eligible": eligible,
-            "reason": "normal_paper_risk_size_ready"
-            if eligible
-            else provenance["fallback_reason"],
+            "reason": "normal_paper_risk_size_ready" if eligible else provenance["fallback_reason"],
             "account_equity_usdt": round(account_equity, 8),
             "available_margin_usdt": round(available_margin, 8),
             "position_size_pct": round(
@@ -2917,9 +2848,7 @@ class EntryProfitRiskSizingPolicy:
             "drawdown_capacity_policy": "portfolio_diagnostic_only",
             "dynamic_leverage_decision": leverage_decision.to_dict(),
             "existing_position_leverage": (
-                round(existing_position_leverage, 8)
-                if existing_position_leverage > 0.0
-                else None
+                round(existing_position_leverage, 8) if existing_position_leverage > 0.0 else None
             ),
             "expected_net_return_pct": round(expected_net, 8),
             "expected_profit_usdt": round(final_notional * expected_net / 100.0, 8),

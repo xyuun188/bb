@@ -104,6 +104,10 @@ PAPER_TRAINING_MIN_EXPECTED_PROFIT_USDT = 0.10
 # absolute review floor keeps the same proportion of a training stop.
 PAPER_TRAINING_BOUNDED_MIN_EXPECTED_PROFIT_USDT = 0.04
 PAPER_TRAINING_MIN_EXPECTED_PROFIT_TO_STRESS = 0.10
+# A training position targets at least this many stop distances, so a win
+# pays for more than one loss and the progressive profit lock has a real
+# span between one stop distance and the target.
+PAPER_TRAINING_TAKE_PROFIT_STOP_MULTIPLE = 1.5
 
 
 def _dict(value: Any) -> dict[str, Any]:
