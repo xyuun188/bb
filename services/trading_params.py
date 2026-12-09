@@ -21,10 +21,18 @@ class EntryMarketDataQualityParams:
     enable_websocket: bool = True
     kline_cache_max_age_multiplier: float = 3.0
     kline_cache_min_max_age_seconds: float = 180.0
-    feature_snapshot_timeout_seconds: float = 30.0  # Extended for REST API fallback when WebSocket fails
-    kline_remote_fetch_timeout_seconds: float = 20.0  # Extended for REST API fallback when WebSocket fails
-    indicator_snapshot_cache_ttl_seconds: float = 120.0  # Extended for REST API fallback when WebSocket fails
-    rest_api_ticker_poll_interval_seconds: float = 30.0  # Poll tickers via REST when WebSocket is disabled
+    feature_snapshot_timeout_seconds: float = (
+        30.0  # Extended for REST API fallback when WebSocket fails
+    )
+    kline_remote_fetch_timeout_seconds: float = (
+        20.0  # Extended for REST API fallback when WebSocket fails
+    )
+    indicator_snapshot_cache_ttl_seconds: float = (
+        120.0  # Extended for REST API fallback when WebSocket fails
+    )
+    rest_api_ticker_poll_interval_seconds: float = (
+        30.0  # Poll tickers via REST when WebSocket is disabled
+    )
     kline_background_refresh_min_interval_seconds: float = 45.0
     kline_coverage_refresh_interval_seconds: float = 60.0
     kline_coverage_refresh_batch_size: int = 4
@@ -56,10 +64,14 @@ class LocalMLTrainingParams:
     auto_quarantine_batch_size: int = 1000
     auto_quarantine_max_batches: int = 5
     batch_decision_group_threshold: int = 50
-    batch_decision_group_growth_fraction: float = 0.05
+    # At production scale (148k decision groups, 561k samples) a five percent
+    # increment meant ~7,400 new groups (~28 hours of labels) before any
+    # retraining.  One percent keeps the proportional-safety property while
+    # letting the model retrain on roughly a day of fresh labelled data.
+    batch_decision_group_growth_fraction: float = 0.01
     batch_sample_threshold: int = 1000
-    batch_sample_growth_fraction: float = 0.05
-    minimum_retraining_interval_seconds: int = 6 * 60 * 60
+    batch_sample_growth_fraction: float = 0.01
+    minimum_retraining_interval_seconds: int = 2 * 60 * 60
     minimum_decision_group_increment: int = 10
     minimum_sample_increment: int = 100
     drift_minimum_decision_group_increment: int = 10
@@ -146,14 +158,6 @@ class PositionReplacementParams:
     opportunity_max_age_seconds: float = 45 * 60
     recent_decision_limit: int = 300
     load_timeout_seconds: float = 1.0
-
-
-
-
-
-
-
-
 
 
 @dataclass(frozen=True, slots=True)

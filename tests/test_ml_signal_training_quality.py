@@ -190,8 +190,8 @@ async def test_authoritative_training_samples_use_compact_trade_loader(
 
     monkeypatch.setattr(training_script, "_load_trade_samples", fake_loader)
     monkeypatch.setattr(
-            ml_training_dataset,
-            "annotate_samples",
+        ml_training_dataset,
+        "annotate_samples",
         lambda samples, _kind: samples,
     )
 
@@ -210,16 +210,35 @@ def test_local_ml_training_cadence_scales_and_enforces_cooldown() -> None:
     )
     mature = ml_signal_module._local_ml_training_cadence(
         previous_decision_group_count=18_175,
-        new_decision_group_count=909,
-        seconds_since_training=6 * 60 * 60,
+        new_decision_group_count=182,
+        seconds_since_training=2 * 60 * 60,
         distribution_drift_detected=False,
     )
 
-    assert recent["effective_batch_decision_group_threshold"] == 909
+    assert recent["effective_batch_decision_group_threshold"] == 182
     assert recent["minimum_retraining_interval_elapsed"] is False
     assert recent["batch_due"] is False
     assert recent["drift_due"] is False
     assert mature["batch_due"] is True
+
+
+def test_default_retraining_thresholds_retrain_on_one_percent_of_history() -> None:
+    # Production held 148k decision groups and 561k samples.  A five percent
+    # increment required ~7,400 new groups (more than a day of labels), so
+    # the scheduled run reported ``not_due`` for most of the day.
+    params = ml_signal_module._LOCAL_ML_PARAMS
+    assert params.batch_decision_group_growth_fraction == 0.01
+    assert params.batch_sample_growth_fraction == 0.01
+    assert params.minimum_retraining_interval_seconds == 2 * 60 * 60
+    cadence = ml_signal_module._local_ml_training_cadence(
+        previous_decision_group_count=148_000,
+        new_decision_group_count=1_600,
+        seconds_since_training=2 * 60 * 60,
+        distribution_drift_detected=False,
+    )
+    assert cadence["effective_batch_decision_group_threshold"] == 1_480
+    assert cadence["batch_due"] is True
+    assert cadence["minimum_retraining_interval_elapsed"] is True
 
 
 def test_walk_forward_report_scopes_primary_horizon_and_keeps_other_horizons_diagnostic() -> None:
@@ -338,7 +357,9 @@ async def test_training_preflight_reports_purged_partition_without_fitting(
     frame = _training_frame(40)
     frame["horizon_minutes"] = ml_signal_module.PRIMARY_PREDICTION_HORIZON_MINUTES
     frame["label_timestamp"] = pd.date_range(
-        "2026-11-12T04:00:00Z", periods=len(frame), freq="min",
+        "2026-11-12T04:00:00Z",
+        periods=len(frame),
+        freq="min",
     )
     frame["decision_timestamp"] = frame["label_timestamp"] - pd.Timedelta(hours=4)
     rows = [object() for _ in range(len(frame))]
@@ -356,17 +377,21 @@ async def test_training_preflight_reports_purged_partition_without_fitting(
         raise AssertionError("an empty purged training partition must not enter fitting")
 
     monkeypatch.setattr(
-        train_ml_signal_script, "okx_training_refresh_gate", lambda: {"allowed": True},
+        train_ml_signal_script,
+        "okx_training_refresh_gate",
+        lambda: {"allowed": True},
     )
     monkeypatch.setattr(train_ml_signal_script, "load_primary_horizon_training_rows", load_rows)
     monkeypatch.setattr(train_ml_signal_script, "build_training_frame", lambda _rows: frame)
     monkeypatch.setattr(
-        train_ml_signal_script, "shadow_training_quality_report",
+        train_ml_signal_script,
+        "shadow_training_quality_report",
         lambda _rows: {"quality_report": {}},
     )
     monkeypatch.setattr(train_ml_signal_script, "count_shadow_training_rows", count_rows)
     monkeypatch.setattr(
-        train_ml_signal_script, "load_authoritative_trade_training_samples",
+        train_ml_signal_script,
+        "load_authoritative_trade_training_samples",
         forbidden_trade_load,
     )
     monkeypatch.setattr(train_ml_signal_script, "train_from_frame", forbidden_fit)
@@ -407,9 +432,7 @@ def test_walk_forward_scores_apply_the_same_dispersion_penalty_as_runtime(
         "_make_classifier",
         lambda _target: SimpleNamespace(fit=lambda *_args, **_kwargs: None),
     )
-    monkeypatch.setattr(
-        ml_signal_module, "_positive_proba", lambda *_args: np.array([0.0, 0.0])
-    )
+    monkeypatch.setattr(ml_signal_module, "_positive_proba", lambda *_args: np.array([0.0, 0.0]))
 
     def distribution(model, _features):
         if model is market_model:
@@ -426,9 +449,7 @@ def test_walk_forward_scores_apply_the_same_dispersion_penalty_as_runtime(
 
     monkeypatch.setattr(ml_signal_module, "regression_prediction_distribution", distribution)
 
-    scores, _policy = ml_signal_module._walk_forward_side_scores(
-        train, validation, side="long"
-    )
+    scores, _policy = ml_signal_module._walk_forward_side_scores(train, validation, side="long")
 
     assert scores.tolist() == pytest.approx([-1.1, 0.8])
     assert int(np.argmax(scores)) == 1
@@ -454,10 +475,7 @@ def test_holdout_metrics_bind_to_primary_horizon_only() -> None:
     assert metadata["source_training_horizons"] == sorted({primary, other})
     assert metadata["unfitted_horizon_minutes"] == [other]
     assert metadata["holdout_horizon_diagnostics"][primary_key]["sample_count"] < len(frame)
-    assert (
-        metadata["metrics"]
-        == metadata["holdout_horizon_diagnostics"][primary_key]["metrics"]
-    )
+    assert metadata["metrics"] == metadata["holdout_horizon_diagnostics"][primary_key]["metrics"]
     # Unfitted horizons are recorded as excluded instead of contributing
     # mixed-horizon holdout evidence.
     unfitted = metadata["unfitted_horizon_holdout_diagnostics"][str(other)]
@@ -613,6 +631,7 @@ def _with_return_objective(metadata: dict) -> dict:
         "max_drawdown_pct": 0.05,
         "promotion_math_ready": True,
     }
+
     def entry_evidence() -> dict:
         return {
             "version": ml_signal_module.ENTRY_COHORT_VERSION,
@@ -708,7 +727,10 @@ def _with_return_objective(metadata: dict) -> dict:
     )
     metadata.setdefault(
         "unfitted_horizon_holdout_diagnostics",
-        {str(horizon): {"status": "not_fitted"} for horizon in metadata["unfitted_horizon_minutes"]},
+        {
+            str(horizon): {"status": "not_fitted"}
+            for horizon in metadata["unfitted_horizon_minutes"]
+        },
     )
     metadata.setdefault("primary_holdout_horizon_available", True)
     walk_forward = metadata.setdefault("walk_forward_report", {})
@@ -808,11 +830,14 @@ async def _use_temp_db(
     mask_crypto_universe: bool = True,
 ) -> None:
     if mask_crypto_universe:
+
         def synthetic_universe() -> tuple:
             return ()
 
         monkeypatch.setattr(
-            ml_training_dataset, "crypto_shadow_candidate_filters", synthetic_universe,
+            ml_training_dataset,
+            "crypto_shadow_candidate_filters",
+            synthetic_universe,
         )
     await close_db()
     db_path = tmp_path / "ml-signal-training.db"
@@ -860,7 +885,9 @@ async def test_local_ml_loader_uses_frozen_asset_class_without_selecting_winners
 ) -> None:
     await _use_temp_db(monkeypatch, tmp_path, mask_crypto_universe=False)
     monkeypatch.setattr(
-        ml_training_dataset, "shadow_is_trainable_trade_opportunity", lambda _row: True,
+        ml_training_dataset,
+        "shadow_is_trainable_trade_opportunity",
+        lambda _row: True,
     )
     created_at = PHASE3_CLEAN_START_UTC + timedelta(minutes=5)
 
@@ -1334,19 +1361,18 @@ def test_train_from_frame_persists_and_loads_registry_artifact(
     assert registry.current_path.exists()
     assert status["available"] is True
     assert status["live_ml_ready"] is False
-    assert status["paper_model_eligible"] is status["strategy_blueprint"][
-        "paper_execution_eligible"
-    ]
+    assert (
+        status["paper_model_eligible"] is status["strategy_blueprint"]["paper_execution_eligible"]
+    )
     assert status["paper_trading_permission"] is status["paper_model_eligible"]
     assert status["artifact_registry"]["available"] is True
     assert status["artifact_registry"]["sha256"] == metadata["artifact_sha256"]
     metadata_status = service.status_metadata()
-    assert metadata_status["paper_model_eligible"] is metadata_status[
-        "strategy_blueprint"
-    ]["paper_execution_eligible"]
-    assert metadata_status["paper_trading_permission"] is metadata_status[
-        "paper_model_eligible"
-    ]
+    assert (
+        metadata_status["paper_model_eligible"]
+        is metadata_status["strategy_blueprint"]["paper_execution_eligible"]
+    )
+    assert metadata_status["paper_trading_permission"] is metadata_status["paper_model_eligible"]
     governance = status["governance_report"]
     assert governance["artifact_quality_fingerprint"] == governance["quality_fingerprint"]
     assert governance["artifact_matches_quality"] is True
@@ -1389,16 +1415,22 @@ def test_artifact_quality_binds_fitted_rows_instead_of_candidate_cohort(
     contracts = [_clean_training_market_fact_contract() for _ in range(80)]
     contracts[0]["executable_market_fact_verified"] = executable
     frame["training_market_fact_contract"] = contracts
-    candidate_report = quality_report({
-        "shadow": [{
-            "data_quality_status": "included",
-            "sample_weight": 1.0,
-            "features": {"training_market_fact_contract": {
-                **_clean_training_market_fact_contract(),
-                "executable_market_fact_verified": not executable,
-            }},
-        }],
-    })
+    candidate_report = quality_report(
+        {
+            "shadow": [
+                {
+                    "data_quality_status": "included",
+                    "sample_weight": 1.0,
+                    "features": {
+                        "training_market_fact_contract": {
+                            **_clean_training_market_fact_contract(),
+                            "executable_market_fact_verified": not executable,
+                        }
+                    },
+                }
+            ],
+        }
+    )
     reduced = ml_signal_module._reduced_training_frame(frame, 0.5)
     # Keep the failed assertion inside the reduced frame when present.
     reduced.at[reduced.index[0], "training_market_fact_contract"] = contracts[0]
@@ -1427,13 +1459,15 @@ def test_build_training_frame_retains_original_quality_and_cost_evidence() -> No
     sample = frame.iloc[0]["training_quality_sample"]
     assert sample["features"]["round_trip_fee_pct"] == 0.08
     assert sample["features"]["funding_interval_minutes"] == 480.0
-    assert sample["features"]["training_label_contract"] == (
-        row.feature_snapshot["training_label_contract"]
+    assert (
+        sample["features"]["training_label_contract"]
+        == (row.feature_snapshot["training_label_contract"])
     )
     assert sample["profit_learning_labels"]
-    assert sample["profit_supervision"]["tasks"][COUNTERFACTUAL_EXECUTION_COST_TASK][
-        "eligible"
-    ] is True
+    assert (
+        sample["profit_supervision"]["tasks"][COUNTERFACTUAL_EXECUTION_COST_TASK]["eligible"]
+        is True
+    )
 
 
 def test_training_replay_uses_recomputed_fee_after_side_without_mutating_raw_label() -> None:
@@ -1561,15 +1595,16 @@ def test_train_from_frame_holdout_quality_metrics_use_fee_after_returns() -> Non
 def test_entry_evaluation_cannot_replace_losing_signals_with_profitable_rankings() -> None:
     rows = {
         side: [
-            {"decision_group": str(index), "score": -1.0 if index else 1.0,
-             "return_pct": 2.0 if index else -3.0}
+            {
+                "decision_group": str(index),
+                "score": -1.0 if index else 1.0,
+                "return_pct": 2.0 if index else -3.0,
+            }
             for index in range(100)
         ]
         for side in ("long", "short")
     }
-    rank = ml_signal_module._return_evidence(
-        ml_signal_module._select_top_return_rows(rows["long"])
-    )
+    rank = ml_signal_module._return_evidence(ml_signal_module._select_top_return_rows(rows["long"]))
     report = ml_signal_module._entry_return_evaluation(rows)
     assert rank["avg_return_pct"] > 0
     assert report["sides"]["long"]["count"] == 1
@@ -1637,9 +1672,7 @@ def test_walk_forward_purges_unavailable_decision_groups_on_primary_horizon() ->
     for decision_index in range(30):
         # Space decisions closer than the fitted horizon so the latest labels
         # are unavailable at the next decision boundary and must be purged.
-        decision_at = decision_start + timedelta(
-            minutes=decision_index * (primary - 40)
-        )
+        decision_at = decision_start + timedelta(minutes=decision_index * (primary - 40))
         for horizon in (primary, 5):
             row_id += 1
             row: dict[str, object] = {key: 0.0 for key in FEATURE_KEYS}
@@ -1718,7 +1751,9 @@ def test_decision_group_partition_reports_purged_immature_training_data() -> Non
 
 def test_partition_balances_retained_groups_across_dense_four_hour_labels() -> None:
     frame = _multi_horizon_partition_frame(
-        400, spacing_minutes=1, horizons=(240,),
+        400,
+        spacing_minutes=1,
+        horizons=(240,),
     )
     partition = decision_group_partition(frame)
 
@@ -1844,7 +1879,12 @@ def test_champion_missing_separated_cost_model_cannot_block_candidate(
 
 
 def _paired_test_artifact(
-    tmp_path: Path, frame: pd.DataFrame, *, role: str, sign: float, cutoff_index: int,
+    tmp_path: Path,
+    frame: pd.DataFrame,
+    *,
+    role: str,
+    sign: float,
+    cutoff_index: int,
 ) -> ResolvedModelArtifact:
     root = tmp_path / role
     root.mkdir()
@@ -1859,7 +1899,7 @@ def _paired_test_artifact(
         },
         "tail_loss_scale_pct": {"long": 0.1, "short": 0.1},
     }
-    train = frame.iloc[:cutoff_index + 1]
+    train = frame.iloc[: cutoff_index + 1]
     x = train[FEATURE_KEYS]
     bundle = {"metadata": metadata}
     for side, direction in (("long", sign), ("short", -sign)):
@@ -1869,18 +1909,25 @@ def _paired_test_artifact(
         cost.fit(x, pd.Series(0.08, index=train.index))
         tail = ml_signal_module._make_classifier(pd.Series(0, index=train.index))
         tail.fit(x, pd.Series(0, index=train.index))
-        bundle.update({
-            f"{side}_regressor": market,
-            f"{side}_cost_regressor": cost,
-            f"{side}_tail_classifier": tail,
-        })
+        bundle.update(
+            {
+                f"{side}_regressor": market,
+                f"{side}_cost_regressor": cost,
+                f"{side}_tail_classifier": tail,
+            }
+        )
     model_path = root / "model.joblib"
     dump_trusted_joblib(bundle, model_path, trusted_root=root)
     return ResolvedModelArtifact(
-        model_id="local_ml_profit_quality", version=role, model_path=model_path,
-        metadata_path=root / "metadata.json", manifest_path=root / "manifest.json",
-        manifest=metadata, sha256=metadata["training_data_sha256"],
-        pointer_role=role, pointer_path=root / "pointer.json",
+        model_id="local_ml_profit_quality",
+        version=role,
+        model_path=model_path,
+        metadata_path=root / "metadata.json",
+        manifest_path=root / "manifest.json",
+        manifest=metadata,
+        sha256=metadata["training_data_sha256"],
+        pointer_role=role,
+        pointer_path=root / "pointer.json",
         activation_manifest={"activation_stage": "shadow"},
     )
 
@@ -1893,10 +1940,18 @@ def test_paired_comparison_scores_both_frozen_models_after_both_fit_cutoffs(
     frame["long_return_pct"] = frame["returns_1"]
     frame["short_return_pct"] = -frame["returns_1"]
     candidate = _paired_test_artifact(
-        tmp_path, frame, role="candidate", sign=1, cutoff_index=39,
+        tmp_path,
+        frame,
+        role="candidate",
+        sign=1,
+        cutoff_index=39,
     )
     champion = _paired_test_artifact(
-        tmp_path, frame, role="champion", sign=-1, cutoff_index=50,
+        tmp_path,
+        frame,
+        role="champion",
+        sign=-1,
+        cutoff_index=50,
     )
     report = ml_signal_module._paired_artifact_return_evaluation(frame, candidate, champion)
 
@@ -1915,7 +1970,9 @@ def test_paired_comparison_scores_both_frozen_models_after_both_fit_cutoffs(
         (frame.iloc[-5:]["long_return_pct"] - 0.08).mean()
     )
     repeated = ml_signal_module._paired_artifact_return_evaluation(
-        frame.iloc[::-1], candidate, champion,
+        frame.iloc[::-1],
+        candidate,
+        champion,
     )
     assert repeated["evaluation_data_sha256"] == report["evaluation_data_sha256"]
 
@@ -1923,10 +1980,18 @@ def test_paired_comparison_scores_both_frozen_models_after_both_fit_cutoffs(
 def test_paired_comparison_cannot_use_champion_training_rows(tmp_path: Path) -> None:
     frame = _training_frame()
     candidate = _paired_test_artifact(
-        tmp_path, frame, role="candidate", sign=1, cutoff_index=39,
+        tmp_path,
+        frame,
+        role="candidate",
+        sign=1,
+        cutoff_index=39,
     )
     champion = _paired_test_artifact(
-        tmp_path, frame, role="champion", sign=-1, cutoff_index=78,
+        tmp_path,
+        frame,
+        role="champion",
+        sign=-1,
+        cutoff_index=78,
     )
     report = ml_signal_module._paired_artifact_return_evaluation(frame, candidate, champion)
 
@@ -2088,8 +2153,16 @@ def test_ml_features_distinguish_indicator_observation_periods(source: str) -> N
 
 @pytest.mark.parametrize(
     "timeframe,expected",
-    [("1h", 60.0), ("4H", 240.0), ("1D", 1440.0), ("", 0.0),
-     (None, 0.0), ("garbage", 0.0), ("1M", 0.0), ("0m", 0.0)],
+    [
+        ("1h", 60.0),
+        ("4H", 240.0),
+        ("1D", 1440.0),
+        ("", 0.0),
+        (None, 0.0),
+        ("garbage", 0.0),
+        ("1M", 0.0),
+        ("0m", 0.0),
+    ],
 )
 def test_ml_timeframe_encoding_keeps_unknown_sources_explicit(timeframe, expected) -> None:
     row = ml_signal_module._feature_row_from_snapshot({"short_returns_timeframe": timeframe})
@@ -2100,14 +2173,17 @@ def test_live_and_training_feature_encoders_keep_the_same_timeframe_context() ->
     from data_feed.feature_vector import build_feature_vector
 
     indicators = {
-        "returns_20": 0.01, "short_returns_timeframe": "1m",
-        "technical_indicator_timeframe": "1h", "volume_ratio_timeframe": "5m",
+        "returns_20": 0.01,
+        "short_returns_timeframe": "1m",
+        "technical_indicator_timeframe": "1h",
+        "volume_ratio_timeframe": "5m",
         "entry_activity_volume_timeframe": "1m",
     }
     features = build_feature_vector("BTC/USDT", indicators=indicators)
     live = ml_signal_module._feature_row_from_feature_vector(features, horizon_minutes=240)
     frozen = ml_signal_module._feature_row_from_snapshot(
-        features.to_dict(), horizon_minutes=240,
+        features.to_dict(),
+        horizon_minutes=240,
     )
     assert live == frozen
     assert live["short_returns_timeframe_minutes"] == 1.0
@@ -2118,14 +2194,18 @@ def test_live_and_training_feature_encoders_keep_the_same_timeframe_context() ->
 
 def test_training_frame_preserves_each_frozen_observation_period() -> None:
     snapshot = {
-        "technical_indicator_timeframe": "1h", "short_returns_timeframe": "5m",
-        "volume_ratio_timeframe": "1h", "entry_activity_volume_timeframe": "1m",
+        "technical_indicator_timeframe": "1h",
+        "short_returns_timeframe": "5m",
+        "volume_ratio_timeframe": "1h",
+        "entry_activity_volume_timeframe": "1m",
     }
     row = _shadow_row(1, feature_snapshot=snapshot)
     frame = build_training_frame([row])
     assert len(frame) == 1
     for source, minutes in zip(
-        ml_signal_module.INDICATOR_TIMEFRAME_KEYS, (60, 5, 60, 1), strict=True,
+        ml_signal_module.INDICATOR_TIMEFRAME_KEYS,
+        (60, 5, 60, 1),
+        strict=True,
     ):
         assert frame.iloc[0][f"{source}_minutes"] == minutes
         assert row.feature_snapshot[source] == snapshot[source]
@@ -2264,9 +2344,7 @@ def test_build_training_frame_preserves_diagnostic_sample_context() -> None:
     assert frame.loc[0, "short_mfe_pct"] == pytest.approx(0.18)
     assert frame.loc[0, "short_mae_pct"] == pytest.approx(0.0)
     assert frame.loc[0, "feature_contract_version"] == (ml_signal_module.FEATURE_CONTRACT_VERSION)
-    assert pd.Timestamp(frame.loc[0, "decision_timestamp"]) == due_at - timedelta(
-        minutes=30
-    )
+    assert pd.Timestamp(frame.loc[0, "decision_timestamp"]) == due_at - timedelta(minutes=30)
 
 
 def test_training_splits_and_snapshot_wait_for_actual_label_availability() -> None:
@@ -2732,7 +2810,8 @@ def test_cached_dry_run_candidate_is_persisted_without_refitting(
 
 
 @pytest.mark.parametrize(
-    "contract_kind", ("data_quality", "evaluation", "selection_policy", "label_availability"),
+    "contract_kind",
+    ("data_quality", "evaluation", "selection_policy", "label_availability"),
 )
 @pytest.mark.asyncio
 async def test_ml_signal_retrains_when_training_contract_changes(
@@ -3016,7 +3095,9 @@ async def test_new_authoritative_loss_triggers_training_without_new_shadow_group
             "last_trained_completed_shadow_decision_group_count": 80,
             "last_trained_completed_shadow_raw_decision_group_count": 80,
             "authoritative_trade_training_probe": {
-                "available": True, "history_row_count": 1, "fingerprint": "old-probe"
+                "available": True,
+                "history_row_count": 1,
+                "fingerprint": "old-probe",
             },
             "authoritative_trade_training_cursor": (
                 ml_training_dataset.authoritative_trade_training_cursor(
@@ -3054,24 +3135,30 @@ async def test_new_authoritative_loss_triggers_training_without_new_shadow_group
     monkeypatch.setattr(
         ml_training_dataset, "load_authoritative_trade_training_samples", trade_samples
     )
+    monkeypatch.setattr(ml_signal_module, "build_training_frame", lambda _rows: _training_frame(80))
     monkeypatch.setattr(
-        ml_signal_module, "build_training_frame", lambda _rows: _training_frame(80)
-    )
-    monkeypatch.setattr(
-        ml_signal_module, "shadow_training_quality_report",
+        ml_signal_module,
+        "shadow_training_quality_report",
         lambda _rows: {"quality_report": {}},
     )
     monkeypatch.setattr(
-        ml_signal_module, "decision_group_partition",
+        ml_signal_module,
+        "decision_group_partition",
         lambda _frame: SimpleNamespace(
             report={
-                "ready": False, "reason": "insufficient_mature_partition",
+                "ready": False,
+                "reason": "insufficient_mature_partition",
                 **{
-                    key: 0 for key in (
-                        "decision_group_count", "train_sample_count",
-                        "train_decision_group_count", "holdout_sample_count",
-                        "holdout_decision_group_count", "purged_training_decision_group_count",
-                        "purged_training_sample_count", "minimum_train_sample_count",
+                    key: 0
+                    for key in (
+                        "decision_group_count",
+                        "train_sample_count",
+                        "train_decision_group_count",
+                        "holdout_sample_count",
+                        "holdout_decision_group_count",
+                        "purged_training_decision_group_count",
+                        "purged_training_sample_count",
+                        "minimum_train_sample_count",
                         "minimum_train_decision_group_count",
                     )
                 },
@@ -3165,7 +3252,8 @@ async def test_rejected_challenger_contract_and_cursor_prevent_rapid_retraining(
     assert result["reason"] == "not_due"
     assert result["new_decision_group_count"] == 50
     assert result["training_policy"]["training_data_contract_stale"] is False
-    assert result["training_policy"]["effective_batch_decision_group_threshold"] == 100
+    # The absolute floor of 50 groups wins over one percent here.
+    assert result["training_policy"]["effective_batch_decision_group_threshold"] == 50
     assert result["training_policy"]["minimum_retraining_interval_elapsed"] is False
 
 
@@ -3559,9 +3647,7 @@ def test_train_from_frame_reports_training_window_composition() -> None:
     assert metadata["objective_version"] == RETURN_OBJECTIVE_VERSION
     assert metadata["label_version"] == RETURN_LABEL_VERSION
     assert metadata["prediction_distribution"]["lower_bound"] == ("tree_prediction_lower_hinge")
-    assert metadata["prediction_distribution"]["uncertainty_source"] == (
-        "tree_leaf_total_variance"
-    )
+    assert metadata["prediction_distribution"]["uncertainty_source"] == ("tree_leaf_total_variance")
     assert "expected_return_calibration" not in metadata
     assert "top_long_return_lcb_pct" in metadata["metrics"]
     assert "top_short_profit_factor" in metadata["metrics"]
@@ -3585,7 +3671,8 @@ def test_return_training_weights_do_not_depend_on_previous_action_or_outcome() -
 
     natural, manifest = ml_signal_module._apply_training_replay_weights(changed)
     emphasized, research = ml_signal_module._apply_training_replay_weights(
-        changed, outcome_emphasis=True,
+        changed,
+        outcome_emphasis=True,
     )
 
     np.testing.assert_allclose(natural["sample_weight"], baseline["sample_weight"])
@@ -3617,7 +3704,8 @@ def test_recent_drift_detects_reversal_hidden_by_full_window() -> None:
     frame.loc[frame.index[-40:], "returns_20"] = 1.0
 
     full = ml_signal_module._training_distribution_drift(
-        ml_signal_module._training_distribution_profile(frame), old,
+        ml_signal_module._training_distribution_profile(frame),
+        old,
     )
     recent = ml_signal_module._recent_training_distribution_profile(frame)
     drift = ml_signal_module._training_distribution_drift(recent, old)
@@ -3643,13 +3731,23 @@ def test_recent_drift_requires_mature_primary_horizon_evidence() -> None:
 def test_capped_or_shrinking_training_window_counts_new_settled_groups() -> None:
     frame = _training_frame(80)
     checkpoint = pd.Timestamp(frame.iloc[59]["label_timestamp"]).to_pydatetime()
-    assert ml_signal_module._new_training_decision_groups(
-        frame, previous_count=80, trained_at=checkpoint,
-    ) == 20
+    assert (
+        ml_signal_module._new_training_decision_groups(
+            frame,
+            previous_count=80,
+            trained_at=checkpoint,
+        )
+        == 20
+    )
     frame.loc[frame.index[-10:], "decision_group"] = frame.iloc[-11]["decision_group"]
-    assert ml_signal_module._new_training_decision_groups(
-        frame, previous_count=80, trained_at=checkpoint,
-    ) == 10
+    assert (
+        ml_signal_module._new_training_decision_groups(
+            frame,
+            previous_count=80,
+            trained_at=checkpoint,
+        )
+        == 10
+    )
 
 
 def test_quality_report_separates_missed_opportunity_downweight_from_contamination() -> None:
@@ -3764,9 +3862,13 @@ def test_good_rankings_cannot_promote_missing_or_losing_positive_entry_cohort(sc
             "walk_forward": metadata["walk_forward_report"]["entry_return_evaluation"],
             "fold": metadata["walk_forward_report"]["folds"][0]["entry_return_evaluation"],
         }[scope]
-        report["sides"]["long"].update({
-            "avg_return_pct": -0.1, "profit_factor": 0.5, "promotion_math_ready": False,
-        })
+        report["sides"]["long"].update(
+            {
+                "avg_return_pct": -0.1,
+                "profit_factor": 0.5,
+                "promotion_math_ready": False,
+            }
+        )
     readiness = build_ml_readiness_report(metadata, {"enabled": True})
     assert "long" not in readiness["live_enabled_sides"]
     assert "long_positive_entry_return_evidence_not_ready" in {
@@ -4135,8 +4237,7 @@ async def test_load_shadow_training_rows_sql_stratifies_capped_decision_groups(
         3,
     )
     rows = [
-        _db_shadow_row(60_000 + index, base_time - timedelta(minutes=index))
-        for index in range(7)
+        _db_shadow_row(60_000 + index, base_time - timedelta(minutes=index)) for index in range(7)
     ]
     rows[1].decision_id = rows[0].decision_id
     rows[1].horizon_minutes = 15
@@ -4184,13 +4285,13 @@ async def test_training_budget_excludes_history_only_rows_before_sampling(
     await _use_temp_db(monkeypatch, tmp_path)
     base_time = datetime(2026, 6, 28, 3, 0, tzinfo=UTC)
     monkeypatch.setattr(
-        ml_training_dataset, "load_training_data_start",
+        ml_training_dataset,
+        "load_training_data_start",
         lambda: base_time - timedelta(days=1),
     )
     monkeypatch.setattr(ml_training_dataset, "LOCAL_ML_TRAINING_MAX_DECISION_GROUPS", 2)
     rows = [
-        _db_shadow_row(80_000 + index, base_time - timedelta(minutes=index))
-        for index in range(5)
+        _db_shadow_row(80_000 + index, base_time - timedelta(minutes=index)) for index in range(5)
     ]
     for index in (0, 2, 4):
         rows[index].feature_snapshot["historical_market_path_only"] = True
@@ -4704,7 +4805,9 @@ def test_ml_signal_predict_blocks_lower_quantile_above_point_without_clamping() 
 
 
 @pytest.mark.parametrize("costs", [(0.08, 0.09), (0.6, 0.05), (-0.3, 0.4)])
-def test_strategy_replay_batch_matches_single_prediction_contract(costs: tuple[float, float]) -> None:
+def test_strategy_replay_batch_matches_single_prediction_contract(
+    costs: tuple[float, float],
+) -> None:
     metadata = _ml_training_metadata(artifact_persisted=True, ready=True)
     service = _service_with_metadata(metadata)
     service._bundle.update(
@@ -4716,10 +4819,12 @@ def test_strategy_replay_batch_matches_single_prediction_contract(costs: tuple[f
             "long_regressor": _Regressor(0.46, tree_predictions=(0.31, 0.61)),
             "short_regressor": _Regressor(0.2, tree_predictions=(0.1, 0.3)),
             "long_cost_regressor": _Regressor(
-                costs[0], tree_predictions=(costs[0] - 0.04, costs[0] + 0.04),
+                costs[0],
+                tree_predictions=(costs[0] - 0.04, costs[0] + 0.04),
             ),
             "short_cost_regressor": _Regressor(
-                costs[1], tree_predictions=(costs[1] - 0.04, costs[1] + 0.04),
+                costs[1],
+                tree_predictions=(costs[1] - 0.04, costs[1] + 0.04),
             ),
         }
     )
@@ -4806,10 +4911,7 @@ async def test_load_shadow_training_rows_scopes_budget_to_requested_horizons(
     await _use_temp_db(monkeypatch, tmp_path)
     base_time = datetime(2026, 6, 28, 3, 0, tzinfo=UTC)
     primary = SHADOW_LABEL_HORIZONS_MINUTES[-1]
-    rows = [
-        _db_shadow_row(20_000 + idx, base_time - timedelta(minutes=idx))
-        for idx in range(3)
-    ]
+    rows = [_db_shadow_row(20_000 + idx, base_time - timedelta(minutes=idx)) for idx in range(3)]
     for offset, row in enumerate(rows):
         if offset >= 2:
             row.horizon_minutes = SHADOW_LABEL_HORIZONS_MINUTES[0]
