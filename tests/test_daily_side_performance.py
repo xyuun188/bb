@@ -65,6 +65,47 @@ async def test_daily_side_performance_state_splits_today_pnl_by_side() -> None:
     assert state["short"]["loss"] == pytest.approx(2.0)
 
 
+def test_multiday_window_ignores_positions_opened_before_the_exit_policy_fix() -> None:
+    # Live shape: every short in the five-day window was opened before the
+    # 1.5R take-profit fix and closed under the former 1:1 target (103 trades,
+    # net -32.16 USDT).  They paused every new short while no position had
+    # yet been opened under the new target.
+    now = datetime(2026, 12, 10, 18, 0, tzinfo=UTC)
+    service = DailySidePerformanceService(clock=lambda: now)
+    stale = SimpleNamespace(
+        side="short",
+        realized_pnl=-1.5,
+        created_at=datetime(2026, 12, 9, 12, 30, tzinfo=UTC),
+        closed_at=datetime(2026, 12, 9, 14, 40, tzinfo=UTC),
+    )
+    fresh_loss = SimpleNamespace(
+        side="short",
+        realized_pnl=-2.0,
+        created_at=now - timedelta(hours=3),
+        closed_at=now - timedelta(hours=1),
+    )
+    fresh_win = SimpleNamespace(
+        side="short",
+        realized_pnl=3.0,
+        created_at=now - timedelta(hours=3),
+        closed_at=now - timedelta(hours=1),
+    )
+
+    stale_only = service.build_window([stale] * 40)
+    assert stale_only["short"]["count"] == 0
+    assert stale_only["short"]["pnl"] == 0.0
+
+    mixed = service.build_window([stale] * 40 + [fresh_loss] * 2 + [fresh_win])
+    assert mixed["short"]["count"] == 3
+    assert mixed["short"]["pnl"] == pytest.approx(-1.0)
+
+    # A row without an open time keeps the close-time bound.
+    unknown_open = SimpleNamespace(
+        side="short", realized_pnl=-2.0, closed_at=now - timedelta(hours=1)
+    )
+    assert service.build_window([unknown_open])["short"]["count"] == 1
+
+
 def test_daily_side_performance_build_returns_empty_buckets_without_today_rows() -> None:
     now = datetime(2026, 6, 9, 8, 0, tzinfo=UTC)
     service = DailySidePerformanceService(clock=lambda: now)

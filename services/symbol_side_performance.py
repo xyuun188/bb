@@ -17,6 +17,10 @@ from services.trade_fact_trust import closed_position_trade_fact_trusted
 
 SessionFactory = Callable[[], Any]
 TradeRepositoryFactory = Callable[[Any], TradeRepository]
+
+# Shared with the whole-side window: settlements opened before the 1.5R
+# take-profit distance fix are not evidence about the current exit policy.
+EXIT_POLICY_EPOCH_START = datetime(2026, 12, 9, 14, 31, tzinfo=UTC)
 NormalizeSymbol = Callable[[str | None], str | None]
 
 DEFAULT_SYMBOL_SIDE_PROFILE_LOOKBACK = 2000
@@ -100,15 +104,20 @@ class SymbolSidePerformanceService:
                 continue
             if not closed_position_trade_fact_trusted(position):
                 continue
+            # The per-instrument loss guard judges the current exit policy,
+            # which is fixed when a position is opened.  Positions opened
+            # before the 1.5R take-profit distance fix closed under the former
+            # 1:1 target and must not pause training on that instrument.
+            opened_at = _ensure_utc(getattr(position, "created_at", None))
+            if opened_at is not None and opened_at < EXIT_POLICY_EPOCH_START:
+                continue
             symbol = self._normalize_symbol(getattr(position, "symbol", None)) or str(
                 getattr(position, "symbol", "") or ""
             )
             if not symbol:
                 continue
             side = (
-                "short"
-                if str(getattr(position, "side", "") or "").lower() == "short"
-                else "long"
+                "short" if str(getattr(position, "side", "") or "").lower() == "short" else "long"
             )
             pnl = float(getattr(position, "realized_pnl", 0.0) or 0.0)
             closed_iso = closed_at.isoformat()

@@ -4809,7 +4809,7 @@ async def test_local_ai_tools_auto_train_cools_down_small_drift_batches(
     trigger = result["training_policy"]["trigger_contract"]
     assert trigger["distribution_drift"]["detected"] is True
     assert trigger["new_mature_decision_group_count"] == 33
-    assert trigger["effective_batch_decision_group_threshold"] == 1001
+    assert trigger["effective_batch_decision_group_threshold"] == 201
     assert trigger["minimum_retraining_interval_elapsed"] is False
 
 

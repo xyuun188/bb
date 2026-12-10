@@ -22,6 +22,11 @@ SessionFactory = Callable[[], Any]
 TradeRepositoryFactory = Callable[[Any], TradeRepository]
 
 logger = structlog.get_logger(__name__)
+# Training take-profit targets were exactly one stop distance away until this
+# deploy, which capped every payoff at 1:1.  Positions opened earlier closed
+# under that former target and are not evidence about the current exit policy.
+# paper_training_settlements bounds its cross-symbol cohort by the same instant.
+EXIT_POLICY_EPOCH_START = datetime(2026, 12, 9, 14, 31, tzinfo=UTC)
 
 
 def _empty_side_bucket() -> dict[str, float]:
@@ -106,6 +111,18 @@ class DailySidePerformanceService:
             if closed_at is None or closed_at < window_start_utc:
                 continue
             if not closed_position_trade_fact_trusted(pos):
+                continue
+            # The whole-side loss pause is a verdict on the current exit
+            # policy, and that policy is fixed when a position is OPENED.  A
+            # position opened before the 1.5R take-profit distance fix closed
+            # under the former 1:1 target even when it closed inside this
+            # window.  Live shape: all 103 shorts in the five-day window were
+            # opened before the fix (net -32.16 USDT, profit factor 0.49),
+            # which paused every new short although not one position had yet
+            # been opened under the new target.  Judge a settlement by its
+            # open time; a row without one keeps the close-time bound.
+            opened_at = _aware_utc(getattr(pos, "created_at", None))
+            if opened_at is not None and opened_at < EXIT_POLICY_EPOCH_START:
                 continue
             side = "short" if str(getattr(pos, "side", "") or "").lower() == "short" else "long"
             pnl = float(getattr(pos, "realized_pnl", 0.0) or 0.0)
