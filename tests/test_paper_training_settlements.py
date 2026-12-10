@@ -3,6 +3,8 @@ from datetime import UTC, datetime, timedelta
 import pytest
 
 from services.paper_training_settlements import (
+    CROSS_SYMBOL_WINDOW_START,
+    TAKE_PROFIT_DISTANCE_FIX_DEPLOYED_AT,
     TAKE_PROFIT_LOCK_FIX_DEPLOYED_AT,
     _settled_model_versions,
     build_training_profiles,
@@ -65,8 +67,38 @@ def test_settlements_closed_before_the_take_profit_lock_fix_do_not_block():
     # while it is less than a day old, the rolling one-day window afterwards.
     profiles = build_training_profiles([*before, *after], now=NOW)
     assert profiles["window_start"] == (NOW - timedelta(days=1)).isoformat()
-    early = build_training_profiles([], now=TAKE_PROFIT_LOCK_FIX_DEPLOYED_AT + timedelta(hours=1))
-    assert early["window_start"] == TAKE_PROFIT_LOCK_FIX_DEPLOYED_AT.isoformat()
+    early = build_training_profiles([], now=CROSS_SYMBOL_WINDOW_START + timedelta(hours=1))
+    assert early["window_start"] == CROSS_SYMBOL_WINDOW_START.isoformat()
+
+
+def test_positions_opened_before_the_take_profit_distance_fix_do_not_block():
+    # Live shape: seven shorts opened 12:26-12:37 UTC under the 1:1 target and
+    # closed after the 1.5R deploy at 14:31 UTC, net -12.16 USDT.  They were
+    # counted as evidence against the 1.5R policy and froze every new short,
+    # so no position could ever be opened under the new target.  The exit
+    # policy is fixed at entry: judge a settlement by its OPEN time.
+    stale = [
+        _row(
+            i,
+            pnl=-1.74,
+            opened=TAKE_PROFIT_DISTANCE_FIX_DEPLOYED_AT - timedelta(minutes=1),
+            closed=TAKE_PROFIT_DISTANCE_FIX_DEPLOYED_AT + timedelta(hours=1),
+        )
+        for i in range(7)
+    ]
+    result = _feedback(stale)
+    assert result["blocked"] is False
+    assert result["reason"] == "no_cross_symbol_training_loss"
+    assert "sample_count" not in result
+    # Opened after the fix and losing: still blocks.
+    fresh = [_row(i, pnl=-2.0, opened=NOW - timedelta(hours=1)) for i in range(4)]
+    assert _feedback([*stale, *fresh])["blocked"] is True
+    # Opened after the fix and winning: the cohort is not negative.
+    winning = [_row(i, pnl=2.0, opened=NOW - timedelta(hours=1)) for i in range(4)]
+    assert not _feedback([*stale, *winning])["blocked"]
+    # Rows without an open time keep the close-time bound.
+    old_unknown = [_row(i, pnl=-2.0, closed=NOW - timedelta(hours=2)) for i in range(4)]
+    assert _feedback(old_unknown)["blocked"] is True
 
 
 def test_training_guard_uses_net_pnl_across_symbols_instead_of_majority_vote():

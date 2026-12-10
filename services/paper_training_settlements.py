@@ -5,6 +5,8 @@ from collections import defaultdict
 from datetime import UTC, datetime, timedelta
 from math import isclose, isfinite
 
+from sqlalchemy import and_, or_
+
 WINDOW = timedelta(days=1)
 MIN_LIFECYCLES = 4
 ROW_LIMIT = 500
@@ -17,6 +19,18 @@ ROW_LIMIT = 500
 # evidence about the current exit policy.  Losses closed after it still block
 # exactly as before, and the per-instrument guard is unchanged.
 TAKE_PROFIT_LOCK_FIX_DEPLOYED_AT = datetime(2026, 12, 9, 7, 16, 40, tzinfo=UTC)
+# The lock fix above was followed by a take-profit distance fix: training
+# targets were exactly one stop distance away, which still capped every
+# payoff at 1:1.  Positions opened before this instant were opened under the
+# 1:1 target even when they closed later, so their settlements are not
+# evidence about the 1.5R target.  Live shape: seven shorts opened between
+# 12:26 and 12:37 UTC (before the 14:31 deploy) closed after it, net -12.16
+# USDT, and froze every new short while no position had yet been opened
+# under the new target.  The window is therefore bounded by the OPEN time.
+TAKE_PROFIT_DISTANCE_FIX_DEPLOYED_AT = datetime(2026, 12, 9, 14, 31, tzinfo=UTC)
+CROSS_SYMBOL_WINDOW_START = max(
+    TAKE_PROFIT_LOCK_FIX_DEPLOYED_AT, TAKE_PROFIT_DISTANCE_FIX_DEPLOYED_AT
+)
 _REGISTRY_VERSION = re.compile(r"(?P<created>\d{8}T\d{12}Z)-[0-9a-f]{8}")
 
 
@@ -74,7 +88,10 @@ def build_training_profiles(rows, *, now):
             key
             and row["symbol"]
             and now - WINDOW < row["closed"] <= now
-            and row["closed"] >= TAKE_PROFIT_LOCK_FIX_DEPLOYED_AT
+            # The exit policy is fixed when a position is OPENED.  A position
+            # opened before the fix closed under the old target even when it
+            # closed afterwards, so it must not judge the current policy.
+            and (row.get("opened") or row["closed"]) >= CROSS_SYMBOL_WINDOW_START
             and row["pnl"] is not None
             and isfinite(row["pnl"])
         ):
@@ -93,7 +110,7 @@ def build_training_profiles(rows, *, now):
     return {
         "status": "complete",
         "as_of": now.isoformat(),
-        "window_start": max(now - WINDOW, TAKE_PROFIT_LOCK_FIX_DEPLOYED_AT).isoformat(),
+        "window_start": max(now - WINDOW, CROSS_SYMBOL_WINDOW_START).isoformat(),
         "profiles": profiles,
     }
 
@@ -234,6 +251,7 @@ async def load_paper_training_profiles():
                     H.symbol,
                     H.side,
                     H.updated_at_okx.label("closed"),
+                    H.opened_at.label("opened"),
                     H.realized_pnl.label("pnl"),
                     H.entry_order_ids,
                     H.pnl.label("gross"),
@@ -247,10 +265,16 @@ async def load_paper_training_profiles():
                     H.close_status == "full",
                     H.updated_at_okx > now - WINDOW,
                     H.updated_at_okx <= now,
-                    # See TAKE_PROFIT_LOCK_FIX_DEPLOYED_AT: settlements closed
-                    # under the former exit policy are not evidence about the
-                    # current one.
-                    H.updated_at_okx >= TAKE_PROFIT_LOCK_FIX_DEPLOYED_AT,
+                    # See CROSS_SYMBOL_WINDOW_START: the exit policy is fixed
+                    # when a position is opened.  Positions opened before the
+                    # current take-profit target closed under a former one and
+                    # are not evidence about the current policy, even when they
+                    # closed inside this window.  A missing open time keeps
+                    # only the close-time bound (old rows stay conservative).
+                    or_(
+                        H.opened_at >= CROSS_SYMBOL_WINDOW_START,
+                        and_(H.opened_at.is_(None), H.updated_at_okx >= CROSS_SYMBOL_WINDOW_START),
+                    ),
                 )
                 .limit(ROW_LIMIT + 1)
             )
@@ -354,6 +378,7 @@ async def load_paper_training_profiles():
                     symbol=symbol,
                     side=side,
                     closed=h.closed,
+                    opened=h.opened,
                     pnl=h.pnl,
                     horizon=horizon,
                     version=version,
