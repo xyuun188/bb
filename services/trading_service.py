@@ -3325,6 +3325,17 @@ class TradingService(ModelTrainingCoordinatorMixin):
             float(DEFAULT_TRADING_PARAMS.strategy_learning.runtime_account_timeout_seconds),
         )
 
+    def _safe_get_strategy_context_stage(self) -> str | None:
+        """Read the active loop stage for the current scope without breaking execution."""
+
+        try:
+            resolved_scope = _analysis_scope_context.get() or "full"
+            state = self._runtime_state(resolved_scope)
+            stage = getattr(state, "current_stage", None)
+            return str(stage) if stage else None
+        except Exception:
+            return None
+
     def _safe_set_strategy_context_stage(self, stage: str) -> None:
         """Update strategy-context diagnostics without breaking the trading decision path."""
 
@@ -7696,6 +7707,28 @@ class TradingService(ModelTrainingCoordinatorMixin):
         return strategy_context
 
     async def _strategy_mode_context(
+        self,
+        mode: str,
+        market_regime: dict[str, Any],
+        open_positions: list[dict] | None = None,
+    ) -> dict[str, Any]:
+        """Choose the trading posture automatically from PnL, regime, and side performance."""
+        previous_stage = self._safe_get_strategy_context_stage()
+        try:
+            return await self._strategy_mode_context_impl(
+                mode=mode,
+                market_regime=market_regime,
+                open_positions=open_positions,
+            )
+        finally:
+            if (
+                previous_stage
+                and not previous_stage.startswith("strategy_context:")
+                and self._safe_get_strategy_context_stage() != previous_stage
+            ):
+                self._safe_set_strategy_context_stage(previous_stage)
+
+    async def _strategy_mode_context_impl(
         self,
         mode: str,
         market_regime: dict[str, Any],

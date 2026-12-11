@@ -10542,6 +10542,75 @@ async def test_strategy_mode_uses_cached_learning_without_waiting(
     await task
 
 
+@pytest.mark.asyncio
+async def test_strategy_mode_context_restores_previous_loop_stage_on_exit() -> None:
+    service = TradingService.__new__(TradingService)
+    service._analysis_runtime = {
+        "market": _AnalysisRuntimeState(),
+        "position": _AnalysisRuntimeState(),
+        "full": _AnalysisRuntimeState(),
+    }
+    service._current_stage = "idle"
+    service._last_round_error = None
+    service._strategy_learning_context_cache = {
+        "paper": {
+            "created_at": datetime.now(UTC),
+            "context": {
+                "current_production_strategy": {"id": "cached_production_strategy"},
+            },
+        }
+    }
+    service._strategy_learning_context_refresh_tasks = {}
+    service._json_safe_payload = lambda value: value  # type: ignore[method-assign]
+    service._entry_strategy_mode_context_policy = (  # type: ignore[method-assign]
+        lambda: SimpleNamespace(
+            build=lambda **kwargs: {
+                "execution_mode": kwargs.get("mode", "paper"),
+                "strategy_context_performance": kwargs.get(
+                    "performance_snapshot", {"status": "fresh"}
+                ),
+            }
+        )
+    )
+    service._recent_strategy_context_performance_snapshot = (  # type: ignore[method-assign]
+        lambda mode: (
+            {"symbol_side_perf": {"current": True}},
+            {"status": "fresh", "version": 1},
+        )
+    )
+    service._continuous_model_weight_report = lambda **kwargs: {}  # type: ignore[method-assign]
+    service._strategy_context_account_equity = AsyncMock(return_value=200.0)  # type: ignore[method-assign]
+    service._execution_trade_calibration_context = lambda **kwargs: {}  # type: ignore[method-assign]
+    service.entry_position_exposure = SimpleNamespace(context=lambda open_positions: {})
+    service.entry_symbol_universe = SimpleNamespace(open_position_group_count=lambda open_positions: 0)
+    service.strategy_learning_service = SimpleNamespace(
+        apply_to_strategy_context=AsyncMock(return_value={})
+    )
+    service._refresh_dynamic_capacity = (  # type: ignore[method-assign]
+        lambda open_positions, strategy_context, market_regime, account_equity: {
+            **strategy_context,
+            "account_equity": account_equity,
+        }
+    )
+
+    service._set_loop_stage("review_open_positions", scope="position", heartbeat=False)
+    token = trading_service._analysis_scope_context.set("position")
+    try:
+        await service._strategy_mode_context("paper", {}, [])
+    finally:
+        trading_service._analysis_scope_context.reset(token)
+
+    position_state = service._runtime_state("position")
+    assert position_state.current_stage == "review_open_positions"
+    assert any(
+        event.get("stage") == "strategy_context:learning"
+        for event in position_state.recent_stage_durations
+    )
+    task = service._strategy_learning_context_refresh_tasks.get("paper")
+    if task is not None:
+        await task
+
+
 def test_decision_snapshot_keeps_governed_strategy_attribution_without_permission() -> None:
     service = TradingService.__new__(TradingService)
     decision = _decision(Action.LONG)
