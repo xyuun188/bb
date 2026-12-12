@@ -80,7 +80,9 @@ def _shallow_reason_fragments(value: Any) -> list[str]:
         if normalized_key not in _REASON_FIELDS or item in (None, {}, [], ""):
             continue
         if isinstance(item, (list, tuple)):
-            fragments.extend(str(part) for part in item if not isinstance(part, (dict, list, tuple)))
+            fragments.extend(
+                str(part) for part in item if not isinstance(part, (dict, list, tuple))
+            )
         elif not isinstance(item, dict):
             fragments.append(str(item))
     return fragments
@@ -146,6 +148,15 @@ def classify_entry_funnel_reason(
     text = _reason_blob(payload, reason)
     explicit_risk_text = _explicit_risk_reason_blob(payload, reason)
     action_text = _text(action).lower()
+    recheck = _dict(payload.get("market_entry_instrument_recheck"))
+    # A failed pre-submit check is direct evidence, unlike text in an expert opinion.
+    if (
+        not has_order
+        and action_text in {"long", "short"}
+        and recheck.get("mode", "paper") == "paper"
+        and recheck.get("available") is False
+    ):
+        return "execution_blocked"
     quality = _dict(payload.get("analysis_quality_contract"))
     state = _dict(payload.get("decision_state_machine") or payload.get("decision_state"))
     summary = _dict(state.get("summary"))
@@ -170,7 +181,8 @@ def classify_entry_funnel_reason(
         opportunity.get("execution_final_blocker") or payload.get("policy_blocker")
     )
     if (
-        execution_blocker in {
+        execution_blocker
+        in {
             "paper_training_review_capacity_full",
             "paper_training_same_side_capacity_full",
             "paper_training_pending_orders_unavailable",
@@ -179,13 +191,17 @@ def classify_entry_funnel_reason(
         or capacity.get("passed") is False
     ):
         return "shadow_training"
-    if final_code == "PROFIT_GATE_NON_POSITIVE" or economics.get("passed") is False or (
-        "paper_training_conservative_return_not_positive" in _text(sizing.get("reason")).split(",")
+    if (
+        final_code == "PROFIT_GATE_NON_POSITIVE"
+        or economics.get("passed") is False
+        or (
+            "paper_training_conservative_return_not_positive"
+            in _text(sizing.get("reason")).split(",")
+        )
     ):
         return "profit_gate_blocked"
     quality_complete = bool(
-        quality.get("analysis_complete") is True
-        and quality.get("decision_eligible") is True
+        quality.get("analysis_complete") is True and quality.get("decision_eligible") is True
     )
     explicit_runtime_failure = bool(
         payload.get("market_model_timeout")
@@ -195,21 +211,15 @@ def classify_entry_funnel_reason(
 
     # A bounded training contract is an executable paper entry. Keep legacy
     # shadow classification only for old or explicitly unauthorized envelopes.
-    if (
-        paper_selection.get("selected") is True
-        and (
-            paper_selection.get("selection_reason") == "paper_training_entry"
-            or normal_paper_trade.get("paper_training_only") is True
-        )
+    if paper_selection.get("selected") is True and (
+        paper_selection.get("selection_reason") == "paper_training_entry"
+        or normal_paper_trade.get("paper_training_only") is True
     ):
         if normal_paper_trade.get("authorized") is not True:
             return "shadow_training"
-    if (
-        paper_selection.get("selected") is True
-        and (
-            paper_selection.get("selection_reason") == "paper_quality_observation"
-            or normal_paper_trade.get("paper_quality_observation_only") is True
-        )
+    if paper_selection.get("selected") is True and (
+        paper_selection.get("selection_reason") == "paper_quality_observation"
+        or normal_paper_trade.get("paper_quality_observation_only") is True
     ):
         return "quality_observation"
 
@@ -233,7 +243,8 @@ def classify_entry_funnel_reason(
         action_text in {"long", "short"}
         and (
             any(token in text or token in explicit_risk_text for token in pre_order_fact_tokens)
-            or final_code in {
+            or final_code
+            in {
                 "PRE_ORDER_EXECUTION_FACTS_UNAVAILABLE",
                 "PRE_ORDER_EXECUTION_FACTS_INCOMPLETE",
             }
@@ -242,39 +253,46 @@ def classify_entry_funnel_reason(
     if pre_order_fact_blocked:
         return "pre_order_facts_blocked"
 
-    if any(
-        token in text
-        for token in (
-            "account_reconciliation",
-            "authoritative_sync",
-            "reconciliation",
-            "对账",
-            "仓位不一致",
-            "账户状态未确认",
+    if (
+        any(
+            token in text
+            for token in (
+                "account_reconciliation",
+                "authoritative_sync",
+                "reconciliation",
+                "对账",
+                "仓位不一致",
+                "账户状态未确认",
+            )
         )
-    ) or final_code in {"RECONCILIATION_MISMATCH", "RECONCILIATION_PENDING"} or (
-        authoritative_sync
-        and (
-            authoritative_sync.get("can_open_new_entries") is False
-            or (_safe_float(authoritative_sync.get("unresolved_count")) or 0.0) > 0.0
+        or final_code in {"RECONCILIATION_MISMATCH", "RECONCILIATION_PENDING"}
+        or (
+            authoritative_sync
+            and (
+                authoritative_sync.get("can_open_new_entries") is False
+                or (_safe_float(authoritative_sync.get("unresolved_count")) or 0.0) > 0.0
+            )
         )
     ):
         return "account_reconciliation_blocked"
 
-    if (not quality_complete or explicit_runtime_failure) and (any(
-        token in text
-        for token in (
-            "service_error",
-            "model_timeout",
-            "market_model_timeout",
-            "local_ai_tools_context_timeout",
-            "专家协作整体超过",
-            "服务异常",
-            "接口异常",
-            "provider_error",
-            "超时",
+    if (not quality_complete or explicit_runtime_failure) and (
+        any(
+            token in text
+            for token in (
+                "service_error",
+                "model_timeout",
+                "market_model_timeout",
+                "local_ai_tools_context_timeout",
+                "专家协作整体超过",
+                "服务异常",
+                "接口异常",
+                "provider_error",
+                "超时",
+            )
         )
-    ) or explicit_runtime_failure):
+        or explicit_runtime_failure
+    ):
         return "service_error"
 
     if (
@@ -285,31 +303,39 @@ def classify_entry_funnel_reason(
     ):
         return "insufficient_evidence"
 
-    if funding.get("blocked") is True or _funding_crossed_net_zero(opportunity) or any(
-        token in text
-        for token in (
-            "funding_cost_blocked",
-            "entry_funding_cost",
-            "funding cost blocked",
-            "资金费成本阻断",
-            "资金费支出侵蚀",
+    if (
+        funding.get("blocked") is True
+        or _funding_crossed_net_zero(opportunity)
+        or any(
+            token in text
+            for token in (
+                "funding_cost_blocked",
+                "entry_funding_cost",
+                "funding cost blocked",
+                "资金费成本阻断",
+                "资金费支出侵蚀",
+            )
         )
-    ) or final_code.startswith("FUNDING_"):
+        or final_code.startswith("FUNDING_")
+    ):
         return "funding_cost_blocked"
 
-    if any(
-        token in text
-        for token in (
-            "direction_conflict",
-            "direction conflict",
-            "ml_ai_direction_conflict",
-            "方向冲突",
-            "多空冲突",
-            "证据冲突",
+    if (
+        any(
+            token in text
+            for token in (
+                "direction_conflict",
+                "direction conflict",
+                "ml_ai_direction_conflict",
+                "方向冲突",
+                "多空冲突",
+                "证据冲突",
+            )
         )
-    ) or final_code in {"PROFIT_GATE_INSUFFICIENT_EVIDENCE"} and direction.get(
-        "blocked"
-    ) is True or high_risk_review.get("ml_ai_direction_conflict") is True:
+        or final_code in {"PROFIT_GATE_INSUFFICIENT_EVIDENCE"}
+        and direction.get("blocked") is True
+        or high_risk_review.get("ml_ai_direction_conflict") is True
+    ):
         return "direction_conflict"
 
     if (
@@ -321,25 +347,30 @@ def classify_entry_funnel_reason(
     ):
         return "insufficient_evidence"
 
-    if any(
-        token in explicit_risk_text
-        for token in (
-            "risk_blocked",
-            "risk blocked",
-            "risk_check_blocked",
-            "risk_check_failed",
-            "risk_limit_exceeded",
-            "risk budget exhausted",
-            "风控阻断",
-            "风险阻断",
-            "风险门禁",
-            "熔断触发",
-            "余额不足",
-            "保证金不足",
+    if (
+        any(
+            token in explicit_risk_text
+            for token in (
+                "risk_blocked",
+                "risk blocked",
+                "risk_check_blocked",
+                "risk_check_failed",
+                "risk_limit_exceeded",
+                "risk budget exhausted",
+                "风控阻断",
+                "风险阻断",
+                "风险门禁",
+                "熔断触发",
+                "余额不足",
+                "保证金不足",
+            )
         )
-    ) or final_code.startswith("RISK_") or final_code == "ACCOUNT_BALANCE" or (
-        production_gate.get("allowed") is False
-        and _dict(production_gate.get("risk")).get("blocked") is True
+        or final_code.startswith("RISK_")
+        or final_code == "ACCOUNT_BALANCE"
+        or (
+            production_gate.get("allowed") is False
+            and _dict(production_gate.get("risk")).get("blocked") is True
+        )
     ):
         return "risk_blocked"
 
@@ -398,9 +429,7 @@ def build_direction_symmetry_report(rows: Iterable[dict[str, Any]]) -> dict[str,
             item["signal_count"] / item["scan_count"] if item["scan_count"] else 0.0
         )
         item["execution_rate"] = (
-            item["executed_count"] / item["signal_count"]
-            if item["signal_count"]
-            else 0.0
+            item["executed_count"] / item["signal_count"] if item["signal_count"] else 0.0
         )
         item["block_reasons"] = dict(
             sorted(item["block_reasons"].items(), key=lambda pair: (-pair[1], pair[0]))
@@ -418,7 +447,13 @@ def build_direction_symmetry_report(rows: Iterable[dict[str, Any]]) -> dict[str,
     else:
         ratio = max(long_signals, short_signals) / min(long_signals, short_signals)
         status = "asymmetric" if ratio >= 3.0 else "balanced"
-        dominant = "long" if long_signals > short_signals else "short" if short_signals > long_signals else None
+        dominant = (
+            "long"
+            if long_signals > short_signals
+            else "short"
+            if short_signals > long_signals
+            else None
+        )
     return {
         "version": "2026-08-30.entry-direction-symmetry.v2",
         "read_only": True,

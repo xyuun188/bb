@@ -13,7 +13,7 @@ from config.settings import ENSEMBLE_TRADER_NAME
 from core.safe_output import safe_error_text
 from db.repositories.trade_repo import TradeRepository
 from db.session import get_session_ctx
-from services.trade_fact_trust import closed_position_trade_fact_trusted
+from services.entry_performance_samples import entry_returns
 
 SessionFactory = Callable[[], Any]
 TradeRepositoryFactory = Callable[[Any], TradeRepository]
@@ -98,28 +98,12 @@ class SymbolSidePerformanceService:
         window_start = now_utc - timedelta(days=self._lookback_days)
         profiles: dict[str, dict[str, Any]] = {}
 
-        for position in rows:
-            closed_at = _ensure_utc(getattr(position, "closed_at", None))
-            if closed_at is None or closed_at < window_start:
-                continue
-            if not closed_position_trade_fact_trusted(position):
-                continue
-            # The per-instrument loss guard judges the current exit policy,
-            # which is fixed when a position is opened.  Positions opened
-            # before the 1.5R take-profit distance fix closed under the former
-            # 1:1 target and must not pause training on that instrument.
-            opened_at = _ensure_utc(getattr(position, "created_at", None))
-            if opened_at is not None and opened_at < EXIT_POLICY_EPOCH_START:
-                continue
-            symbol = self._normalize_symbol(getattr(position, "symbol", None)) or str(
-                getattr(position, "symbol", "") or ""
-            )
+        for raw_symbol, side, pnl, closed_at in entry_returns(
+            rows, window_start=window_start, policy_start=EXIT_POLICY_EPOCH_START
+        ):
+            symbol = self._normalize_symbol(raw_symbol) or raw_symbol
             if not symbol:
                 continue
-            side = (
-                "short" if str(getattr(position, "side", "") or "").lower() == "short" else "long"
-            )
-            pnl = float(getattr(position, "realized_pnl", 0.0) or 0.0)
             closed_iso = closed_at.isoformat()
             for key in (f"{symbol}|{side}", f"{symbol}|all"):
                 bucket = profiles.setdefault(key, _profile_template())

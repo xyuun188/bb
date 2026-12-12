@@ -16,6 +16,7 @@ from config.settings import ENSEMBLE_TRADER_NAME
 from core.safe_output import safe_error_text
 from db.repositories.trade_repo import TradeRepository
 from db.session import get_session_ctx
+from services.entry_performance_samples import entry_returns
 from services.trade_fact_trust import closed_position_trade_fact_trusted
 
 SessionFactory = Callable[[], Any]
@@ -106,26 +107,9 @@ class DailySidePerformanceService:
             "long": _empty_side_bucket(),
             "short": _empty_side_bucket(),
         }
-        for pos in rows:
-            closed_at = _aware_utc(getattr(pos, "closed_at", None))
-            if closed_at is None or closed_at < window_start_utc:
-                continue
-            if not closed_position_trade_fact_trusted(pos):
-                continue
-            # The whole-side loss pause is a verdict on the current exit
-            # policy, and that policy is fixed when a position is OPENED.  A
-            # position opened before the 1.5R take-profit distance fix closed
-            # under the former 1:1 target even when it closed inside this
-            # window.  Live shape: all 103 shorts in the five-day window were
-            # opened before the fix (net -32.16 USDT, profit factor 0.49),
-            # which paused every new short although not one position had yet
-            # been opened under the new target.  Judge a settlement by its
-            # open time; a row without one keeps the close-time bound.
-            opened_at = _aware_utc(getattr(pos, "created_at", None))
-            if opened_at is not None and opened_at < EXIT_POLICY_EPOCH_START:
-                continue
-            side = "short" if str(getattr(pos, "side", "") or "").lower() == "short" else "long"
-            pnl = float(getattr(pos, "realized_pnl", 0.0) or 0.0)
+        for _, side, pnl, _closed in entry_returns(
+            rows, window_start=window_start_utc, policy_start=EXIT_POLICY_EPOCH_START
+        ):
             bucket = result[side]
             bucket["count"] += 1
             bucket["pnl"] += pnl
