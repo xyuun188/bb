@@ -4266,6 +4266,97 @@ async def test_training_ioc_reserves_final_size_profit(action, retry, drift, mon
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("side,sign", [("long", 1), ("short", -1)])
+@pytest.mark.parametrize("cap,drift,allowed", [(4, 0.10, True), (4, 0.20, False), (100, 0.10, False)])
+async def test_training_native_book_final_limit(side, sign, cap, drift, allowed, monkeypatch):
+    from tests.test_dynamic_entry_risk_budget import _sized_training_book
+
+    monkeypatch.setattr(okx_module.settings, "okx_entry_post_only_enabled", False)
+    decision = await _sized_training_book(side, 0.55, equity=30000, funding=-0.02)
+    leverage = decision.suggested_leverage
+    analysis = 100 - sign * drift
+    decision.raw_response.update(
+        pre_execution_analysis_basis={
+            "version": "2026-08-19.entry-analysis-basis.v1",
+            "validated": True,
+            "symbol": decision.symbol,
+            "action": decision.action.value,
+            "snapshot_price": analysis,
+        },
+        pre_execution_price_check={
+            "snapshot_price": analysis, "latest_price": analysis, "return_budget_verified": True,
+        },
+    )
+
+    class Exchange(_AccountCapacityCcxt):
+        async def fetch_leverage(self, *args, **kwargs):
+            return {"longLeverage": leverage, "shortLeverage": leverage}
+
+        async def publicGetPublicPriceLimit(self, params):
+            return {
+                "code": "0",
+                "data": [{"instId": params["instId"], "buyLmt": "105", "sellLmt": "95",
+                          "ts": "1730000000001"}],
+            }
+
+        async def publicGetMarketTicker(self, params):
+            return await _native_ticker(params, last=100.0, bid=99.99, ask=100.01)
+
+        def market(self, symbol):
+            market = super().market(symbol)
+            market["contractSize"] = 0.1
+            market["info"].update(tickSz="0.01", ctVal="0.1")
+            return market
+
+        async def executionFetchOrderBook(self, _symbol):
+            return {
+                "bids": [[99.99, 100]], "asks": [[100.01, 100]],
+                "timestamp": int(datetime.now(UTC).timestamp() * 1000),
+            }
+
+        async def executionGetPublicPriceLimit(self, params):
+            response = await self.publicGetPublicPriceLimit(params)
+            response["data"][0].update(enabled=True, ts=str(int(datetime.now(UTC).timestamp() * 1000)))
+            return response
+
+        async def create_order(self, *args):
+            order = await super().create_order(*args)
+            touch = 100.01 if args[2] == "buy" else 99.99
+            if args[4] is None or sign * (args[4] - touch) < 0:
+                order.update(average=0, filled=0, status="canceled")
+                order["info"]["state"] = "canceled"
+            else:
+                order["average"] = touch
+            return order
+
+    exchange = Exchange(max_buy=cap, max_sell=cap)
+    result = await _executor(exchange).place_order(decision, override_balance=1000.0)
+    assert len(exchange.create_calls) == int(allowed), result.raw_response.get("error")
+    if not allowed:
+        assert result.status == OrderStatus.REJECTED
+        assert result.raw_response["execution_blocker"] == "entry_execution_return_budget"
+        return
+    call = exchange.create_calls[0]
+    assert call[1] == "ioc" and call[3] == 4
+    touch = 100.01 if side == "long" else 99.99
+    assert call[2] == ("buy" if side == "long" else "sell")
+    assert result.price == pytest.approx(touch)
+    assert result.quantity == pytest.approx(0.4)
+    assert sign * (call[4] - touch) >= 0
+    sizing = decision.raw_response["profit_risk_sizing"]
+    proof = next(r for r in sizing["execution_reconciliations"] if r["source"] == "okx_pre_submit_order_shape")
+    notional = result.quantity * touch
+    assert proof["final_notional_usdt"] == pytest.approx(notional)
+    refresh = proof["facts"]["okx_order_rules"]["pre_submit_price_refresh"]
+    assert refresh["source"] == "okx_execution_order_book_immediately_before_submit"
+    assert notional * (0.0025 - sign * (call[4] - analysis) / analysis) >= 0.04 - 1e-8
+    risk = proof["facts"]["protection_risk"]
+    assert sign * (risk["worst_entry_price"] - call[4]) >= 0
+    assert risk["stressed_loss_fraction"] * notional <= sizing["risk_budget_usdt"]
+    assert result.status == OrderStatus.FILLED
+
+
+@pytest.mark.asyncio
 async def test_okx_entry_reprices_attached_protection_immediately_before_submit() -> None:
     exchange = _MovingEntryTickerCcxt()
     executor = _executor(exchange)

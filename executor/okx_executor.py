@@ -1873,9 +1873,36 @@ class OKXExecutor(AbstractExecutor):
                     return None
 
                 rejection = bind_entry_limit()
-                if rejection is not None:
-                    return rejection
-                bounded_entry_limit = params.get("entry_execution_price_check", {}).get("limit_price")
+                if rejection is None:
+                    bounded_entry_limit = params.get("entry_execution_price_check", {}).get("limit_price")
+                else:
+                    # Only the size-dependent edge may be reconsidered. This is a
+                    # stop-risk bound, NOT an order price or a submission permit.
+                    failed_quote = rejection.raw_response.get("entry_execution_price_check") or {}
+                    cost = sizing.get("execution_cost") or {}
+                    if not (
+                        self.executor_mode == "paper"
+                        and sizing.get("execution_scope") == "paper_only"
+                        and sizing.get("paper_training_entry_mode") is True
+                        and sizing.get("training_quote_fingerprint")
+                        and isinstance(cost, dict)
+                        and cost.get("order_size_complete") is True
+                        and cost.get("order_side") == ("long" if side == "buy" else "short")
+                        and failed_quote.get("reason") == "paper_execution_quote_consumed_return_budget"
+                    ):
+                        return rejection
+                    # Reserve only the nearest executable tick. The mandatory
+                    # final check below intersects it with the repriced edge;
+                    # an unchanged or insufficient quote will still be rejected.
+                    tick = Decimal(str(self._market_info_float(market, "tickSz", "price_tick")))
+                    if not tick.is_finite() or tick <= 0 or price <= 0:
+                        return rejection
+                    ticks = (Decimal(str(price)) / tick).to_integral_value(
+                        rounding=ROUND_CEILING if side == "buy" else ROUND_FLOOR,
+                    )
+                    bounded_entry_limit = float(ticks * tick)
+                    if bounded_entry_limit <= 0:
+                        return rejection
                 protection_risk = self._entry_protection_risk(
                     decision=decision,
                     side=side,
