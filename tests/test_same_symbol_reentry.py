@@ -516,3 +516,25 @@ async def test_entry_execution_policy_exposes_reentry_blocker_and_evidence() -> 
     assert result.blocker == "same_symbol_reentry_guard"
     assert result.data["skip_kind"] == "same_symbol_reentry_guard"
     assert result.data["same_symbol_reentry_guard"]["remaining_cooldown_seconds"] == 420.0
+
+
+@pytest.mark.asyncio
+async def test_reentry_feedback_expires_at_close_deadline_and_is_paper_only(monkeypatch):
+    now = datetime(2026, 12, 13, 20, 0, tzinfo=UTC)
+    closed = _closed(now - timedelta(minutes=3), pnl=1.0)
+    guard = SameSymbolReentryGuard(now_provider=lambda: now)
+
+    async def latest(symbol, mode):
+        return closed
+
+    monkeypatch.setattr(guard, "_latest_closed_lifecycle", latest)
+    await guard.evaluate(_decision(now), "live")
+    assert not guard.paper_cooling_symbols()
+    result = await guard.evaluate(_decision(now), "paper")
+    assert result.reason == "same_symbol_reentry_cooldown_active"
+    assert guard.paper_cooling_symbols() == {result.symbol}
+    now += timedelta(seconds=419)
+    assert guard.paper_cooling_symbols() == {result.symbol}
+    await guard.evaluate(_decision(now), "paper")
+    now += timedelta(seconds=1)
+    assert not guard.paper_cooling_symbols()

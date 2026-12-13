@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
 from dataclasses import asdict, dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from math import isfinite
 from typing import Any
 
@@ -115,6 +115,15 @@ class SameSymbolReentryGuard:
     ) -> None:
         self._session_context_factory = session_context_factory
         self._now_provider = now_provider or (lambda: datetime.now(UTC))
+        self._paper_cooling_until: dict[str, datetime] = {}
+
+    def paper_cooling_symbols(self) -> set[str]:
+        """Return scheduling hints only; execution always reassesses the latest close."""
+        now = self._now_provider()
+        self._paper_cooling_until = {
+            symbol: until for symbol, until in self._paper_cooling_until.items() if until > now
+        }
+        return set(self._paper_cooling_until)
 
     async def evaluate(
         self,
@@ -124,12 +133,20 @@ class SameSymbolReentryGuard:
         mode = "live" if str(model_mode or "").lower() == "live" else "paper"
         symbol = normalize_trading_symbol(decision.symbol)
         latest = await self._latest_closed_lifecycle(symbol, mode) if symbol else None
+        now = self._now_provider()
         assessment = self.assess(
             decision,
             execution_mode=mode,
             latest_closed_lifecycle=latest,
-            now=self._now_provider(),
+            now=now,
         )
+        if mode == "paper":
+            if assessment.reason == "same_symbol_reentry_cooldown_active":
+                self._paper_cooling_until[symbol] = now + timedelta(
+                    seconds=assessment.remaining_cooldown_seconds
+                )
+            else:
+                self._paper_cooling_until.pop(symbol, None)
         raw = dict(_safe_dict(decision.raw_response))
         raw["same_symbol_reentry_guard"] = assessment.to_dict()
         decision.raw_response = raw

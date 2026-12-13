@@ -131,6 +131,7 @@ class MarketAnalysisSelectionPolicy:
         *,
         now: datetime | None = None,
         execution_verified_symbols: set[str] | None = None,
+        reentry_cooling_symbols: set[str] | None = None,
     ) -> MarketAnalysisSelectionResult:
         final_limit = min(max(0, int(limit or 0)), len(candidates or {}))
         selected_at = _as_utc(now) or datetime.now(UTC)
@@ -147,6 +148,10 @@ class MarketAnalysisSelectionPolicy:
         verified_keys = {
             self.normalize_symbol(symbol) for symbol in (execution_verified_symbols or set())
         }
+        # A previous paper block is only a hint: new evidence can change the horizon.
+        cooling_keys = {
+            self.normalize_symbol(symbol) for symbol in (reentry_cooling_symbols or set())
+        }
         for row in rows:
             row["execution_verified"] = row["symbol_key"] in verified_keys
         analysis_ready_rows = [
@@ -162,6 +167,7 @@ class MarketAnalysisSelectionPolicy:
             key=lambda row: (
                 bool(row["analysis_snapshot_ready"]),
                 bool(row["execution_verified"]),
+                row["symbol_key"] not in cooling_keys,
                 _safe_float(row["evaluation_score"]),
                 _safe_float(row["base_advantage_score"]),
                 -int(row["rank_before_selection"]),
@@ -210,6 +216,7 @@ class MarketAnalysisSelectionPolicy:
             (row for row in coverage_candidates if str(row["symbol_key"]) not in selected_keys),
             key=lambda row: (
                 bool(row["execution_verified"]),
+                row["symbol_key"] not in cooling_keys,
                 # Previously observed overdue symbols must converge before a
                 # never-analyzed discovery row can consume the same coverage
                 # slot.  Fresh discovery still remains eligible through the

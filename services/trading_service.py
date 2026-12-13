@@ -9173,10 +9173,13 @@ class TradingService(ModelTrainingCoordinatorMixin):
         verified_by_mode = self._safe_dict(getattr(self, "_verified_entry_symbols_by_mode", {}))
         verified_symbols = set(verified_by_mode.get(model_mode, set()) or set())
         verified_symbols.difference_update(unavailable_symbols)
+        guard = getattr(self, "same_symbol_reentry_guard", None)
+        cooling = guard.paper_cooling_symbols() if model_mode == "paper" and guard else set()
         result = policy.select(
             candidates,
             limit,
             execution_verified_symbols=verified_symbols,
+            reentry_cooling_symbols=cooling,
         )
         diagnostics = self._safe_dict(result.diagnostics)
         diagnostics["execution_unavailable_excluded_symbols"] = excluded_symbols

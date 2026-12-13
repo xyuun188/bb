@@ -5504,6 +5504,28 @@ async def test_market_shortlist_timeout_returns_verified_cache_without_waiting_c
     await asyncio.sleep(0.06)
 
 
+@pytest.mark.parametrize("mode", ["paper", "live"])
+def test_reentry_feedback_only_reorders_paper_analysis(mode: str) -> None:
+    service = TradingService.__new__(TradingService)
+    service._get_model_execution_mode = lambda _name: mode
+    symbols = ("BTC/USDT", "ETH/USDT", "SOL/USDT")
+    service._verified_entry_symbols_by_mode = {mode: set(symbols)}
+    service._market_analysis_selector_policy().history_loaded = True
+    candidates = {
+        symbol: SimpleNamespace(symbol=symbol, current_price=100.0) for symbol in symbols
+    }
+
+    def select(limit):
+        return list(service._select_market_analysis_candidates(
+            candidates, limit, analysis_budget_context={},
+        ))
+
+    first = select(1)[0]
+    service.same_symbol_reentry_guard = SimpleNamespace(paper_cooling_symbols=lambda: {first})
+    assert (select(1)[0] != first) == (mode == "paper")
+    assert set(select(3)) == set(symbols)
+
+
 def test_final_market_selection_consumes_capability_updated_after_hydration() -> None:
     service = TradingService.__new__(TradingService)
     service._get_model_execution_mode = lambda _name: "paper"

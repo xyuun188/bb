@@ -218,8 +218,8 @@ def test_overdue_coverage_displaces_a_recent_repeat_without_changing_entry_permi
     recent_btc = _feature("BTC/USDT", 10.0)
     recent_eth = _feature("ETH/USDT", 9.0)
     overdue_sol = _feature("SOL/USDT", 2.0)
-    policy.remember("BTC/USDT", recent_btc, observed_at=now - timedelta(minutes=2))
-    policy.remember("ETH/USDT", recent_eth, observed_at=now - timedelta(minutes=2))
+    policy.remember("BTC/USDT", recent_btc, observed_at=now - timedelta(seconds=119))
+    policy.remember("ETH/USDT", recent_eth, observed_at=now - timedelta(seconds=119))
     policy.remember("SOL/USDT", overdue_sol, observed_at=now - timedelta(minutes=40))
 
     result = policy.select(
@@ -251,7 +251,7 @@ def test_single_slot_rounds_periodically_cover_overdue_candidate() -> None:
     )
     btc = _feature("BTC/USDT", 10.0)
     sol = _feature("SOL/USDT", 2.0)
-    policy.remember("BTC/USDT", btc, observed_at=now - timedelta(minutes=2))
+    policy.remember("BTC/USDT", btc, observed_at=now - timedelta(seconds=119))
     candidates = {"BTC/USDT": btc, "SOL/USDT": sol}
 
     first = policy.select(candidates, 1, now=now)
@@ -263,6 +263,16 @@ def test_single_slot_rounds_periodically_cover_overdue_candidate() -> None:
     assert list(third.selected) == ["SOL/USDT"]
     assert first.diagnostics["coverage_due_unselected_symbols"] == []
     assert third.diagnostics["coverage_selected_symbols"] == ["SOL/USDT"]
+
+
+def test_unchanged_candidate_is_eligible_at_analysis_cooldown_deadline() -> None:
+    now = datetime(2026, 7, 21, 1, 0, tzinfo=UTC)
+    policy = _policy(cooldown_seconds=120)
+    btc = _feature("BTC/USDT", 10.0)
+    policy.remember("BTC/USDT", btc, observed_at=now - timedelta(seconds=120))
+    candidates = {"BTC/USDT": btc}
+    assert not policy.select(candidates, 1, now=now - timedelta(seconds=1)).selected
+    assert list(policy.select(candidates, 1, now=now).selected) == ["BTC/USDT"]
 
 
 def test_all_recent_unchanged_candidates_are_strictly_excluded() -> None:
