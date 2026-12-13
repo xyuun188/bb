@@ -8,8 +8,8 @@ from services.normal_paper_trade import (
     HISTORICAL_NORMAL_PAPER_TRADE_VERSIONS,
     NORMAL_PAPER_ORDER_IDENTITY_VERSION,
     NORMAL_PAPER_TRADE_MAX_SINGLE_TRADE_RISK_FRACTION,
-    PAPER_TRAINING_SINGLE_TRADE_RISK_FRACTION,
     NORMAL_PAPER_TRADE_VERSION,
+    PAPER_TRAINING_SINGLE_TRADE_RISK_FRACTION,
     _contract_fingerprint_payload,
     _fingerprint,
     attach_normal_paper_order_identity,
@@ -517,6 +517,41 @@ def test_learning_snapshot_preserves_training_risk_audit_fields() -> None:
     compact = _compact_decision_learning_snapshot(raw)
 
     assert compact["profit_risk_sizing"] == raw["profit_risk_sizing"]
+
+
+@pytest.mark.parametrize("side", ["long", "short"])
+@pytest.mark.parametrize(
+    ("blocker", "status"),
+    [
+        ("direction_support_recent_side_loss", "profit_gate_blocked"),
+        ("direction_support_quality_observation_loss_probability_too_high", "profit_gate_blocked"),
+        ("direction_support_execution_cost_incomplete", "evidence_blocked"),
+    ],
+)
+def test_early_profit_rejection_preserves_other_side_diagnosis(
+    side: str,
+    blocker: str,
+    status: str,
+) -> None:
+    other = "short" if side == "long" else "long"
+    rejection = "model_fee_after_objective_not_positive"
+    support = _support(side, expected_net=0.4)
+    support.update(eligible=False, reason=blocker, blocking_reasons=[blocker])
+    result = select_normal_paper_trade_side(
+        {
+            side: support,
+            other: {
+                "eligible": False,
+                "reason": rejection,
+                "blocking_reasons": [rejection, "direction_support_loss_probability_missing"],
+            },
+        }
+    )
+    assert result["selected"] is False
+    assert result["selected_side"] == "neutral"
+    assert result["blocking_reasons_by_side"][side] == [blocker]
+    assert rejection in result["blocking_reasons_by_side"][other]
+    assert result["diagnostic_status"] == status
 
 
 @pytest.mark.parametrize("selected_side", ["long", "short"])

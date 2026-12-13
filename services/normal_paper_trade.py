@@ -748,19 +748,26 @@ def select_normal_paper_trade_side(
         "direction_support_quant_evidence_missing",
         "direction_support_prediction_horizon_missing",
     }
+    # An early fee-after rejection skips downstream evidence collection on
+    # that side only. Keep the full per-side reasons for audit.
+    early_rejection = "model_fee_after_objective_not_positive"
+    diagnostic_reasons = {
+        str(reason)
+        for support in diagnostic_supports
+        for reason in (
+            [early_rejection]
+            if support.get("reason") == early_rejection
+            else support.get("blocking_reasons") or []
+        )
+        if str(reason).strip()
+    }
     if selected:
         diagnostic_status = "selected"
         blocking_category = "none"
-    elif all(
-        support.get("reason") == "model_fee_after_objective_not_positive"
-        for support in by_side.values()
-    ):
+    elif diagnostic_reasons and diagnostic_reasons.issubset(quality_gate_reasons):
         diagnostic_status = "profit_gate_blocked"
         blocking_category = "profit_gate"
-    elif blocking_reasons and set(blocking_reasons).issubset(quality_gate_reasons):
-        diagnostic_status = "profit_gate_blocked"
-        blocking_category = "profit_gate"
-    elif blocking_reasons and set(blocking_reasons) & evidence_reasons:
+    elif diagnostic_reasons & evidence_reasons:
         diagnostic_status = "evidence_blocked"
         blocking_category = "evidence"
     elif blocking_reasons:

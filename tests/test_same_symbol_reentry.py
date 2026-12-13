@@ -105,7 +105,7 @@ def _validated_paper_decision(
                 "return_lcb_pct": 0.1,
                 "loss_probability": 0.4,
                 "return_distribution_contract": {
-                    "objective_expected_return_pct": 0.2,
+                    "objective_expected_return_pct": 0.1,
                     "lower_quantile_return_pct": 0.1,
                     "gross_market_distribution": {"raw_expected_return_pct": 0.4},
                 },
