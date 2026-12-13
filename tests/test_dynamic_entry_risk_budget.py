@@ -4,6 +4,10 @@ import pytest
 
 from ai_brain.base_model import Action, DecisionOutput
 from risk_manager.engine import RiskEngine
+from services.entry_price_guard import (
+    paper_entry_execution_price_limit,
+    paper_entry_price_budget_reason,
+)
 from services.entry_profit_risk_sizing import (
     EntryProfitRiskSizingPolicy,
     _fingerprint,
@@ -635,10 +639,7 @@ def _size_aware_book_snapshot(notional: float) -> dict:
     }
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("side", ["long", "short"])
-@pytest.mark.parametrize("gross, eligible", [(0.32, False), (0.34, True)])
-async def test_slippage_breakpoint_through_paper_pre_submit(side, gross, eligible):
+async def _sized_training_book(side, gross, *, equity=3769.91, floor=0.2, funding=0.0):
     decision = _decision()
     decision.action = Action.LONG if side == "long" else Action.SHORT
     book = _size_aware_book_snapshot(500.0)
@@ -648,23 +649,28 @@ async def test_slippage_breakpoint_through_paper_pre_submit(side, gross, eligibl
     decision.feature_snapshot.update(book)
     raw = decision.raw_response
     facts = raw["exchange_risk_facts"]
-    facts["account_equity_usdt"] = 3769.91
+    facts["account_equity_usdt"] = equity
     facts["contract_specs"]["BTC-USDT-SWAP"].update(ctVal="0.1", minSz="1", lotSz="1")
     normal = _use_bounded_training_entry(decision, raw_return_pct=gross)
     normal["side"] = side
     normal["contract_fingerprint"] = normal_paper_fingerprint(_contract_fingerprint_payload(normal))
     opp = raw["opportunity_score"]
     cost = execution_cost_estimate(decision.feature_snapshot).to_dict()
-    net = gross - execution_cost_with_slippage_floor(cost["total_pct"], cost["slippage_pct"], 0.2)
+    net = (
+        gross
+        + funding
+        - execution_cost_with_slippage_floor(cost["total_pct"], cost["slippage_pct"], floor)
+    )
     opp.update(execution_cost=cost, expected_net_return_pct=net, return_lcb_pct=-0.5)
     opp["return_distribution_contract"].update(
         raw_expected_return_pct=net,
         objective_expected_return_pct=-0.5,
         transformations={
             "live_execution_cost_pct": cost["total_pct"],
+            "current_funding_cashflow_pct": funding,
             "live_slippage_pct": cost["slippage_pct"],
             "authoritative_slippage_cost_basis": "expected",
-            "authoritative_slippage_expected_pct": 0.2,
+            "authoritative_slippage_expected_pct": floor,
         },
     )
     raw.update(
@@ -672,6 +678,134 @@ async def test_slippage_breakpoint_through_paper_pre_submit(side, gross, eligibl
         execution_cost_sizing_pass={"order_size_complete": True},
     )
     await EntryProfitRiskSizingPolicy(allocated_order_balance=_balance).apply(decision, "paper", [])
+    return decision
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("side,sign", [("long", 1), ("short", -1)])
+@pytest.mark.parametrize("move,passes", [(0.15, True), (0.16, False), (0.20, False)])
+async def test_training_repriced_move_budget(side, sign, move, passes):
+    decision = await _sized_training_book(side, 0.55, equity=30000, funding=-0.02)
+    result = reconcile_profit_risk_sizing(
+        decision,
+        final_notional_usdt=40,
+        final_leverage=decision.suggested_leverage,
+        source="okx_pre_submit_order_shape",
+    )
+    assert result["eligible"] and result["sizing"]["expected_profit_usdt"] == pytest.approx(0.10)
+    decision.raw_response.update(
+        pre_execution_analysis_basis={
+            "version": "2026-08-19.entry-analysis-basis.v1",
+            "validated": True,
+            "symbol": decision.symbol,
+            "action": decision.action.value,
+            "snapshot_price": 100,
+        },
+        pre_execution_price_check={"snapshot_price": 100, "latest_price": 100},
+    )
+    assert paper_entry_price_budget_reason(decision, "paper") is None
+    latest = 100 + sign * move
+    guard = paper_entry_execution_price_limit(
+        decision, "paper", latest_price=latest, tick_size=0.01
+    )
+    assert guard["eligible"] is passes
+    assert guard["limit_price"] == pytest.approx(100 + sign * 0.15)
+    assert guard["worst_remaining_expected_net_return_pct"] * 40 / 100 == pytest.approx(0.04)
+    decision.raw_response["pre_execution_price_check"]["latest_price"] = latest
+    assert (paper_entry_price_budget_reason(decision, "paper") is None) is passes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["gross", "floor", "funding", "book", "fee"])
+async def test_training_shrink_rejects_changed_pricing_inputs(change):
+    decision = await _sized_training_book("short", 0.55, equity=30000)
+    dist = decision.raw_response["opportunity_score"]["return_distribution_contract"]
+    if change == "gross":
+        dist["gross_market_distribution"]["raw_expected_return_pct"] = 1.55
+    elif change == "floor":
+        dist["transformations"]["authoritative_slippage_expected_pct"] = 0
+    elif change == "funding":
+        dist["transformations"]["current_funding_cashflow_pct"] = 0.2
+    elif change == "book":
+        decision.feature_snapshot["orderbook_bids"][0][1] = 1
+    else:
+        decision.feature_snapshot["taker_fee_rate"] = 0.001
+    result = reconcile_profit_risk_sizing(
+        decision,
+        final_notional_usdt=40,
+        final_leverage=decision.suggested_leverage,
+        source="okx_pre_submit_order_shape",
+    )
+    assert not result["eligible"] and decision.position_size_pct == 0
+    assert "paper_training_execution_quote_mismatch" in result["reasons"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("side", ["long", "short"])
+@pytest.mark.parametrize("floor,expected,passed", [(0.2, 0.1, True), (0.38, 0.028, False)])
+async def test_training_shrink_keeps_funding_once(side, floor, expected, passed):
+    decision = await _sized_training_book(side, 0.55, equity=30000, floor=floor, funding=-0.02)
+    for size in (100, 40):
+        result = reconcile_profit_risk_sizing(
+            decision,
+            final_notional_usdt=size,
+            final_leverage=decision.suggested_leverage,
+            source="okx_pre_submit_order_shape"
+            if size == 100
+            else "okx_51004_position_limit_retry",
+        )
+        assert result["eligible"] is (size == 100 or passed), result["reasons"]
+    assert result["sizing"]["expected_profit_usdt"] == pytest.approx(expected)
+    assert _return_entry_contract_result(decision, "paper").passed is passed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("side", ["long", "short"])
+@pytest.mark.parametrize(
+    "source",
+    [
+        "okx_pre_submit_order_shape",
+        "okx_pre_submit_protection_risk",
+        "okx_51004_position_limit_retry",
+    ],
+)
+@pytest.mark.parametrize(
+    "floor,profit,eligible", [(0.0, 0.18, True), (0.2, 0.108, True), (0.38, 0.036, False)]
+)
+async def test_reduced_training_quote_reprices_round_trip(side, source, floor, profit, eligible):
+    decision = await _sized_training_book(side, 0.55, equity=30000, floor=floor)
+    original = decision.raw_response["profit_risk_sizing"]
+    assert original["production_eligible"] and original["final_notional_usdt"] == 1000
+    assert 40 * original["expected_net_return_pct"] / 100 < 0.04
+    for _ in range(2 if eligible else 1):
+        result = reconcile_profit_risk_sizing(
+            decision,
+            final_notional_usdt=40,
+            final_leverage=decision.suggested_leverage,
+            source=source,
+        )
+        assert result["eligible"] is eligible, result["reasons"]
+        sizing = result["sizing"]
+        assert sizing["expected_profit_usdt"] == pytest.approx(profit)
+        assert sizing["risk_budget_usdt"] == original["risk_budget_usdt"]
+        assert sizing["planned_stressed_loss_usdt"] <= original["risk_budget_usdt"]
+        if not eligible:
+            assert "paper_training_order_value_below_minimum" in result["reasons"]
+            assert decision.position_size_pct == 0
+            return
+        opportunity = decision.raw_response["opportunity_score"]
+        assert opportunity["execution_cost"]["order_notional_usdt"] == 40
+        assert opportunity["expected_net_return_pct"] == pytest.approx(profit / 0.4)
+        assert validate_entry_execution_contract(decision.raw_response)[1] == []
+        assert _return_entry_contract_result(decision, "paper").passed
+        assert not _return_entry_contract_result(decision, "live").passed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("side", ["long", "short"])
+@pytest.mark.parametrize("gross, eligible", [(0.32, False), (0.34, True)])
+async def test_slippage_breakpoint_through_paper_pre_submit(side, gross, eligible):
+    decision = await _sized_training_book(side, gross)
     sizing = decision.raw_response["profit_risk_sizing"]
     assert sizing["production_eligible"] is eligible
     if not eligible:

@@ -919,6 +919,17 @@ def confirmed_fill_has_valid_submission(
     )
 
 
+def _training_quote_fingerprint(opportunity: dict[str, Any]) -> str:
+    # The gross forecast, funding and measured slippage floor must survive
+    # size changes. Bind these and the last executable quote as one snapshot.
+    return _fingerprint(
+        {
+            "distribution": opportunity.get("return_distribution_contract"),
+            "cost": opportunity.get("execution_cost"),
+        }
+    )
+
+
 def reconcile_profit_risk_sizing(
     decision: DecisionOutput,
     *,
@@ -1077,6 +1088,75 @@ def reconcile_profit_risk_sizing(
         reasons.append("execution_stressed_loss_exceeds_risk_budget")
     training_economics = None
     if sizing.get("paper_training_entry_mode") is True and source != "okx_confirmed_entry_fill":
+        # A smaller order can stay inside the best level on both legs. Only
+        # reprice a previously authorized paper order on the same book; never
+        # turn a new market snapshot or an actual fill into a sizing pass.
+        quoted = _safe_dict(sizing.get("execution_cost"))
+        quoted_size = _safe_float(quoted.get("order_notional_usdt"), 0.0)
+        if (
+            not reasons
+            and sizing.get("execution_scope") == "paper_only"
+            and source
+            in {
+                "okx_pre_submit_protection_risk",
+                "okx_pre_submit_order_shape",
+                "okx_51004_position_limit_retry",
+            }
+            and quoted.get("order_size_complete") is True
+            and quoted.get("order_side") in {"long", "short"}
+            and abs(quoted_size - notional) > 1e-8
+        ):
+            opportunity = _safe_dict(raw.get("opportunity_score"))
+            normal = _safe_dict(raw.get("normal_paper_trade"))
+            snapshot = dict(
+                _safe_dict(decision.feature_snapshot), planned_order_side=_side(decision)
+            )
+            snapshot["planned_order_notional_usdt"] = quoted_size
+            reference = execution_cost_estimate(snapshot).to_dict()
+            # The estimator stamps each invocation, not the market observation.
+            # Compare every other field, including the native book fingerprint.
+            reference["policy_provenance"]["generated_at"] = _safe_dict(
+                quoted.get("policy_provenance")
+            ).get("generated_at")
+            snapshot["planned_order_notional_usdt"] = notional
+            cost = execution_cost_estimate(snapshot).to_dict()
+            if notional > quoted_size:
+                reasons.append("normal_paper_execution_cost_notional_too_small")
+            elif (
+                reference != quoted
+                or normal.get("authorized") is not True
+                or normal_paper_trade_contract_reasons(normal)
+                or sizing.get("training_quote_fingerprint")
+                != _training_quote_fingerprint(opportunity)
+                or opportunity.get("execution_cost") != quoted
+                or not isclose(
+                    expected_net,
+                    _safe_float(opportunity.get("expected_net_return_pct"), float("nan")),
+                    abs_tol=1e-8,
+                )
+                or not isclose(
+                    return_lcb,
+                    _safe_float(opportunity.get("return_lcb_pct"), float("nan")),
+                    abs_tol=1e-8,
+                )
+            ):
+                reasons.append("paper_training_execution_quote_mismatch")
+            elif not cost.get("production_eligible") or not cost.get("order_size_complete"):
+                reasons.append("normal_paper_order_size_cost_incomplete")
+            else:
+                opportunity = reprice_execution_opportunity(opportunity, execution_cost=cost)
+                normal = reconcile_normal_paper_trade_contract(normal, opportunity)
+                reasons.extend(normal_paper_trade_contract_reasons(normal))
+                expected_net = _safe_float(opportunity.get("expected_net_return_pct"), 0.0)
+                return_lcb = _safe_float(opportunity.get("return_lcb_pct"), float("nan"))
+                raw.update(opportunity_score=opportunity, normal_paper_trade=normal)
+                sizing.update(
+                    execution_cost=cost,
+                    training_quote_fingerprint=_training_quote_fingerprint(opportunity),
+                    expected_net_return_pct=round(expected_net, 8),
+                    return_lcb_pct=round(return_lcb, 8),
+                )
+                decision.feature_snapshot = snapshot
         training_economics = paper_training_order_economics(
             notional,
             expected_net,
@@ -2931,6 +3011,8 @@ class EntryProfitRiskSizingPolicy:
             },
             "policy_provenance": provenance,
         }
+        if eligible and training_mode and execution_cost.get("order_size_complete") is True:
+            sizing["training_quote_fingerprint"] = _training_quote_fingerprint(opportunity)
         sizing["policy_provenance"]["contract_fingerprint"] = _fingerprint(sizing)
         raw["profit_risk_sizing"] = sizing
         decision.raw_response = raw

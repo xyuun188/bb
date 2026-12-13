@@ -4193,6 +4193,79 @@ async def test_okx_submit_refreshes_missing_market_cache_once(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("action", [Action.LONG, Action.SHORT])
+@pytest.mark.parametrize("retry", [False, True])
+@pytest.mark.parametrize("drift", [False, True])
+async def test_training_ioc_reserves_final_size_profit(action, retry, drift, monkeypatch):
+    monkeypatch.setattr(okx_module.settings, "okx_entry_post_only_enabled", False)
+
+    class Exchange(_AccountCapacityCcxt):
+        async def publicGetPublicPriceLimit(self, params):
+            return {
+                "code": "0",
+                "data": [{"instId": params["instId"], "buyLmt": "1.05", "sellLmt": "0.95",
+                          "ts": "1730000000001"}],
+            }
+
+        async def publicGetMarketTicker(self, params):
+            return await _native_ticker(params, last=1.0, bid=0.9999, ask=1.0001)
+
+        def market(self, symbol):
+            market = super().market(symbol)
+            market["info"]["tickSz"] = "0.0001"
+            return market
+
+        async def create_order(self, *args):
+            if retry and not self.create_calls:
+                self.create_calls.append(args)
+                raise ExchangeAPIError("51004: more than 20 (contracts)")
+            return await super().create_order(*args)
+
+    cap = 40 if retry else 20
+    exchange = Exchange(max_buy=cap, max_sell=cap)
+    decision = _entry_decision()
+    decision.action = action
+    sign = 1 if action == Action.LONG else -1
+    # At 20 USDT the 0.25% signal can only afford 0.05% adverse drift.
+    # 0.075% therefore passes at 40 USDT but fails at 20 USDT.
+    analysis = 1.0 - sign * (0.00075 if drift else 0.0)
+    decision.feature_snapshot = {"current_price": 1.0}
+    decision.raw_response.update(
+        normal_paper_trade={"authorized": True, "selection_reason": "paper_training_entry"},
+        pre_execution_analysis_basis={
+            "version": "2026-08-19.entry-analysis-basis.v1",
+            "validated": True,
+            "symbol": decision.symbol,
+            "action": action.value,
+            "snapshot_price": analysis,
+        },
+        pre_execution_price_check={
+            "snapshot_price": analysis, "latest_price": analysis, "return_budget_verified": True,
+        },
+    )
+    decision.raw_response["profit_risk_sizing"].update(
+        paper_training_entry_mode=True, execution_scope="paper_only",
+        expected_net_return_pct=0.25, return_lcb_pct=-0.1,
+    )
+    result = await _executor(exchange).place_order(decision, override_balance=100.0)
+    calls = exchange.create_calls
+    assert len(calls) == int(retry) + int(not drift), result.raw_response.get("error")
+    if retry:
+        assert calls[0][3] == 40
+        if not drift:
+            assert calls[0][4] == pytest.approx(1.0 + sign * 0.0015)
+    if drift:
+        assert result.status == OrderStatus.REJECTED
+        assert result.raw_response["execution_blocker"] == "entry_execution_return_budget"
+    else:
+        assert calls[-1][1] == "ioc"
+        assert calls[-1][3] == 20
+        assert calls[-1][4] == pytest.approx(1.0 + sign * 0.0005)
+        assert "entry_execution_price_check" not in calls[-1][5]
+        assert result.status == OrderStatus.FILLED
+
+
+@pytest.mark.asyncio
 async def test_okx_entry_reprices_attached_protection_immediately_before_submit() -> None:
     exchange = _MovingEntryTickerCcxt()
     executor = _executor(exchange)

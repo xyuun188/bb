@@ -12,6 +12,7 @@ from typing import Any
 
 from ai_brain.base_model import Action, DecisionOutput
 from core.symbols import okx_inst_id_from_symbol
+from services.normal_paper_trade import PAPER_TRAINING_BOUNDED_MIN_EXPECTED_PROFIT_USDT
 from services.production_trade_gate import validate_production_trade_gate
 
 
@@ -34,6 +35,17 @@ def _feature_snapshot(value: Any) -> dict[str, Any]:
         snapshot = value.to_dict()
         return snapshot if isinstance(snapshot, dict) else {}
     return {}
+
+
+def _paper_move_budget(sizing: dict[str, Any], expected_pct: float) -> Decimal | None:
+    """Fraction of price drift affordable after reserving the training minimum."""
+    budget = Decimal(str(expected_pct)) / 100
+    if sizing.get("paper_training_entry_mode") is not True:
+        return budget
+    notional = _safe_float(sizing.get("final_notional_usdt"))
+    if notional <= 0:
+        return None
+    return budget - Decimal(str(PAPER_TRAINING_BOUNDED_MIN_EXPECTED_PROFIT_USDT)) / Decimal(str(notional))
 
 
 def paper_entry_price_budget_reason(
@@ -74,12 +86,16 @@ def paper_entry_price_budget_reason(
         decision.action, (latest - price) / price,
     )
     remaining = expected - adverse * 100.0
+    budget = _paper_move_budget(sizing, expected)
+    verified = remaining > 0.0
+    if sizing.get("paper_training_entry_mode") is True:
+        verified = budget is not None and adverse <= float(budget) + 1e-14 and budget >= 0
     check.update({
         "return_budget_fraction": round(expected / 100.0, 8),
-        "allowed_adverse_move_fraction": round(expected / 100.0, 8),
+        "allowed_adverse_move_fraction": round(max(float(budget or 0), 0.0), 8),
         "remaining_expected_net_return_pct": round(remaining, 8),
         "return_budget_basis": "final_sizing_expected_net_return_pct",
-        "return_budget_verified": remaining > 0.0,
+        "return_budget_verified": verified,
         "profitability_gate_applied": True,
         "safety_scope": "market_integrity_and_signal_validity",
     })
@@ -91,6 +107,8 @@ def paper_entry_price_budget_reason(
     check["policy_provenance"] = provenance
     raw["pre_execution_price_check"] = check
     decision.raw_response = raw
+    if not verified and remaining > 0.0:
+        return "价格变化后训练单预期净收益不足最低要求或缺少仓位证据，未提交订单。"
     if remaining <= 0.0:
         return (
             "下单前价格变化已耗尽本次信号的预期净收益，未提交旧信号订单；"
@@ -107,6 +125,7 @@ def paper_entry_execution_price_limit(
     tick_size: float,
     protection: dict[str, Any] | None = None,
     price_limit: dict[str, Any] | None = None,
+    risk_limit: float | None = None,
 ) -> dict[str, Any] | None:
     """Carry the approved paper signal budget through the actual venue fill."""
     raw = _safe_dict(decision.raw_response)
@@ -144,18 +163,33 @@ def paper_entry_execution_price_limit(
         and check.get("return_budget_verified") is True
         and min(price, latest, tick, expected) > 0.0
     ):
-        # Strictly round inside the zero-return boundary, including when it
-        # falls exactly on a tick. The same cap also binds delayed fallbacks.
+        # A training order may land exactly on its positive USDT floor;
+        # other entries must still round strictly inside the zero boundary.
         original = Decimal(str(price))
         step = Decimal(str(tick))
-        budget = Decimal(str(expected)) / Decimal(100)
+        budget = _paper_move_budget(sizing, expected)
         long = decision.action == Action.LONG
+        if budget is None or budget < 0 or (risk_limit is not None and _safe_float(risk_limit) <= 0):
+            result["reason"] = "paper_execution_invalid_price_budget"
+            raw["entry_execution_price_check"] = result
+            return result
         boundary = original * (1 + budget if long else 1 - budget)
-        units = (boundary / step).to_integral_value(
-            rounding=ROUND_CEILING if long else ROUND_FLOOR,
-        )
-        limit = float((units - 1 if long else units + 1) * step)
+        if sizing.get("paper_training_entry_mode") is True:
+            units = (boundary / step).to_integral_value(
+                rounding=ROUND_FLOOR if long else ROUND_CEILING,
+            )
+            result["minimum_expected_profit_usdt"] = PAPER_TRAINING_BOUNDED_MIN_EXPECTED_PROFIT_USDT
+            result["final_notional_usdt"] = sizing["final_notional_usdt"]
+        else:
+            units = (boundary / step).to_integral_value(
+                rounding=ROUND_CEILING if long else ROUND_FLOOR,
+            )
+            units += -1 if long else 1
+        limit = float(units * step)
         result["return_budget_limit_price"] = limit
+        if risk_limit is not None:
+            limit = min(limit, risk_limit) if long else max(limit, risk_limit)
+            result["risk_limit_price"] = risk_limit
         venue_ready = True
         if price_limit is not None:
             buy_limit = _safe_float(price_limit.get("buy_price_limit"))

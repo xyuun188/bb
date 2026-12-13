@@ -1846,31 +1846,36 @@ class OKXExecutor(AbstractExecutor):
                         status=OrderStatus.REJECTED,
                         raw_response=protection,
                     )
-                execution_price_guard = paper_entry_execution_price_limit(
-                    decision, self.executor_mode,
-                    latest_price=price,
-                    tick_size=self._market_info_float(market, "tickSz", "price_tick"),
-                    protection=protection,
-                    price_limit=submit_price_limit,
-                )
-                if execution_price_guard is not None:
-                    if execution_price_guard.get("eligible") is not True:
-                        return ExecutionResult(
-                            order_id="entry_return_budget_consumed", symbol=decision.symbol,
-                            side=side, order_type="limit", quantity=0.0, price=price,
-                            status=OrderStatus.REJECTED,
-                            raw_response={
-                                "execution_blocker": "entry_execution_return_budget",
-                                "system_pre_submit_rejection": True,
-                                "okx_rejection": False,
-                                "entry_execution_price_check": execution_price_guard,
-                                "error": "最终执行报价不满足收益预算或止盈止损价格关系，或价格证据不完整，未提交订单。",
-                            },
-                        )
-                    params["entry_execution_price_check"] = execution_price_guard
-                bounded_entry_limit = (
-                    execution_price_guard["limit_price"] if execution_price_guard else None
-                )
+                def bind_entry_limit(risk_limit: float | None = None) -> ExecutionResult | None:
+                    execution_price_guard = paper_entry_execution_price_limit(
+                        decision, self.executor_mode,
+                        latest_price=price,
+                        tick_size=self._market_info_float(market, "tickSz", "price_tick"),
+                        protection=protection,
+                        price_limit=submit_price_limit,
+                        risk_limit=risk_limit,
+                    )
+                    if execution_price_guard is not None or risk_limit is not None:
+                        if not execution_price_guard or execution_price_guard.get("eligible") is not True:
+                            return ExecutionResult(
+                                order_id="entry_return_budget_consumed", symbol=decision.symbol,
+                                side=side, order_type="limit", quantity=0.0, price=price,
+                                status=OrderStatus.REJECTED,
+                                raw_response={
+                                    "execution_blocker": "entry_execution_return_budget",
+                                    "system_pre_submit_rejection": True,
+                                    "okx_rejection": False,
+                                    "entry_execution_price_check": execution_price_guard,
+                                    "error": "最终执行报价不满足收益预算或止盈止损价格关系，或价格证据不完整，未提交订单。",
+                                },
+                            )
+                        params["entry_execution_price_check"] = execution_price_guard
+                    return None
+
+                rejection = bind_entry_limit()
+                if rejection is not None:
+                    return rejection
+                bounded_entry_limit = params.get("entry_execution_price_check", {}).get("limit_price")
                 protection_risk = self._entry_protection_risk(
                     decision=decision,
                     side=side,
@@ -2167,6 +2172,12 @@ class OKXExecutor(AbstractExecutor):
                             "okx_order_rules": okx_order_rules,
                         },
                     )
+                # Shrinking can change the fee-after edge. Never expand the
+                # price range already used for the protective stop calculation.
+                if bounded_entry_limit is not None:
+                    rejection = bind_entry_limit(bounded_entry_limit)
+                    if rejection is not None:
+                        return rejection
                 final_balance_snapshot = await self.get_balance_snapshot()
                 final_available_margin = max(
                     self._safe_float(final_balance_snapshot.get("free"), 0.0),
@@ -2589,6 +2600,12 @@ class OKXExecutor(AbstractExecutor):
                                 request_params=params,
                                 leverage_check=leverage_check,
                             )
+                        # Shrinking can change the fee-after edge. Never expand the
+                        # price range already used for the protective stop calculation.
+                        if bounded_entry_limit is not None:
+                            rejection = bind_entry_limit(bounded_entry_limit)
+                            if rejection is not None:
+                                return rejection
                         protection_submit_requested_at = datetime.now(UTC)
                         order = await self._create_order_with_client_recovery(
                             ccxt,
