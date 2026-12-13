@@ -1903,6 +1903,18 @@ class OKXExecutor(AbstractExecutor):
                     bounded_entry_limit = float(ticks * tick)
                     if bounded_entry_limit <= 0:
                         return rejection
+                # The final bind (including 51004 retries) cannot widen this buy
+                # limit. A sell limit is a floor, so retain the exchange ceiling.
+                if (
+                    side == "buy"
+                    and self.executor_mode == "paper"
+                    and sizing.get("execution_scope") == "paper_only"
+                    and sizing.get("paper_training_entry_mode") is True
+                    and sizing.get("training_quote_fingerprint")
+                    and bounded_entry_limit is not None
+                    and 0 < price <= bounded_entry_limit < fill_risk_price
+                ):
+                    fill_risk_price = bounded_entry_limit
                 protection_risk = self._entry_protection_risk(
                     decision=decision,
                     side=side,

@@ -2712,13 +2712,24 @@ class EntryProfitRiskSizingPolicy:
         if minimum_order_supported and final_notional + 1e-8 < minimum_order_notional:
             final_notional = minimum_order_notional
             target_notional = max(target_notional, minimum_order_notional)
-        planned_loss = final_notional * stress_fraction
+        # A rejected training quote describes the priced size, not the original
+        # risk ceiling. Keep it diagnostic only; the solver veto below still applies.
+        priced_notional = final_notional
+        if (
+            training_mode
+            and not size_aware_solution_eligible
+            and selected_size_cost.get("order_size_complete") is True
+        ):
+            quoted = _safe_float(size_aware_solution.get("selected_notional_usdt"), 0.0)
+            if isfinite(quoted) and quoted > 0.0:
+                priced_notional = quoted
+        planned_loss = priced_notional * stress_fraction
         training_capacity = EntryCapacityPolicy(
             normalize_symbol=normalize_trading_symbol,
         ).paper_training_review_capacity(decision, open_positions)
         training_economics = (
             paper_training_order_economics(
-                final_notional,
+                priced_notional,
                 expected_net,
                 stress_fraction,
                 minimum_profit_usdt=PAPER_TRAINING_BOUNDED_MIN_EXPECTED_PROFIT_USDT,
@@ -2963,7 +2974,7 @@ class EntryProfitRiskSizingPolicy:
                 round(existing_position_leverage, 8) if existing_position_leverage > 0.0 else None
             ),
             "expected_net_return_pct": round(expected_net, 8),
-            "expected_profit_usdt": round(final_notional * expected_net / 100.0, 8),
+            "expected_profit_usdt": round(priced_notional * expected_net / 100.0, 8),
             "declared_stop_loss_fraction": round(declared_stop, 8),
             "stressed_loss_fraction": round(stress_fraction, 8),
             "stress_components": {

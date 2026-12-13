@@ -4268,7 +4268,8 @@ async def test_training_ioc_reserves_final_size_profit(action, retry, drift, mon
 @pytest.mark.asyncio
 @pytest.mark.parametrize("side,sign", [("long", 1), ("short", -1)])
 @pytest.mark.parametrize("cap,drift,allowed", [(4, 0.10, True), (4, 0.20, False), (100, 0.10, False)])
-async def test_training_native_book_final_limit(side, sign, cap, drift, allowed, monkeypatch):
+@pytest.mark.parametrize("buy_limit", ["105", "10000"])
+async def test_training_native_book_final_limit(side, sign, cap, drift, allowed, buy_limit, monkeypatch):
     from tests.test_dynamic_entry_risk_budget import _sized_training_book
 
     monkeypatch.setattr(okx_module.settings, "okx_entry_post_only_enabled", False)
@@ -4295,7 +4296,7 @@ async def test_training_native_book_final_limit(side, sign, cap, drift, allowed,
         async def publicGetPublicPriceLimit(self, params):
             return {
                 "code": "0",
-                "data": [{"instId": params["instId"], "buyLmt": "105", "sellLmt": "95",
+                "data": [{"instId": params["instId"], "buyLmt": buy_limit, "sellLmt": "95",
                           "ts": "1730000000001"}],
             }
 
@@ -4331,6 +4332,13 @@ async def test_training_native_book_final_limit(side, sign, cap, drift, allowed,
 
     exchange = Exchange(max_buy=cap, max_sell=cap)
     result = await _executor(exchange).place_order(decision, override_balance=1000.0)
+    if side == "short" and buy_limit == "10000":
+        # A sell limit is a floor, not a cap on the fill notional.
+        assert not exchange.create_calls
+        assert result.status == OrderStatus.REJECTED
+        assert result.raw_response["execution_blocker"] == "execution_risk_contract_reconciliation"
+        assert result.raw_response["okx_order_rules"]["fill_risk_price"] == float(buy_limit)
+        return
     assert len(exchange.create_calls) == int(allowed), result.raw_response.get("error")
     if not allowed:
         assert result.status == OrderStatus.REJECTED

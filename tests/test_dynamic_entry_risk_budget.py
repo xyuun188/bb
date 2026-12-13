@@ -682,6 +682,23 @@ async def _sized_training_book(side, gross, *, equity=3769.91, floor=0.2, fundin
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("side", ["long", "short"])
+@pytest.mark.parametrize("edge", [0.12, 0.31])
+async def test_rejected_training_quote_uses_priced_notional(side, edge):
+    decision = await _sized_training_book(side, edge, equity=30000, funding=-0.02)
+    sizing = decision.raw_response["profit_risk_sizing"]
+    quote = sizing["size_aware_profitability"]
+    economics = sizing["paper_training_order_economics"]
+    assert not quote["production_eligible"] and sizing["final_notional_usdt"] == 0
+    assert 0 < quote["selected_notional_usdt"] < quote["original_notional_usdt"]
+    expected = quote["selected_notional_usdt"] * quote["expected_net_return_pct"] / 100
+    assert sizing["expected_profit_usdt"] == pytest.approx(expected, abs=1e-8)
+    assert economics["expected_profit_usdt"] == pytest.approx(expected, abs=1e-8)
+    assert economics["passed"] is False
+    assert economics["minimum_expected_profit_usdt"] == 0.04
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("side,sign", [("long", 1), ("short", -1)])
 @pytest.mark.parametrize("move,passes", [(0.15, True), (0.16, False), (0.20, False)])
 async def test_training_repriced_move_budget(side, sign, move, passes):
