@@ -34,6 +34,7 @@ from models.decision import AIDecision as D  # noqa: E402
 from models.trade import OkxPositionHistory as H  # noqa: E402
 from models.trade import Order as O  # noqa: E402
 from services.entry_funnel_diagnostics import classify_entry_funnel_reason  # noqa: E402
+from services.okx_order_fact_sync import is_confirmed_terminal_partial_order  # noqa: E402
 from services.trade_fact_trust import TRUSTED_OKX_ORDER_SYNC_STATUSES  # noqa: E402
 
 SIDES = {"long": "buy", "short": "sell"}
@@ -89,6 +90,10 @@ async def audit(session, start, end):
                 O.decision_id,
                 O.symbol,
                 O.side,
+                O.status,
+                O.okx_state,
+                O.okx_fill_contracts,
+                O.okx_trade_ids,
                 O.okx_sync_status,
                 O.filled_at,
                 D.action,
@@ -98,7 +103,7 @@ async def audit(session, start, end):
             .outerjoin(D, (D.id == O.decision_id) & market[0] & market[1])
             .where(
                 O.execution_mode == "paper",
-                O.status == "filled",
+                O.status.in_(("filled", "partial", "partially_filled")),
                 O.filled_at >= start,
                 O.filled_at < end,
             )
@@ -115,7 +120,10 @@ async def audit(session, start, end):
             or order.symbol != order.decision_symbol
         ):
             excluded["exit_or_unlinked"] += 1
-        elif not key or order.okx_sync_status not in TRUSTED_OKX_ORDER_SYNC_STATUSES:
+        elif not key or not (
+            (order.status == "filled" and order.okx_sync_status in TRUSTED_OKX_ORDER_SYNC_STATUSES)
+            or is_confirmed_terminal_partial_order(order)
+        ):
             excluded["unconfirmed_or_missing_id"] += 1
         elif key in entries:
             excluded["duplicate_id"] += 1

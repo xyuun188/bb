@@ -117,6 +117,99 @@ def close(key, opened, at, net, **kwargs):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("check", ["audit", "training"])
+@pytest.mark.parametrize("partial_status", ["partial", "partially_filled"])
+async def test_terminal_partial_entry_counts_only_with_exchange_evidence(
+    session, monkeypatch, check, partial_status
+):
+    from contextlib import asynccontextmanager
+
+    from db import session as db_session
+    from services import paper_training_settlements as training
+    from services.okx_order_fact_sync import OKX_SYNC_ORDER_DETAIL_CONFIRMED
+
+    class Clock:
+        @staticmethod
+        def now(tz):
+            return END.astimezone(tz)
+
+    @asynccontextmanager
+    async def read_session(**kwargs):
+        yield session
+
+    monkeypatch.setattr(training, "datetime", Clock)
+    monkeypatch.setattr(db_session, "get_read_session_ctx", read_session)
+    snapshot = {
+        "normal_paper_trade": {
+            "selection_reason": "paper_training_entry",
+            "authorized": True,
+            "prediction_horizon_minutes": 30,
+            "quant_evidence_families": ["local_ml"],
+        },
+        "ml_signal": {"model_version": "fixture"},
+    }
+    cases = [
+        {"status": "filled"},
+        {"status": "filled"},
+        {"status": "filled"},
+        {
+            "status": partial_status,
+            "okx_sync_status": (
+                OKX_SYNC_CONFIRMED
+                if partial_status == "partial"
+                else OKX_SYNC_ORDER_DETAIL_CONFIRMED
+            ),
+        },
+        {"okx_state": "partially_filled"},
+        {"okx_trade_ids": None},
+        {"okx_fill_contracts": 0},
+        {"okx_sync_status": "pending"},
+    ]
+    for i, changes in enumerate(cases, 1):
+        key = f"entry-{i}"
+        signal = decision(i, T, raw_llm_response=snapshot)
+        entry = order(i, T + i * SEC, key)
+        entry.status = "partial"
+        entry.okx_state = "canceled"
+        entry.okx_trade_ids = str(i)
+        entry.okx_fill_contracts = 1
+        for field, value in changes.items():
+            setattr(entry, field, value)
+        closed = close(key, T + i * SEC, T + (20 + i) * SEC, -1 if i <= 4 else 10)
+        if i >= 4:
+            signal.symbol = entry.symbol = closed.symbol = "ETH/USDT"
+            closed.inst_id = "ETH-USDT-SWAP"
+        session.add_all([signal, entry, closed])
+    await session.flush()
+    await session.execute(text("PRAGMA query_only=ON"))
+    if check == "audit":
+        report = await audit(session, START, END)
+        assert report["confirmed_entry_orders"] == 4
+        assert [r["linked_decisions"] for r in report["settlements"]] == [
+            [1],
+            [2],
+            [3],
+            [4],
+            [],
+            [],
+            [],
+            [],
+        ]
+    else:
+        profiles = await training.load_paper_training_profiles()
+        (profile,) = profiles["profiles"].values()
+        assert profile == {
+            "sample_count": 4,
+            "symbol_count": 2,
+            "losing_symbols": 2,
+            "net_usdt": -4,
+        }
+        assert training.training_feedback(profiles, version="fixture", side="short", horizon=30)[
+            "blocked"
+        ]
+
+
+@pytest.mark.asyncio
 async def test_cross_restart_orders_and_fee_after_accounting(session):
     session.add_all(
         [

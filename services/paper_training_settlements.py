@@ -231,6 +231,13 @@ def _settled_model_versions(families, versions, local_version, profit_version, t
     return {}
 
 
+def _settlement_utc(value: datetime | None) -> datetime | None:
+    # SQLite returns naive UTC timestamps; PostgreSQL preserves the offset.
+    if value is None:
+        return None
+    return value.astimezone(UTC) if value.tzinfo else value.replace(tzinfo=UTC)
+
+
 async def load_paper_training_profiles():
     from sqlalchemy import func, select
 
@@ -238,6 +245,7 @@ async def load_paper_training_profiles():
     from models.decision import AIDecision as D
     from models.trade import OkxPositionHistory as H
     from models.trade import Order
+    from services.okx_order_fact_sync import is_confirmed_terminal_partial_order
 
     now = datetime.now(UTC)
     async with get_read_session_ctx(
@@ -313,12 +321,17 @@ async def load_paper_training_profiles():
                     contract["single_trade_risk_fraction_cap"],
                     Order.symbol,
                     Order.side,
+                    Order.status,
+                    Order.okx_state,
+                    Order.okx_sync_status,
+                    Order.okx_fill_contracts,
+                    Order.okx_trade_ids,
                 )
                 .join_from(Order, D, D.id == Order.decision_id)
                 .where(
                     Order.execution_mode == "paper",
                     D.is_paper.is_(True),
-                    Order.status == "filled",
+                    Order.status.in_(("filled", "partial", "partially_filled")),
                     Order.exchange_order_id.in_(set(single.values())),
                     contract["selection_reason"].as_string() == "paper_training_entry",
                     contract["authorized"].as_boolean().is_(True),
@@ -327,7 +340,10 @@ async def load_paper_training_profiles():
         ).all()
     by_order = defaultdict(list)
     for entry in entries:
-        by_order[entry[0]].append(entry)
+        if not str(entry.exchange_order_id or "").strip():
+            continue
+        if entry.status == "filled" or is_confirmed_terminal_partial_order(entry):
+            by_order[entry.exchange_order_id].append(entry)
     rows = []
     for h in histories:
         candidates = by_order.get(single.get(h.id), [])
@@ -346,6 +362,7 @@ async def load_paper_training_profiles():
             risk_fraction_cap,
             order_symbol,
             order_side,
+            *_fill_evidence,
         ) = candidates[0]
         if (
             symbol != h.symbol
@@ -377,8 +394,8 @@ async def load_paper_training_profiles():
                     id=h.id,
                     symbol=symbol,
                     side=side,
-                    closed=h.closed,
-                    opened=h.opened,
+                    closed=_settlement_utc(h.closed),
+                    opened=_settlement_utc(h.opened),
                     pnl=h.pnl,
                     horizon=horizon,
                     version=version,
