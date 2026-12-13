@@ -16,6 +16,45 @@ SEC = timedelta(seconds=1)
 END = T + timedelta(hours=1)
 
 
+def test_cli_bootstraps_runtime_before_database_import(monkeypatch):
+    import builtins
+    import runpy
+    import sys
+    from pathlib import Path
+
+    from scripts import runtime_env_bootstrap as boot
+
+    root = Path(__file__).resolve().parents[1]
+    events = []
+    original_import = builtins.__import__
+
+    def observe_import(name, *args, **kwargs):
+        if name == "db.session":
+            events.append(("db", None))
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(
+        boot,
+        "load_runtime_env_files",
+        lambda *, project_root: events.append(("load", project_root)),
+    )
+    monkeypatch.setattr(
+        boot,
+        "drop_privileges_to_runtime_user_if_needed",
+        lambda *, project_root: events.append(("drop", project_root)),
+    )
+    monkeypatch.setattr(sys, "argv", ["audit_paper_window", "--help"])
+    monkeypatch.setattr(builtins, "__import__", observe_import)
+    path = str(root / "scripts" / "audit_paper_window.py")
+    runpy.run_path(path, run_name="audit_library")
+    assert events == [("db", None)]
+    events.clear()
+    with pytest.raises(SystemExit) as exc:
+        runpy.run_path(path, run_name="__main__")
+    assert exc.value.code == 0
+    assert events == [("load", root), ("drop", root), ("db", None)]
+
+
 @pytest_asyncio.fixture
 async def session():
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")

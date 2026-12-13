@@ -14,15 +14,27 @@ import json
 from collections import Counter
 from datetime import UTC, datetime, timedelta
 from math import fsum
+from pathlib import Path
 
 from sqlalchemy import select
 
-from db.session import close_db, get_read_session_ctx
-from models.decision import AIDecision as D
-from models.trade import OkxPositionHistory as H
-from models.trade import Order as O
-from services.entry_funnel_diagnostics import classify_entry_funnel_reason
-from services.trade_fact_trust import TRUSTED_OKX_ORDER_SYNC_STATUSES
+if __name__ == "__main__":
+    # db.session imports settings, so bootstrap before importing application modules.
+    from scripts.runtime_env_bootstrap import (
+        drop_privileges_to_runtime_user_if_needed,
+        load_runtime_env_files,
+    )
+
+    root = Path(__file__).resolve().parents[1]
+    load_runtime_env_files(project_root=root)
+    drop_privileges_to_runtime_user_if_needed(project_root=root)
+
+from db.session import close_db, get_read_session_ctx  # noqa: E402
+from models.decision import AIDecision as D  # noqa: E402
+from models.trade import OkxPositionHistory as H  # noqa: E402
+from models.trade import Order as O  # noqa: E402
+from services.entry_funnel_diagnostics import classify_entry_funnel_reason  # noqa: E402
+from services.trade_fact_trust import TRUSTED_OKX_ORDER_SYNC_STATUSES  # noqa: E402
 
 SIDES = {"long": "buy", "short": "sell"}
 
