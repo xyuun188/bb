@@ -130,6 +130,9 @@ async def audit(session, start, end):
             selection["blocking_reasons_by_side"].label("reasons"),
             *(selection["by_side"][side]["recent_side_loss_guard"].label(side) for side in SIDES),
             raw["market_entry_instrument_recheck"].label("instrument"),
+            raw["policy_blocker"].label("policy_blocker"),
+            raw["opportunity_score"]["execution_final_blocker"].label("execution_final_blocker"),
+            raw["profit_risk_sizing"]["paper_training_review_capacity"].label("capacity"),
             raw["profit_risk_sizing"]["paper_training_order_economics"].label("economics"),
             raw["normal_paper_trade"]["authorized"].label("authorized"),
             raw["decision_state_machine"]["summary"].label("state"),
@@ -181,7 +184,14 @@ async def audit(session, start, end):
                         },
                         "normal_paper_trade": {"authorized": row.authorized},
                         "market_entry_instrument_recheck": row.instrument,
-                        "profit_risk_sizing": {"paper_training_order_economics": row.economics},
+                        "policy_blocker": row.policy_blocker,
+                        "opportunity_score": {
+                            "execution_final_blocker": row.execution_final_blocker
+                        },
+                        "profit_risk_sizing": {
+                            "paper_training_review_capacity": row.capacity,
+                            "paper_training_order_economics": row.economics,
+                        },
                         "decision_state_machine": {"summary": row.state},
                     },
                     action=row.action,

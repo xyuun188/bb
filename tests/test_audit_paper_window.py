@@ -126,6 +126,57 @@ async def test_cross_restart_orders_and_fee_after_accounting(session):
 
 
 @pytest.mark.asyncio
+async def test_training_capacity_and_policy_blockers_match_service(session):
+    from ai_brain.base_model import Action, DecisionOutput
+    from services.entry_capacity import PAPER_TRAINING_SAME_SIDE_LIMIT, EntryCapacityPolicy
+    from services.entry_funnel_diagnostics import classify_entry_funnel_reason
+
+    signal = DecisionOutput(
+        model_name="ensemble_trader",
+        symbol="BTC/USDT",
+        action=Action.SHORT,
+        confidence=0.8,
+        reasoning="capacity check",
+        raw_response={"normal_paper_trade": {"selection_reason": "paper_training_entry"}},
+    )
+    positions = [
+        {"symbol": f"ASSET{i}/USDT", "quantity": 1, "side": "short", "notional_usdt": 100}
+        for i in range(PAPER_TRAINING_SAME_SIDE_LIMIT)
+    ]
+    capacity = EntryCapacityPolicy(str).paper_training_review_capacity(signal, positions)
+    assert capacity["passed"] is False and capacity["total_passed"] is True
+    cases = [
+        ({"profit_risk_sizing": {"paper_training_review_capacity": capacity}}, "shadow_training"),
+        ({"policy_blocker": "paper_training_pending_orders_unavailable"}, "shadow_training"),
+        (
+            {"opportunity_score": {"execution_final_blocker": capacity["block_reason"]}},
+            "shadow_training",
+        ),
+        (
+            {"profit_risk_sizing": {"paper_training_order_economics": {"passed": False}}},
+            "profit_gate_blocked",
+        ),
+        ({}, "no_candidate"),
+    ]
+    for i, (raw, expected) in enumerate(cases, 1):
+        assert (
+            classify_entry_funnel_reason(
+                raw=raw, action="hold", was_executed=False, has_order=False
+            )
+            == expected
+        )
+        session.add(decision(i, T + i * SEC, "hold", raw_llm_response=raw))
+    await session.flush()
+    report = await audit(session, START, END)
+    assert report["projected_outcomes"] == {
+        "shadow_training": 3,
+        "profit_gate_blocked": 1,
+        "no_candidate": 1,
+    }
+    assert report["confirmed_entry_orders"] is None
+
+
+@pytest.mark.asyncio
 async def test_guard_is_not_a_rejected_order_and_is_not_double_counted(session):
     block = "direction_support_recent_side_loss"
     for i in range(301):
