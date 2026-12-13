@@ -20,6 +20,13 @@ def _safe_dict(value: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
+def _profit_factor(bucket: dict[str, Any]) -> float | None:
+    if bucket.get("profit_factor") is not None:
+        return round(_safe_float(bucket["profit_factor"], 0.0), 8)
+    loss = _safe_float(bucket.get("loss"), 0.0)
+    return round(_safe_float(bucket.get("profit"), 0.0) / loss, 8) if loss > 0 else None
+
+
 @dataclass(frozen=True, slots=True)
 class EntryStrategyModeContextPolicy:
     """Expose current state without granting entry, sizing, or direction permission."""
@@ -96,18 +103,15 @@ class EntryStrategyModeContextPolicy:
         for side in ("long", "short"):
             today = _safe_dict(current.get(side))
             history = _safe_dict(multiday.get(side))
-            count = int(_safe_float(today.get("count"), 0.0))
-            history_count = int(_safe_float(history.get("count"), 0.0))
-            pnl = _safe_float(today.get("pnl"), 0.0)
-            history_pnl = _safe_float(history.get("pnl"), 0.0)
+            # The rolling window already includes eligible exits from today.
+            # An explicitly empty policy cohort is different from missing history.
+            cohort = history if "count" in history else today
             result[side] = {
-                "sample_count": count + history_count,
-                "fee_after_pnl_usdt": round(pnl + history_pnl, 8),
+                "sample_count": int(_safe_float(cohort.get("count"), 0.0)),
+                "fee_after_pnl_usdt": round(_safe_float(cohort.get("pnl"), 0.0), 8),
                 "today_avg_pnl_usdt": round(_safe_float(today.get("avg_pnl"), 0.0), 8),
-                "today_profit_factor": round(_safe_float(today.get("profit_factor"), 0.0), 8),
-                "multiday_profit_factor": round(
-                    _safe_float(history.get("profit_factor"), 0.0), 8
-                ),
+                "today_profit_factor": _profit_factor(today),
+                "multiday_profit_factor": _profit_factor(history),
                 "return_lcb_pct": history.get("return_lcb_pct", today.get("return_lcb_pct")),
                 "production_permission": False,
                 "reason": (

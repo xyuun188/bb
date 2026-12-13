@@ -15,7 +15,11 @@ def _utc(value: datetime | None) -> datetime | None:
 
 
 def entry_returns(
-    rows: Iterable[Any], *, window_start: datetime, policy_start: datetime
+    rows: Iterable[Any],
+    *,
+    window_start: datetime,
+    window_end: datetime,
+    policy_start: datetime | None = None,
 ) -> Iterator[tuple[str, str, float, datetime]]:
     """Net trusted in-window paper exits per entry before computing wins or losses.
 
@@ -25,12 +29,16 @@ def entry_returns(
     grouped: dict[tuple[str, str, str, frozenset[str]], list[tuple[float, datetime]]] = {}
     for row in rows:
         closed = _utc(getattr(row, "closed_at", None))
-        if closed is None or closed < window_start or getattr(row, "is_open", False):
+        if (
+            closed is None
+            or not window_start <= closed <= window_end
+            or getattr(row, "is_open", False)
+        ):
             continue
         if not closed_position_trade_fact_trusted(row):
             continue
         opened = _utc(getattr(row, "created_at", None))
-        if opened is not None and opened < policy_start:
+        if policy_start is not None and opened is not None and opened < policy_start:
             continue
         symbol = str(getattr(row, "symbol", "") or "")
         side = "short" if str(getattr(row, "side", "")).lower() == "short" else "long"

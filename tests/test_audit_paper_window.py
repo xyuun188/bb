@@ -1,0 +1,174 @@
+"""Window audit tests use only isolated, in-memory exchange fixtures."""
+
+from datetime import UTC, datetime, timedelta
+
+import pytest
+import pytest_asyncio
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine
+
+from scripts.audit_paper_window import D, H, O, audit
+from services.okx_order_fact_sync import OKX_SYNC_CONFIRMED
+
+START = datetime.fromisoformat("2026-12-13T02:43:37+08:00")
+T = START.astimezone(UTC)
+SEC = timedelta(seconds=1)
+END = T + timedelta(hours=1)
+
+
+@pytest_asyncio.fixture
+async def session():
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+    try:
+        async with engine.begin() as conn:
+            for model in (D, H, O):
+                await conn.run_sync(model.__table__.create)
+        async with AsyncSession(engine) as db:
+            yield db
+    finally:
+        await engine.dispose()
+
+
+def decision(i, at, action="short", **kwargs):
+    return D(
+        id=i,
+        model_name="ensemble_trader",
+        symbol="BTC/USDT",
+        action=action,
+        confidence=0.8,
+        created_at=at,
+        analysis_type="market",
+        **kwargs,
+    )
+
+
+def order(i, at, key, side="sell", sync=OKX_SYNC_CONFIRMED):
+    return O(
+        model_name="ensemble_trader",
+        symbol="BTC/USDT",
+        decision_id=i,
+        execution_mode="paper",
+        side=side,
+        status="filled",
+        exchange_order_id=key,
+        quantity=1,
+        order_type="market",
+        filled_at=at,
+        created_at=at,
+        okx_sync_status=sync,
+    )
+
+
+def close(key, opened, at, net, **kwargs):
+    return H(
+        row_identity=key,
+        mode="paper",
+        inst_id="BTC-USDT-SWAP",
+        symbol="BTC/USDT",
+        side="short",
+        opened_at=opened,
+        updated_at_okx=at,
+        entry_order_ids=[key],
+        pnl=net + 0.2,
+        fee=-0.3,
+        funding_fee=0.1,
+        realized_pnl=net,
+        **kwargs,
+    )
+
+
+@pytest.mark.asyncio
+async def test_cross_restart_orders_and_fee_after_accounting(session):
+    session.add_all(
+        [
+            decision(1, T - SEC),
+            decision(2, T),
+            decision(3, T + SEC),
+            decision(4, END),
+            decision(5, T, is_paper=False),
+            order(1, T, "old-signal"),
+            order(2, T + SEC, "entry"),
+            order(2, T + SEC, "entry"),
+            order(2, T + 2 * SEC, "exit", "buy"),
+            order(3, T + SEC, "not-confirmed", sync=None),
+            order(4, END, "late"),
+            close("prior", T - SEC, T, -3),
+            close("entry", T + SEC, T + 2 * SEC, 1),
+            close("partial", T, T + SEC, -100, close_status="partial"),
+            close("pending", T, T + SEC, -100, sync_status="pending"),
+            close("late", T, END, 50),
+        ]
+    )
+    await session.flush()
+    await session.execute(text("PRAGMA query_only=ON"))
+    data = await audit(session, START, END)
+    assert data["market_actions"] == {"short": 2}
+    assert data["confirmed_entry_orders"] == 2
+    assert data["entries"][0]["prior_decision"] is True
+    assert data["projected_outcomes"] == {
+        "confirmed_entry": 1,
+        "order_without_confirmed_entry_in_window": 1,
+    }
+    assert data["excluded_filled_rows"] == {
+        "duplicate_id": 1,
+        "exit_or_unlinked": 1,
+        "unconfirmed_or_missing_id": 1,
+    }
+    assert data["by_open_time"]["prior"]["net_usdt"] == -3
+    assert data["by_open_time"]["new"]["net_usdt"] == 1
+    assert data["settlements"][1]["linked_decisions"] == [2]
+    totals = data["full_closes"]
+    assert totals["records"] == 2 and totals["net_usdt"] == -2
+    assert totals["signed_fees_usdt"] == -0.6 and totals["signed_funding_usdt"] == 0.2
+    assert totals["other_or_unreconciled_usdt"] == 0
+    assert totals["closed_trade_drawdown_usdt"] == 3
+    assert totals["profit_factor"] == pytest.approx(1 / 3)
+
+
+@pytest.mark.asyncio
+async def test_guard_is_not_a_rejected_order_and_is_not_double_counted(session):
+    block = "direction_support_recent_side_loss"
+    for i in range(301):
+        guard = {"side_blocked": i > 0, "side_sample_count": 30, "side_fee_after_pnl_usdt": -10}
+        selection = {
+            "by_side": {"short": {"recent_side_loss_guard": guard}},
+            "blocking_reasons_by_side": {"short": [block, "other"] if not i else [block, block]},
+        }
+        session.add(
+            decision(
+                i + 1, T + i * SEC, "hold", raw_llm_response={"paper_trade_selection": selection}
+            )
+        )
+    await session.flush()
+    report = await audit(session, START, END)
+    assert report["market_actions"] == {"hold": 301}
+    assert sum(report["projected_outcomes"].values()) == 301
+    assert report["first_observed_side_pause"]["short"] == {
+        "utc": T + SEC,
+        "samples": 30,
+        "net_usdt": -10,
+    }
+    assert report["direction_diagnostics_nonexclusive"]["short"] == {
+        "guard_observed": 301,
+        "whole_side_paused": 300,
+        "loss_guard_listed": 301,
+        "loss_guard_only": 300,
+    }
+    assert report["confirmed_entry_orders"] is None
+
+
+@pytest.mark.asyncio
+async def test_no_rows_is_not_zero_pnl(session):
+    data = await audit(session, START, END)
+    assert data["evidence"] == "no_window_evidence"
+    assert data["full_closes"]["net_usdt"] is None
+    assert data["confirmed_entry_orders"] is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "start,end", [(T, T), (T, T + timedelta(days=3)), (T.replace(tzinfo=None), END)]
+)
+async def test_invalid_windows_are_rejected_before_read(start, end):
+    with pytest.raises(ValueError):
+        await audit(None, start, end)

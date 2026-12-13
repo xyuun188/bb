@@ -29,6 +29,54 @@ def leg(entry, pnl, minutes=1, **overrides):
     return SimpleNamespace(**{**data, **overrides})
 
 
+def test_daily_feedback_nets_only_today_legs_even_for_older_entries():
+    service = DailySidePerformanceService(clock=lambda: NOW)
+    midnight = NOW.replace(hour=16, minute=0, second=0) - timedelta(days=1)
+    opened = NOW - timedelta(days=5)
+    rows = [
+        leg(1, -50, 1500, created_at=opened, closed_at=midnight - timedelta(microseconds=1)),
+        leg(1, 1, 3, created_at=opened, closed_at=midnight),
+        leg(1, 1, 2, created_at=opened),
+        leg(1, -3, 1, created_at=opened),
+        leg(1, 200, is_open=True),
+        leg(1, 100, settlement_status="settlement_unresolved"),
+    ]
+    today = service.build(reversed(rows))["short"]
+    assert today == service.build([leg(1, -1)])["short"]
+    assert today["count"] == today["losses"] == 1
+    assert today["win_rate"] == 0 and today["pnl"] == -1
+    assert service.build_window(rows)["short"]["count"] == 0
+
+
+def test_replay_excludes_later_closes_before_grouping_and_guard_threshold():
+    rows = [leg(i, -1, 0) for i in range(29)] + [leg(29, -1, -1), leg(0, 10, -2)]
+    svc = DailySidePerformanceService(clock=lambda: NOW)
+    window = svc.build_window(rows)
+    profiles = SymbolSidePerformanceService(clock=lambda: NOW).build_profiles(rows)
+    for sample in [svc.build(rows)["short"], window["short"], profiles["OP/USDT|short"]]:
+        assert sample["count"] == 29
+        assert sample["pnl"] == -29
+    later = DailySidePerformanceService(clock=lambda: NOW + timedelta(minutes=1))
+    assert later.build_window(rows)["short"]["count"] == 30
+    assert later.build_window(rows)["short"]["pnl"] == -30
+
+
+def test_strategy_side_quality_does_not_add_today_to_overlapping_history():
+    from services.entry_strategy_mode import EntryStrategyModeContextPolicy
+
+    svc = DailySidePerformanceService(clock=lambda: NOW)
+    rows = [leg(1, 1), leg(2, -3), leg(3, 2, 1500)]
+    today, history = svc.build(rows), svc.build_window(rows)
+    quality = EntryStrategyModeContextPolicy._side_quality
+    result = quality(today, history)["short"]
+    assert result["sample_count"] == 3 and result["fee_after_pnl_usdt"] == 0
+    assert result["today_profit_factor"] == pytest.approx(1 / 3)
+    assert result["multiday_profit_factor"] == 1
+    assert result["production_permission"] is False
+    assert quality(today)["short"]["fee_after_pnl_usdt"] == -2
+    assert quality(today, svc.build_window([]))["short"]["sample_count"] == 0
+
+
 def test_split_exits_do_not_trigger_whole_side_pause_early():
     rows = [leg(i, -1) for i in range(22)] + [leg(i % 22, 0.1, i + 2) for i in range(28)]
     service = DailySidePerformanceService(clock=lambda: NOW)

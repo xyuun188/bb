@@ -182,6 +182,20 @@ def solve_size_aware_positive_expected_net(
             quantized = executable_minimum
         return min(quantized, maximum)
 
+    def economics(candidate_notional: float, expected: float) -> tuple[float, float, bool]:
+        expected_profit = candidate_notional * expected / 100.0
+        minimum_profit = max(
+            economics_minimum_profit,
+            candidate_notional * economics_stress_fraction * economics_profit_to_stress,
+        )
+        economics_passed = not economics_enabled or (
+            isfinite(expected_profit)
+            and isfinite(minimum_profit)
+            and (economics_profit_to_stress <= 0.0 or economics_stress_fraction > 0.0)
+            and expected_profit + 1e-8 >= minimum_profit
+        )
+        return expected_profit, minimum_profit, economics_passed
+
     def evaluate(notional: float) -> dict[str, Any] | None:
         candidate_notional = _quantize(notional)
         snapshot = dict(feature_snapshot)
@@ -206,16 +220,8 @@ def solve_size_aware_positive_expected_net(
             execution_cost.get("slippage_pct"),
             execution_slippage_floor_pct,
         )
-        expected_profit = candidate_notional * (original_expected - cost_delta) / 100.0
-        minimum_profit = max(
-            economics_minimum_profit,
-            candidate_notional * economics_stress_fraction * economics_profit_to_stress,
-        )
-        economics_passed = not economics_enabled or (
-            isfinite(expected_profit)
-            and isfinite(minimum_profit)
-            and (economics_profit_to_stress <= 0.0 or economics_stress_fraction > 0.0)
-            and expected_profit + 1e-8 >= minimum_profit
+        expected_profit, minimum_profit, economics_passed = economics(
+            candidate_notional, original_expected - cost_delta
         )
         return {
             "notional": candidate_notional,
@@ -241,16 +247,19 @@ def solve_size_aware_positive_expected_net(
             and isfinite(original_lcb)
             and (not require_positive_lcb or original_lcb > 0.0)
         ):
+            profit, minimum_profit, passed = economics(maximum, original_expected)
             result.update(
-                {
-                    "production_eligible": True,
-                    "reason": "positive_pre_sizing_cost_at_full_risk_size",
-                    "selected_notional_usdt": maximum,
-                    "expected_net_return_pct": original_expected,
-                    "return_lcb_pct": original_lcb,
-                    "execution_cost": dict(execution_cost),
-                    "iterations": 0,
-                }
+                production_eligible=passed,
+                reason=(
+                    "positive_pre_sizing_cost_at_full_risk_size"
+                    if passed
+                    else "no_training_size_meets_minimum_expected_profit"
+                ),
+                selected_notional_usdt=maximum,
+                expected_net_profit_usdt=profit,
+                minimum_expected_profit_usdt=minimum_profit,
+                training_economics_passed=passed,
+                reduced=maximum + 1e-9 < result["original_notional_usdt"],
             )
             return result
         result["reason"] = "full_risk_size_cost_incomplete"
@@ -318,6 +327,29 @@ def solve_size_aware_positive_expected_net(
                     lower_step = middle_step
                 else:
                     upper_step = middle_step
+
+    # A training slippage floor adds a profit breakpoint inside a book level.
+    # Bracket it with already priced sizes, then test both adjacent contract
+    # steps. Never interpolate an executable price or exceed the risk ceiling.
+    slippage_floor = _safe_float(execution_slippage_floor_pct, 0.0)
+    if economics_enabled and step > 0.0 and slippage_floor > 0.0:
+        lower_step = 0
+        upper_step = round(maximum / step)
+        for candidate in evaluated:
+            units = round(candidate["notional"] / step)
+            if candidate["cost"]["slippage_pct"] <= slippage_floor:
+                lower_step = max(lower_step, units)
+            else:
+                upper_step = min(upper_step, units)
+        while lower_step and upper_step - lower_step > 1:
+            middle_step = (lower_step + upper_step) // 2
+            candidate = evaluate(middle_step * step)
+            if candidate is not None:
+                evaluated.append(candidate)
+            if candidate is not None and candidate["cost"]["slippage_pct"] <= slippage_floor:
+                lower_step = middle_step
+            else:
+                upper_step = middle_step
 
     if not evaluated:
         result["reason"] = "round_trip_size_cost_incomplete"

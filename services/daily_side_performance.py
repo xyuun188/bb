@@ -17,7 +17,6 @@ from core.safe_output import safe_error_text
 from db.repositories.trade_repo import TradeRepository
 from db.session import get_session_ctx
 from services.entry_performance_samples import entry_returns
-from services.trade_fact_trust import closed_position_trade_fact_trusted
 
 SessionFactory = Callable[[], Any]
 TradeRepositoryFactory = Callable[[Any], TradeRepository]
@@ -45,14 +44,6 @@ def _normalize_local_now(value: datetime) -> datetime:
     if value.tzinfo is None:
         return value.replace(tzinfo=timezone(timedelta(hours=8)))
     return value.astimezone(timezone(timedelta(hours=8)))
-
-
-def _aware_utc(value: datetime | None) -> datetime | None:
-    if value is None:
-        return None
-    if value.tzinfo is None:
-        return value.replace(tzinfo=UTC)
-    return value.astimezone(UTC)
 
 
 class DailySidePerformanceService:
@@ -103,23 +94,9 @@ class DailySidePerformanceService:
 
         now_local = _normalize_local_now(self._clock())
         window_start_utc = (now_local - timedelta(days=max(lookback_days, 0.0))).astimezone(UTC)
-        result: dict[str, dict[str, float]] = {
-            "long": _empty_side_bucket(),
-            "short": _empty_side_bucket(),
-        }
-        for _, side, pnl, _closed in entry_returns(
-            rows, window_start=window_start_utc, policy_start=EXIT_POLICY_EPOCH_START
-        ):
-            bucket = result[side]
-            bucket["count"] += 1
-            bucket["pnl"] += pnl
-            if pnl >= 0:
-                bucket["wins"] += 1
-                bucket["profit"] += pnl
-            else:
-                bucket["losses"] += 1
-                bucket["loss"] += abs(pnl)
-        self._finalize(result)
+        result = self._aggregate(
+            rows, window_start_utc, now_local.astimezone(UTC), EXIT_POLICY_EPOCH_START
+        )
         for bucket in result.values():
             bucket["lookback_days"] = round(float(lookback_days), 4)
         return result
@@ -150,18 +127,20 @@ class DailySidePerformanceService:
 
         now_local = _normalize_local_now(self._clock())
         start_utc = now_local.replace(hour=0, minute=0, second=0, microsecond=0).astimezone(UTC)
-        result: dict[str, dict[str, float]] = {
-            "long": _empty_side_bucket(),
-            "short": _empty_side_bucket(),
-        }
-        for pos in rows:
-            closed_at = _aware_utc(getattr(pos, "closed_at", None))
-            if closed_at is None or closed_at < start_utc:
-                continue
-            if not closed_position_trade_fact_trusted(pos):
-                continue
-            side = "short" if str(getattr(pos, "side", "") or "").lower() == "short" else "long"
-            pnl = float(getattr(pos, "realized_pnl", 0.0) or 0.0)
+        # Today's realized PnL includes exits from positions opened under older policies.
+        return self._aggregate(rows, start_utc, now_local.astimezone(UTC))
+
+    def _aggregate(
+        self,
+        rows: Iterable[Any],
+        start: datetime,
+        end: datetime,
+        policy_start: datetime | None = None,
+    ) -> dict[str, dict[str, float]]:
+        result = {"long": _empty_side_bucket(), "short": _empty_side_bucket()}
+        for _, side, pnl, _ in entry_returns(
+            rows, window_start=start, window_end=end, policy_start=policy_start
+        ):
             bucket = result[side]
             bucket["count"] += 1
             bucket["pnl"] += pnl

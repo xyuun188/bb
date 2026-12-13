@@ -99,7 +99,10 @@ class SymbolSidePerformanceService:
         profiles: dict[str, dict[str, Any]] = {}
 
         for raw_symbol, side, pnl, closed_at in entry_returns(
-            rows, window_start=window_start, policy_start=EXIT_POLICY_EPOCH_START
+            rows,
+            window_start=window_start,
+            window_end=now_utc,
+            policy_start=EXIT_POLICY_EPOCH_START,
         ):
             symbol = self._normalize_symbol(raw_symbol) or raw_symbol
             if not symbol:

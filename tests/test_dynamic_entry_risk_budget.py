@@ -635,6 +635,127 @@ def _size_aware_book_snapshot(notional: float) -> dict:
     }
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("side", ["long", "short"])
+@pytest.mark.parametrize("gross, eligible", [(0.32, False), (0.34, True)])
+async def test_slippage_breakpoint_through_paper_pre_submit(side, gross, eligible):
+    decision = _decision()
+    decision.action = Action.LONG if side == "long" else Action.SHORT
+    book = _size_aware_book_snapshot(500.0)
+    book.update(contract_value_base=0.1, planned_order_side=side)
+    if side == "short":
+        book.update(orderbook_bids=[[99.99, 5.0], [99.60, 100.0]], orderbook_asks=[[100.01, 100.0]])
+    decision.feature_snapshot.update(book)
+    raw = decision.raw_response
+    facts = raw["exchange_risk_facts"]
+    facts["account_equity_usdt"] = 3769.91
+    facts["contract_specs"]["BTC-USDT-SWAP"].update(ctVal="0.1", minSz="1", lotSz="1")
+    normal = _use_bounded_training_entry(decision, raw_return_pct=gross)
+    normal["side"] = side
+    normal["contract_fingerprint"] = normal_paper_fingerprint(_contract_fingerprint_payload(normal))
+    opp = raw["opportunity_score"]
+    cost = execution_cost_estimate(decision.feature_snapshot).to_dict()
+    net = gross - execution_cost_with_slippage_floor(cost["total_pct"], cost["slippage_pct"], 0.2)
+    opp.update(execution_cost=cost, expected_net_return_pct=net, return_lcb_pct=-0.5)
+    opp["return_distribution_contract"].update(
+        raw_expected_return_pct=net,
+        objective_expected_return_pct=-0.5,
+        transformations={
+            "live_execution_cost_pct": cost["total_pct"],
+            "live_slippage_pct": cost["slippage_pct"],
+            "authoritative_slippage_cost_basis": "expected",
+            "authoritative_slippage_expected_pct": 0.2,
+        },
+    )
+    raw.update(
+        pre_order_execution_facts={"production_eligible": True, "input_fingerprint": "fixture"},
+        execution_cost_sizing_pass={"order_size_complete": True},
+    )
+    await EntryProfitRiskSizingPolicy(allocated_order_balance=_balance).apply(decision, "paper", [])
+    sizing = decision.raw_response["profit_risk_sizing"]
+    assert sizing["production_eligible"] is eligible
+    if not eligible:
+        assert sizing["final_notional_usdt"] == 0
+        assert "no_training_size_meets_minimum_expected_profit" in sizing["reason"]
+        assert not _return_entry_contract_result(decision, "paper").passed
+        return
+    assert sizing["final_notional_usdt"] == pytest.approx(90)
+    assert RiskEngine().assess(decision, [], 1000.0).approved
+    result = reconcile_profit_risk_sizing(
+        decision,
+        final_notional_usdt=sizing["final_notional_usdt"],
+        final_leverage=decision.suggested_leverage,
+        source="okx_pre_submit_order_shape",
+    )
+    assert result["eligible"]
+    assert result["sizing"]["expected_profit_usdt"] == pytest.approx(0.054)
+    assert result["sizing"]["planned_stressed_loss_usdt"] <= sizing["risk_budget_usdt"]
+    assert _return_entry_contract_result(decision, "paper").passed
+    assert not _return_entry_contract_result(decision, "live").passed
+
+
+@pytest.mark.parametrize("side", ["long", "short"])
+def test_training_size_checks_contract_steps_at_slippage_floor(side: str) -> None:
+    snapshot = _size_aware_book_snapshot(500.0)
+    snapshot.update(contract_value_base=0.1, planned_order_side=side)
+    if side == "short":
+        snapshot.update(
+            orderbook_bids=[[99.99, 5.0], [99.60, 100.0]],
+            orderbook_asks=[[100.01, 100.0]],
+        )
+    floor = 0.2
+    gross = 0.34
+
+    def net(size: int) -> float:
+        cost = execution_cost_estimate(dict(snapshot, planned_order_notional_usdt=size))
+        assert cost.order_size_complete
+        return gross - execution_cost_with_slippage_floor(cost.total_pct, cost.slippage_pct, floor)
+
+    best_profit, best_size = max((n * net(n) / 100, n) for n in range(10, 501, 10))
+    assert best_size == 90 and best_profit == pytest.approx(0.054)
+    solved = solve_size_aware_positive_expected_net(
+        feature_snapshot=snapshot,
+        side=side,
+        maximum_notional_usdt=500,
+        minimum_notional_usdt=10,
+        contract_step_notional_usdt=10,
+        expected_net_return_pct=net(500),
+        return_lcb_pct=-0.5,
+        execution_cost=execution_cost_estimate(snapshot).to_dict(),
+        require_positive_lcb=False,
+        execution_slippage_floor_pct=floor,
+        stressed_loss_fraction=0.02,
+        minimum_expected_profit_usdt=0.04,
+    )
+    assert solved["production_eligible"] is True
+    assert solved["selected_notional_usdt"] == best_size
+    assert solved["expected_net_profit_usdt"] == pytest.approx(best_profit)
+    assert solved["iterations"] < 50
+
+
+@pytest.mark.parametrize("expected,eligible", [(0.01, False), (0.04, True), (0.05, True)])
+def test_training_pre_sizing_quote_respects_fee_after_floor(expected, eligible) -> None:
+    solved = solve_size_aware_positive_expected_net(
+        feature_snapshot={},
+        side="short",
+        maximum_notional_usdt=100.99,
+        minimum_notional_usdt=1,
+        contract_step_notional_usdt=1,
+        expected_net_return_pct=expected,
+        return_lcb_pct=-0.1,
+        execution_cost={"production_eligible": True, "total_pct": 0.14},
+        require_positive_lcb=False,
+        stressed_loss_fraction=0.02,
+        minimum_expected_profit_usdt=0.04,
+    )
+    assert solved["production_eligible"] is eligible
+    assert solved["training_economics_passed"] is eligible
+    assert solved["expected_net_profit_usdt"] == pytest.approx(expected)
+    assert solved["selected_notional_usdt"] == 100
+    if not eligible:
+        assert solved["reason"] == "no_training_size_meets_minimum_expected_profit"
+
+
 def test_size_aware_profit_solver_maximizes_profit_instead_of_breakeven_size() -> None:
     snapshot = _size_aware_book_snapshot(5_000.0)
     original_cost = execution_cost_estimate(snapshot).to_dict()
