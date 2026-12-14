@@ -3,7 +3,7 @@ from __future__ import annotations
 from contextlib import nullcontext
 from datetime import datetime
 
-from sqlalchemy import func, select, text
+from sqlalchemy import and_, func, literal, or_, select, text
 from sqlalchemy.exc import IntegrityError
 
 from core.symbols import trading_symbol_variants
@@ -344,6 +344,67 @@ class TradeRepository(BaseRepository):
         )
         result = await self.session.execute(stmt.order_by(Position.created_at.asc()))
         return list(result.scalars().all())
+
+    async def paper_guard_settlements(self, *, model_name: str, limit: int):
+        """Attribute reconciled OKX exits without changing the stored position owner."""
+        verified_entry = (
+            select(Order.id)
+            .join(AIDecision, AIDecision.id == Order.decision_id)
+            .where(
+                Order.execution_mode == "paper",
+                Order.exchange_order_id == Position.entry_exchange_order_id,
+                Order.model_name == model_name,
+                Order.symbol == Position.symbol,
+                Order.status == "filled",
+                Order.okx_state == "filled",
+                Order.okx_fill_contracts > 0,
+                AIDecision.is_paper.is_(True),
+                AIDecision.was_executed.is_(True),
+                AIDecision.model_name == model_name,
+                AIDecision.symbol == Position.symbol,
+                AIDecision.action == Position.side,
+                or_(
+                    and_(Position.side == "long", Order.side == "buy"),
+                    and_(Position.side == "short", Order.side == "sell"),
+                ),
+            )
+            .exists()
+        )
+        synced = and_(
+            Position.model_name == "okx_authoritative_sync",
+            Position.settlement_status == "reconciled",
+            func.trim(Position.entry_exchange_order_id) != "",
+            verified_entry,
+        )
+        # A projected row keeps the ORM identity map and ordinary queries intact.
+        stmt = (
+            select(
+                literal(model_name).label("model_name"),
+                Position.id,
+                Position.execution_mode,
+                Position.symbol,
+                Position.side,
+                Position.is_open,
+                Position.created_at,
+                Position.closed_at,
+                Position.entry_exchange_order_id,
+                Position.close_exchange_order_id,
+                Position.settlement_status,
+                Position.settlement_source,
+                Position.settlement_raw,
+                Position.realized_pnl,
+                Position.quantity,
+                Position.entry_price,
+            )
+            .where(
+                Position.execution_mode == "paper",
+                Position.is_open.is_(False),
+                or_(Position.model_name == model_name, synced),
+            )
+            .order_by(Position.closed_at.desc().nullslast(), Position.created_at.desc())
+            .limit(limit)
+        )
+        return (await self.session.execute(stmt)).all()
 
     async def get_position_records(
         self,

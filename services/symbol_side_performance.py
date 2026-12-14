@@ -13,7 +13,7 @@ from config.settings import ENSEMBLE_TRADER_NAME
 from core.safe_output import safe_error_text
 from db.repositories.trade_repo import TradeRepository
 from db.session import get_session_ctx
-from services.entry_performance_samples import entry_returns
+from services.entry_performance_samples import entry_returns, guard_settlements
 
 SessionFactory = Callable[[], Any]
 TradeRepositoryFactory = Callable[[Any], TradeRepository]
@@ -78,10 +78,10 @@ class SymbolSidePerformanceService:
         selected_mode = "live" if mode == "live" else "paper"
         try:
             async with self._session_factory() as session:
-                rows = await self._trade_repository_factory(session).get_position_records(
+                rows = await guard_settlements(
+                    self._trade_repository_factory(session),
                     execution_mode=selected_mode,
                     model_name=self._model_name,
-                    is_open=False,
                     limit=self._lookback_limit,
                 )
         except Exception as exc:
