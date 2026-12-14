@@ -47,6 +47,14 @@ def entry_instrument_unavailable_cache_ttl(facts: Mapping[str, Any] | None) -> f
     blockers = set(compatibility.get("blockers") or ())
     if not blockers:
         return None
+    # A contract face value is a specification, not a transient price drift.
+    # Keep the paper slot free until the next hourly capability recheck.
+    if (
+        payload.get("mode") == "paper"
+        and payload.get("available") is False
+        and blockers == {"ctVal_mismatch"}
+    ):
+        return 60 * 60
     if "environment_price_drift_exceeded" in blockers and blockers <= {
         "environment_price_drift_exceeded",
         "environment_executable_quote_drift_exceeded",

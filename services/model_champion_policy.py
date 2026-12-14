@@ -71,9 +71,9 @@ def _comparison_entry_evidence(
     return _dict(report.get("portfolio")) if len(sides) == 2 else side_reports[sides[0]]
 
 
-def _confirmed_no_entries(evaluation: dict[str, Any]) -> bool:
+def _confirmed_no_entries(evaluation: dict[str, Any], role: str) -> bool:
     side_evidence = (
-        _comparison_entry_evidence(evaluation, "champion", sides)
+        _comparison_entry_evidence(evaluation, role, sides)
         for sides in (("long", "short"), ("long",), ("short",))
     )
     return all(
@@ -264,8 +264,11 @@ def compare_candidate_to_champion(
     }
     if (
         candidate_stage == champion_stage == "canary"
-        and all(value is not None for value in candidate_aggregate.values())
-        and _confirmed_no_entries(evaluation)
+        and _confirmed_no_entries(evaluation, "champion")
+        and (
+            all(value is not None for value in candidate_aggregate.values())
+            or _confirmed_no_entries(evaluation, "candidate")
+        )
     ):
         if entry_counts["candidate"] < _MIN_ENTRY_COMPARISON_COUNT:
             return {

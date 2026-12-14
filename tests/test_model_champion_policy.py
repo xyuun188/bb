@@ -577,7 +577,7 @@ def test_comparison_uses_pooled_entry_outcomes_with_empty_direction(empty: bool)
          "paper_canary_beats_inactive_champion"),
         ("canary", [-0.1, 0.2], False, "paired_entry_evidence_insufficient"),
         ("canary", [-0.8, 0.2], False, "paired_entry_evidence_insufficient"),
-        ("canary", [], False, "comparison_incomplete"),
+        ("canary", [], False, "paired_entry_evidence_insufficient"),
         ("active", [-0.01, 0.9, 1.0, 1.1, 1.0], False, "comparison_incomplete"),
     ],
 )

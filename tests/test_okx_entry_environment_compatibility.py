@@ -227,3 +227,25 @@ def test_missing_execution_fact_fails_closed() -> None:
 def test_negative_capability_cache_uses_one_retry_policy(facts, definitive, ttl) -> None:
     assert entry_instrument_definitively_unavailable(facts) is definitive
     assert entry_instrument_unavailable_cache_ttl(facts) == ttl
+
+
+@pytest.mark.parametrize(
+    ("mode", "available", "blockers", "expected"),
+    [
+        ("paper", False, ["ctVal_mismatch"], 3600),
+        ("live", False, ["ctVal_mismatch"], 60),
+        ("paper", None, ["ctVal_mismatch"], 60),
+        ("paper", False, ["ctVal_mismatch", "execution_instrument_missing"], 60),
+    ],
+)
+def test_only_confirmed_paper_face_value_mismatch_defers_reanalysis(
+    mode, available, blockers, expected,
+) -> None:
+    facts = {
+        "mode": mode,
+        "available": available,
+        "reason": "okx_entry_live_execution_environment_incompatible",
+        "environment_compatibility": {"blockers": blockers},
+    }
+    assert entry_instrument_definitively_unavailable(facts) is False
+    assert entry_instrument_unavailable_cache_ttl(facts) == expected
