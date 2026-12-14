@@ -111,7 +111,7 @@ from services.entry_market_regime import EntryMarketRegimeContextPolicy, EntryMa
 from services.entry_opportunity_gate import EntryOpportunityGatePolicy
 from services.entry_opportunity_scoring import EntryOpportunityScoringPolicy
 from services.entry_position_exposure import EntryPositionExposurePolicy
-from services.entry_price_guard import EntryPriceGuardPolicy
+from services.entry_price_guard import EntryPriceGuardPolicy, entry_environment_reason
 from services.entry_priority import EntryExecutionPriorityPolicy
 from services.entry_profit_risk_sizing import (
     EntryProfitRiskSizingPolicy,
@@ -10863,6 +10863,7 @@ class TradingService(ModelTrainingCoordinatorMixin):
                     elif recheck_reason == "okx_entry_instrument_recheck_timeout":
                         market_analysis_reason = "OKX 模拟合约复核超时，本次未提交订单。"
                     else:
+                        recheck_reason = entry_environment_reason(recheck_reason, blockers)
                         market_analysis_reason = (
                             f"OKX 模拟合约复核未通过（{recheck_reason}），本次未提交订单。"
                         )

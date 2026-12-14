@@ -639,13 +639,20 @@ def _size_aware_book_snapshot(notional: float) -> dict:
     }
 
 
-async def _sized_training_book(side, gross, *, equity=3769.91, floor=0.2, funding=0.0):
+async def _sized_training_book(side, gross, *, equity=3769.91, floor=0.2, funding=0.0, low_price=False):
     decision = _decision()
     decision.action = Action.LONG if side == "long" else Action.SHORT
     book = _size_aware_book_snapshot(500.0)
     book.update(contract_value_base=0.1, planned_order_side=side)
     if side == "short":
         book.update(orderbook_bids=[[99.99, 5.0], [99.60, 100.0]], orderbook_asks=[[100.01, 100.0]])
+    if low_price:
+        book.update(
+            bid=0.0276,
+            ask=0.0278,
+            orderbook_bids=[[0.0276, 1_000_000]],
+            orderbook_asks=[[0.0278, 1_000_000]],
+        )
     decision.feature_snapshot.update(book)
     raw = decision.raw_response
     facts = raw["exchange_risk_facts"]
@@ -730,6 +737,36 @@ async def test_training_repriced_move_budget(side, sign, move, passes):
     assert guard["worst_remaining_expected_net_return_pct"] * 40 / 100 == pytest.approx(0.04)
     decision.raw_response["pre_execution_price_check"]["latest_price"] = latest
     assert (paper_entry_price_budget_reason(decision, "paper") is None) is passes
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("side", ["long", "short"])
+@pytest.mark.parametrize("changed_fee", [False, True])
+async def test_training_replays_exact_quote_notional(side, changed_fee):
+    decision = await _sized_training_book(side, 2.0, equity=30000, low_price=True)
+    first = reconcile_profit_risk_sizing(
+        decision,
+        final_notional_usdt=45.982000000000006,
+        final_leverage=decision.suggested_leverage,
+        source="okx_pre_submit_protection_risk",
+    )
+    assert first["eligible"]
+    assert first["sizing"]["execution_cost"]["order_notional_usdt"] == 45.982
+    if changed_fee:
+        decision.feature_snapshot["taker_fee_rate"] = 0.001
+    final = reconcile_profit_risk_sizing(
+        decision,
+        final_notional_usdt=45.87,
+        final_leverage=decision.suggested_leverage,
+        source="okx_pre_submit_order_shape",
+    )
+    if changed_fee:
+        assert not final["eligible"]
+        assert "paper_training_execution_quote_mismatch" in final["reasons"]
+    else:
+        assert final["eligible"], final["reasons"]
+        assert final["sizing"]["execution_cost"]["order_notional_usdt"] == 45.87
+        assert final["sizing"]["expected_profit_usdt"] >= 0.04
 
 
 @pytest.mark.asyncio

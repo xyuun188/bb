@@ -107,6 +107,44 @@ async def test_live_rules_canary_does_not_require_model_return_budget() -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "blockers, expected",
+    [
+        (
+            ["environment_price_drift_exceeded", "unexpected payload"],
+            "environment_price_drift_exceeded",
+        ),
+        (["ctVal_mismatch", None, {}], "ctVal_mismatch"),
+        ("environment_price_missing", ""),
+        (None, ""),
+    ],
+)
+async def test_incompatible_environment_reports_only_known_blockers(blockers, expected):
+    async def execution_facts(_mode, _decision):
+        return {
+            "production_eligible": False,
+            "reason": "okx_entry_live_execution_environment_incompatible",
+            "environment_compatibility": {"blockers": blockers, "error": "unexpected payload"},
+        }
+
+    async def no_refresh(_symbol):
+        raise AssertionError("incompatible execution environment must fail closed")
+
+    policy = EntryPriceGuardPolicy(
+        fresh_feature_provider=no_refresh,
+        market_data_quality_reason_provider=lambda *_args, **_kwargs: None,
+        decision_age_seconds_provider=lambda _decision: 12.0,
+        pre_order_execution_facts_provider=execution_facts,
+    )
+    reason = await policy.guard_reason(_decision(), "paper")
+    base = (
+        "Authoritative pre-order execution facts are incomplete; entry fails closed: "
+        "okx_entry_live_execution_environment_incompatible"
+    )
+    assert reason == (f"{base}: {expected}" if expected else base)
+
+
+@pytest.mark.asyncio
 async def test_dirty_analysis_fact_is_replaced_by_authoritative_execution_snapshot() -> None:
     async def fresh_feature(_symbol: str) -> Any:
         raise AssertionError("authoritative execution facts must avoid a duplicate feature refresh")

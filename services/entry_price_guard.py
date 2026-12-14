@@ -15,6 +15,37 @@ from core.symbols import okx_inst_id_from_symbol
 from services.normal_paper_trade import PAPER_TRAINING_BOUNDED_MIN_EXPECTED_PROFIT_USDT
 from services.production_trade_gate import validate_production_trade_gate
 
+_ENVIRONMENT_BLOCKERS = frozenset(
+    {
+        "live_instrument_missing",
+        "execution_instrument_missing",
+        "instId_mismatch",
+        "ctValCcy_mismatch",
+        "settleCcy_mismatch",
+        "ctType_mismatch",
+        "ctVal_mismatch",
+        "ctMult_mismatch",
+        "ctVal_missing_or_invalid",
+        "execution_lotSz_missing_or_invalid",
+        "execution_minSz_missing_or_invalid",
+        "execution_tickSz_missing_or_invalid",
+        "environment_price_missing",
+        "environment_price_drift_exceeded",
+        "execution_ticker_quote_incomplete",
+        "environment_executable_quote_drift_exceeded",
+    }
+)
+
+
+def entry_environment_reason(reason: str, blockers: Any) -> str:
+    """Include only known OKX incompatibility codes, never raw error payloads."""
+    if reason != "okx_entry_live_execution_environment_incompatible" or not isinstance(blockers, list):
+        return reason
+    codes = dict.fromkeys(
+        code for code in blockers if isinstance(code, str) and code in _ENVIRONMENT_BLOCKERS
+    )
+    return f"{reason}: {', '.join(codes)}" if codes else reason
+
 
 def _safe_dict(value: Any) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
@@ -315,9 +346,12 @@ class EntryPriceGuardPolicy:
                     )
                 if "okx_pre_order_account_order_capacity_unavailable" in reasons:
                     return "OKX 账户方向可开额度暂时无法核验，未提交订单，等待额度查询恢复。"
+                reason = execution_facts.get("reason") or "unknown"
+                report = _safe_dict(execution_facts.get("environment_compatibility"))
+                reason = entry_environment_reason(reason, report.get("blockers"))
                 return (
                     "Authoritative pre-order execution facts are incomplete; entry fails closed: "
-                    f"{execution_facts.get('reason') or 'unknown'}"
+                    f"{reason}"
                 )
             execution_snapshot = _safe_dict(execution_facts.get("feature_snapshot"))
             if not execution_snapshot:

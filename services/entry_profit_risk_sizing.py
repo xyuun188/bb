@@ -1111,7 +1111,12 @@ def reconcile_profit_risk_sizing(
             snapshot = dict(
                 _safe_dict(decision.feature_snapshot), planned_order_side=_side(decision)
             )
-            snapshot["planned_order_notional_usdt"] = quoted_size
+            # The cost report rounds notional to 8 decimals, but each leg's
+            # VWAP was computed from the exact amount retained in the snapshot.
+            original_size = _safe_float(snapshot.get("planned_order_notional_usdt"), 0.0)
+            snapshot["planned_order_notional_usdt"] = (
+                original_size if round(original_size, 8) == quoted_size else quoted_size
+            )
             reference = execution_cost_estimate(snapshot).to_dict()
             # The estimator stamps each invocation, not the market observation.
             # Compare every other field, including the native book fingerprint.
