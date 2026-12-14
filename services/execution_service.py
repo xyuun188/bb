@@ -1549,12 +1549,23 @@ class ExecutionService:
                     and result_raw.get("execution_blocker") == PROFIT_LOCK_LIQUIDITY_BLOCKER
                     and result_raw.get("system_pre_submit_rejection") is True
                 )
+                paper_entry = decision.is_entry and model_mode == "paper"
+                mark_blocked = (
+                    paper_entry
+                    and result_raw.get("system_pre_submit_rejection") is True
+                    and result_raw.get("execution_blocker") == "paper_training_mark_guard"
+                )
+                submit_status = DecisionStageStatus.PASSED
+                if liquidity_deferred or mark_blocked:
+                    submit_status = DecisionStageStatus.SKIPPED
+                elif paper_entry and result_raw.get("execution_transport_unknown") is True:
+                    submit_status = DecisionStageStatus.UNKNOWN
                 await mark_stage(
                     DecisionStage.EXCHANGE_SUBMIT,
-                    DecisionStageStatus.SKIPPED if liquidity_deferred else DecisionStageStatus.PASSED,
+                    submit_status,
                     (
                         execution_reason_from_result(execution_result)
-                        if liquidity_deferred
+                        if submit_status != DecisionStageStatus.PASSED
                         else "OKX 提交阶段已返回订单响应，进入成交确认阶段。"
                     ),
                     {
@@ -1793,8 +1804,8 @@ class ExecutionService:
                 and execution_raw.get("exit_tracking")
                 and execution_result.status in {OrderStatus.OPEN, OrderStatus.PENDING}
             )
-            exit_transport_unknown = bool(
-                decision.is_exit
+            transport_unknown = bool(
+                (decision.is_exit or (decision.is_entry and model_mode == "paper"))
                 and execution_raw.get("execution_transport_unknown") is True
                 and execution_result.status in {OrderStatus.OPEN, OrderStatus.PENDING}
             )
@@ -1936,10 +1947,10 @@ class ExecutionService:
                         "singleflight_state": singleflight_state,
                     },
                 )
-            elif exit_waiting_confirmation or exit_transport_unknown:
+            elif exit_waiting_confirmation or transport_unknown:
                 await mark_stage(
                     DecisionStage.EXCHANGE_CONFIRM,
-                    DecisionStageStatus.UNKNOWN if exit_transport_unknown else DecisionStageStatus.PENDING,
+                    DecisionStageStatus.UNKNOWN if transport_unknown else DecisionStageStatus.PENDING,
                     confirm_reason,
                     {
                         "order_id": execution_result.order_id,
@@ -2117,7 +2128,7 @@ class ExecutionService:
                             "recovery_requested": recovery_requested,
                         },
                     )
-            elif not exit_transport_unknown:
+            elif not transport_unknown:
                 await mark_stage(
                     DecisionStage.LOCAL_SYNC,
                     DecisionStageStatus.SKIPPED,
@@ -2178,7 +2189,7 @@ class ExecutionService:
                     exit_progress=exit_progress,
                 )
                 await mark_decision_raw_response(decision_db_id, decision.raw_response)
-            if exit_transport_unknown:
+            if transport_unknown and not recovery_requested:
                 self._trigger_order_fact_recovery(model_mode)
             if model_mode != "paper" and decision.is_exit and execution_result.pnl != 0.0:
                 await persist_account_update(model_name, decision.model_name, execution_result)

@@ -147,11 +147,7 @@ def _test_execution_service(
         execution_reason_provider=ExecutionResultClassifier().reason_from_result,
         pending_execution_marker=_noop_async,
         trade_logger=trade_logger or _noop_async,
-        exchange_confirmed_checker=lambda result: bool(
-            result
-            and result.status == OrderStatus.FILLED
-            and result.exchange_order_id
-        ),
+        exchange_confirmed_checker=ExecutionResultClassifier.is_exchange_confirmed_execution,
         exit_progress_checker=lambda _result: False,
         no_exchange_position_result_checker=lambda _result: False,
         trade_count_incrementer=trade_count_incrementer or (lambda: None),
@@ -1949,6 +1945,114 @@ async def test_duplicate_exchange_fact_callback_does_not_mutate_position_again()
         "recovery_requested": True,
     }
     assert raw_updates[-1]["exchange_order_fact_idempotency"] == idempotency
+
+
+@pytest.mark.asyncio
+async def test_partial_maker_with_unknown_ioc_records_only_confirmed_fill() -> None:
+    recovery = []
+    logged = []
+    positions = []
+    pending = {"client_order_id": "BBNP994", "contracts": 6.0}
+
+    class PartialExecutor:
+        async def place_order(self, decision, **kwargs):
+            return ExecutionResult(
+                order_id="maker994",
+                exchange_order_id="994",
+                symbol=decision.symbol,
+                side="sell",
+                order_type="limit",
+                quantity=4.0,
+                price=100.0,
+                status=OrderStatus.PARTIAL,
+                raw_response={
+                    "info": {"ordId": "994"},
+                    "entry_residual_terminal": True,
+                    "entry_fallback_unknown": pending,
+                },
+            )
+
+    async def provider(_mode):
+        return PartialExecutor()
+
+    async def log_trade(result, *args, **kwargs):
+        logged.append((result.quantity, result.raw_response["entry_fallback_unknown"]))
+
+    async def persist(*args, **kwargs):
+        positions.append(True)
+
+    service = _test_execution_service(
+        okx_executor_provider=provider,
+        trade_logger=log_trade,
+        position_execution_persister=persist,
+        order_fact_recovery_trigger=recovery.append,
+    )
+    result = await service.execute_candidate(
+        "BTC/USDT",
+        "ensemble_trader",
+        _profit_first_ready_position_review_decision(),
+        SimpleNamespace(warnings=[]),
+        994,
+        {"warnings": [], "decisions": [], "executions": []},
+        open_positions=[],
+    )
+    assert result is not None and result.status == OrderStatus.PARTIAL
+    assert logged == [(4.0, pending)]
+    assert positions == [True]
+    assert recovery == ["paper"]
+
+
+@pytest.mark.asyncio
+async def test_unknown_paper_entry_requests_recovery_without_creating_position() -> None:
+    recovery_requests = []
+    stages = []
+
+    class UnknownExecutor:
+        async def place_order(self, decision, **kwargs):
+            return ExecutionResult(
+                order_id="BBNP994P",
+                symbol=decision.symbol,
+                side="sell",
+                order_type="limit",
+                quantity=0.0,
+                price=100.0,
+                status=OrderStatus.PENDING,
+                raw_response={
+                    "entry_tracking": True,
+                    "execution_transport_unknown": True,
+                    "request_params": {"clOrdId": "BBNP994P"},
+                },
+            )
+
+    async def provider(_mode):
+        return UnknownExecutor()
+
+    async def persist(*args, **kwargs):
+        pytest.fail("An unconfirmed order is not a position")
+
+    service = _test_execution_service(
+        okx_executor_provider=provider,
+        position_execution_persister=persist,
+        order_fact_recovery_trigger=recovery_requests.append,
+        stages=stages,
+    )
+    results = {"warnings": [], "decisions": [], "executions": []}
+    result = await service.execute_candidate(
+        "BTC/USDT",
+        "ensemble_trader",
+        _profit_first_ready_position_review_decision(),
+        SimpleNamespace(warnings=[]),
+        994,
+        results,
+        open_positions=[],
+    )
+    assert result is not None and result.status == OrderStatus.PENDING
+    assert results["decisions"][0]["executed"] is False
+    assert recovery_requests == ["paper"]
+    assert any(
+        stage == DecisionStage.EXCHANGE_CONFIRM and status == DecisionStageStatus.UNKNOWN
+        for stage, status, _reason in stages
+    )
 
 
 @pytest.mark.asyncio

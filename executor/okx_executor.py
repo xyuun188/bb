@@ -17,6 +17,7 @@ from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal, InvalidOperation
 from math import isclose, isfinite
 from typing import Any
 
+import httpx
 import structlog
 
 from ai_brain.base_model import Action, DecisionOutput
@@ -103,6 +104,20 @@ OKX_EXIT_SINGLEFLIGHT_UNCONFIRMED_SECONDS = 120.0
 OKX_EXIT_SINGLEFLIGHT_UNKNOWN_SECONDS = 180.0
 OKX_EXIT_SINGLEFLIGHT_TEMPORARY_OUTAGE_SECONDS = 60.0
 OKX_EXIT_SINGLEFLIGHT_COMPLETED_SECONDS = 30.0
+
+
+class _PaperSubmitUnknown(Exception):
+    """A training submission may have reached OKX; never retry it as a rejection."""
+
+    def __init__(self, client_order_id: str) -> None:
+        super().__init__("OKX training submission unconfirmed")
+        self.client_order_id = client_order_id
+
+
+class _PaperMarkRejected(Exception):
+    def __init__(self, check: dict[str, Any]) -> None:
+        super().__init__(check["reason"])
+        self.check = check
 
 
 @dataclass
@@ -568,6 +583,7 @@ class OKXExecutor(AbstractExecutor):
         *args,
         _expected_error_codes: set[str] | frozenset[str] | None = None,
         _max_attempts: int | None = None,
+        _training_guard: tuple[Any, str, str, dict[str, Any]] | None = None,
         **kwargs,
     ):
         """Execute an API call with retry + rate limit handling."""
@@ -591,6 +607,9 @@ class OKXExecutor(AbstractExecutor):
             try:
                 await self._rate_limiter.wait_for_token()
                 self._ensure_rest_url()
+                if _training_guard is not None:
+                    # The token wait and backoff may outlive an earlier quote.
+                    await self._verify_training_mark(*_training_guard)
                 result = await asyncio.wait_for(
                     fn(*args, **kwargs),
                     timeout=OKX_REST_CALL_TIMEOUT,
@@ -598,7 +617,17 @@ class OKXExecutor(AbstractExecutor):
                 if private_api_call:
                     self._record_private_api_available()
                 return result
+            except _PaperMarkRejected:
+                if circuit_probe:
+                    self._private_api_circuit_probe_in_flight = False
+                raise
             except TimeoutError as e:
+                if _training_guard is not None:
+                    if circuit_probe:
+                        self._private_api_circuit_probe_in_flight = False
+                    # A lost acknowledgement is not a rejected order. Recover by
+                    # client ID instead of submitting another training order.
+                    raise ExchangeAPIError("OKX create_order timed out") from e
                 logger.warning(
                     "OKX REST call timed out",
                     method=method_name,
@@ -626,6 +655,11 @@ class OKXExecutor(AbstractExecutor):
             except ExchangeAPIError as e:
                 message = safe_error_text(e)
                 error_code = self._exchange_error_code(e, message)
+                if _training_guard is not None and error_code == "50004":
+                    # OKX explicitly leaves the execution result unknown on 50004.
+                    if circuit_probe:
+                        self._private_api_circuit_probe_in_flight = False
+                    raise
                 if self._is_time_difference_error(message) and attempt < attempts - 1:
                     logger.warning(
                         "OKX SDK time drift detected; resyncing and retrying",
@@ -717,6 +751,13 @@ class OKXExecutor(AbstractExecutor):
                     await asyncio.sleep(RETRY_DELAY * (2**attempt))
                     last_error = e
                     continue
+                if _training_guard is not None and (
+                    isinstance(e, (httpx.TransportError, ConnectionError))
+                    or self._is_network_retryable_error(message)
+                ):
+                    if circuit_probe:
+                        self._private_api_circuit_probe_in_flight = False
+                    raise ExchangeAPIError("OKX create_order transport interrupted") from e
                 if self._is_network_retryable_error(message) and attempt < attempts - 1:
                     logger.warning(
                         "OKX SDK network error; retrying",
@@ -1869,12 +1910,20 @@ class OKXExecutor(AbstractExecutor):
                                     "error": "最终执行报价不满足收益预算或止盈止损价格关系，或价格证据不完整，未提交订单。",
                                 },
                             )
+                        if (
+                            self.executor_mode == "paper"
+                            and sizing.get("execution_scope") == "paper_only"
+                            and sizing.get("paper_training_entry_mode") is True
+                        ):
+                            execution_price_guard["verify_training_mark"] = True
                         params["entry_execution_price_check"] = execution_price_guard
                     return None
 
                 rejection = bind_entry_limit()
                 if rejection is None:
-                    bounded_entry_limit = params.get("entry_execution_price_check", {}).get("limit_price")
+                    bounded_entry_limit = params.get("entry_execution_price_check", {}).get(
+                        "limit_price"
+                    )
                 else:
                     # Only the size-dependent edge may be reconsidered. This is a
                     # stop-risk bound, NOT an order price or a submission permit.
@@ -3148,13 +3197,54 @@ class OKXExecutor(AbstractExecutor):
                 },
             )
 
+        except _PaperSubmitUnknown as exc:
+            return ExecutionResult(
+                order_id=exc.client_order_id or "paper_training_submit_unknown",
+                symbol=decision.symbol,
+                side=side,
+                order_type="limit",
+                quantity=0.0,
+                price=price,
+                status=OrderStatus.PENDING,
+                raw_response={
+                    "entry_tracking": True,
+                    "execution_transport_unknown": True,
+                    "okx_rejection": False,
+                    "okx_symbol": okx_symbol,
+                    "request_params": {**params, "clOrdId": exc.client_order_id},
+                    "message": "模拟训练委托回执未确认，未重复提交，等待 OKX 订单和持仓同步。",
+                },
+            )
+        except _PaperMarkRejected as exc:
+            return ExecutionResult(
+                order_id="paper_training_mark_guard",
+                symbol=decision.symbol,
+                side=side,
+                order_type="limit",
+                quantity=0.0,
+                price=price,
+                status=OrderStatus.REJECTED,
+                raw_response={
+                    "execution_blocker": "paper_training_mark_guard",
+                    "system_pre_submit_rejection": True,
+                    "okx_rejection": False,
+                    "entry_mark_check": exc.check,
+                    "error": "模拟盘执行标记价无法核实或已触及止损，本次不再提交开仓委托。",
+                },
+            )
         except asyncio.CancelledError:
             if decision.is_entry and entry_submit_started:
-                cleanup_params = attached_protection_recovery.get(
-                    "original_request_params",
-                ) or params
+                cleanup_params = (
+                    attached_protection_recovery.get(
+                        "original_request_params",
+                    )
+                    or params
+                )
                 await self._cancel_interrupted_entry_orders(
-                    ccxt, decision, okx_symbol, cleanup_params,
+                    ccxt,
+                    decision,
+                    okx_symbol,
+                    cleanup_params,
                 )
             raise
         except ExchangeAPIError as e:
@@ -4702,8 +4792,26 @@ class OKXExecutor(AbstractExecutor):
             raw_response=raw_response,
         )
 
+    def _confirmed_guarded_partial(self, order: dict) -> bool:
+        # This proof covers only the maker leg. Its cancelled residual must
+        # not overwrite a confirmed fill while a separate IOC is unresolved.
+        proof = order.get("entry_partial_fill_finalization")
+        return bool(
+            self.executor_mode == "paper"
+            and (order.get("entry_mark_check") or order.get("entry_fallback_unknown"))
+            and order.get("entry_residual_terminal") is True
+            and isinstance(proof, dict)
+            and proof.get("terminal") is True
+            and proof.get("order_id")
+            and proof["order_id"] == order.get("id")
+            and self._safe_float(order.get("filled")) > 0
+            and proof.get("filled_contracts") == order.get("filled")
+        )
+
     async def _confirm_market_order(self, ccxt, order: dict, symbol: str) -> dict:
         """Fetch the final OKX-native order state after market order submission."""
+        if self._confirmed_guarded_partial(order):
+            return order
         info = order.get("info") if isinstance(order.get("info"), dict) else {}
         order_id = order.get("id") or info.get("ordId") or info.get("clOrdId")
         if not order_id:
@@ -4744,6 +4852,8 @@ class OKXExecutor(AbstractExecutor):
         allow_unfilled: bool = False,
     ) -> dict[str, Any]:
         """Cancel an active entry residual and prove the partial fill is terminal."""
+        if self._confirmed_guarded_partial(order):
+            return order
 
         info = order.get("info") if isinstance(order.get("info"), dict) else {}
         order_id = str(order.get("id") or info.get("ordId") or "").strip()
@@ -4999,6 +5109,56 @@ class OKXExecutor(AbstractExecutor):
             return None
         return self._native_order_detail_to_execution_order(row, symbol=symbol)
 
+    async def _verify_training_mark(
+        self,
+        ccxt: Any,
+        symbol: str,
+        side: str,
+        guard: dict[str, Any],
+    ) -> None:
+        # Demo unrealized PnL can breach the stop even when the book looks safe.
+        inst_id = okx_inst_id_from_symbol(symbol)
+        stop = self._safe_float(guard.get("stop_loss_price"))
+        check = {
+            "source": "executionGetPublicMarkPrice",
+            "inst_id": inst_id,
+            "side": side,
+            "stop_loss_price": stop,
+            "reason": "mark_unverified",
+        }
+        guard["entry_mark_check"] = check
+        try:
+            response = await asyncio.wait_for(
+                ccxt.executionGetPublicMarkPrice({"instId": inst_id}),
+                timeout=2.0,
+            )
+        except Exception as exc:
+            raise _PaperMarkRejected(check) from exc
+        rows = response.get("data") if isinstance(response, dict) else None
+        if (
+            not isinstance(rows, list)
+            or len(rows) != 1
+            or not isinstance(rows[0], dict)
+            or str(response.get("code")) != "0"
+            or rows[0].get("instId") != inst_id
+        ):
+            raise _PaperMarkRejected(check)
+        mark = self._safe_float(rows[0].get("markPx"))
+        stamp = self._safe_float(rows[0].get("ts"))
+        if not (
+            isfinite(mark)
+            and mark > 0
+            and isfinite(stop)
+            and stop > 0
+            and -100 <= time.time() * 1000 - stamp <= 10_000
+        ):
+            raise _PaperMarkRejected(check)
+        check.update(mark_price=mark, timestamp_ms=int(stamp))
+        if mark <= stop if side == "buy" else mark >= stop:
+            check["reason"] = "mark_at_or_beyond_stop"
+            raise _PaperMarkRejected(check)
+        check["reason"] = "mark_inside_stop"
+
     async def _create_order_with_client_recovery(
         self,
         ccxt: Any,
@@ -5039,17 +5199,21 @@ class OKXExecutor(AbstractExecutor):
                     or price is None
                     or not (stop < price < target if side == "buy" else target < price < stop)
                 ):
-                    raise OrderPlacementError("Entry order price conflicts with attached protection")
-        try:
+                    raise OrderPlacementError(
+                        "Entry order price conflicts with attached protection"
+                    )
+        verify_mark = self.executor_mode == "paper" and (entry_guard or {}).get(
+            "verify_training_mark"
+        )
+
+        async def submit():
+            options = {"_training_guard": (ccxt, symbol, side, entry_guard)} if verify_mark else {}
             return await self._with_retry(
-                ccxt.create_order,
-                symbol,
-                order_type,
-                side,
-                quantity,
-                price,
-                params,
+                ccxt.create_order, symbol, order_type, side, quantity, price, params, **options
             )
+
+        try:
+            return await submit()
         except ExchangeAPIError as submit_error:
             # CCXT can lose a newly listed swap from its local market cache
             # between sizing and submission. This is a local client state
@@ -5066,16 +5230,12 @@ class OKXExecutor(AbstractExecutor):
                 try:
                     self._markets_loaded = False
                     await self._load_usdt_swap_markets()
-                    return await self._with_retry(
-                        ccxt.create_order,
-                        symbol,
-                        order_type,
-                        side,
-                        quantity,
-                        price,
-                        params,
-                    )
+                    return await submit()
+                except _PaperMarkRejected:
+                    raise
                 except Exception as refresh_error:
+                    if verify_mark and isinstance(refresh_error, ExchangeAPIError):
+                        submit_error = refresh_error
                     logger.warning(
                         "OKX client market cache refresh did not recover submit",
                         symbol=symbol,
@@ -5084,8 +5244,17 @@ class OKXExecutor(AbstractExecutor):
             client_order_id = str(params.get("clOrdId") or "").strip()
             native_fetch = getattr(ccxt, "privateGetTradeOrder", None)
             inst_id = okx_inst_id_from_symbol(symbol)
+            message = safe_error_text(submit_error)
+            unknown = verify_mark and (
+                self._exchange_error_code(submit_error, message) == "50004"
+                or isinstance(submit_error.__cause__, (TimeoutError, httpx.TransportError, ConnectionError))
+                or self._is_network_retryable_error(message)
+                or message == "OKX create_order transport interrupted"
+            )
             if not client_order_id or not callable(native_fetch) or not inst_id:
-                raise
+                if unknown:
+                    raise _PaperSubmitUnknown(client_order_id) from submit_error
+                raise submit_error
 
             for attempt in range(3):
                 if attempt:
@@ -5111,6 +5280,24 @@ class OKXExecutor(AbstractExecutor):
                 row = rows[0] if isinstance(rows, list) and rows else {}
                 if not isinstance(row, dict):
                     continue
+                if verify_mark:
+                    state = str(row.get("state") or "").strip().lower()
+                    filled = self._safe_float(row.get("accFillSz"), -1.0)
+                    valid_fill = (
+                        (state == "filled" and isclose(filled, quantity, rel_tol=1e-12))
+                        or (state == "live" and filled == 0)
+                        or (state == "partially_filled" and 0 < filled < quantity)
+                        or (state in {"canceled", "mmp_canceled"} and 0 <= filled < quantity)
+                    )
+                    if (
+                        not row
+                        or len(rows) != 1
+                        or str(response.get("code")) != "0"
+                        or row.get("instId") != inst_id
+                        or not isclose(self._safe_float(row.get("sz")), quantity, rel_tol=1e-12)
+                        or not valid_fill
+                    ):
+                        continue
                 if str(row.get("clOrdId") or "").strip() != client_order_id:
                     continue
                 if str(row.get("side") or "").strip().lower() != str(side).lower():
@@ -5126,6 +5313,8 @@ class OKXExecutor(AbstractExecutor):
                     original_error=safe_error_text(submit_error),
                 )
                 return self._native_order_detail_to_execution_order(row, symbol=symbol)
+            if unknown:
+                raise _PaperSubmitUnknown(client_order_id) from submit_error
             raise submit_error
 
     def _passive_limit_price(
@@ -5475,13 +5664,43 @@ class OKXExecutor(AbstractExecutor):
                     post_only_order_id=order_id,
                 )
 
-        market_order = await self._create_order_with_client_recovery(
-            ccxt,
-            okx_symbol,
-            side,
-            remaining,
-            params,
-        )
+        try:
+            market_order = await self._create_order_with_client_recovery(
+                ccxt,
+                okx_symbol,
+                side,
+                remaining,
+                params,
+            )
+        except (_PaperMarkRejected, _PaperSubmitUnknown) as exc:
+            if filled <= 0.0:
+                raise
+            if isinstance(exc, _PaperSubmitUnknown):
+                fallback_reason = "paper_training_fallback_unknown"
+                passive_order["entry_fallback_unknown"] = {
+                    "client_order_id": exc.client_order_id,
+                    "contracts": remaining,
+                }
+            else:
+                fallback_reason = "paper_training_mark_guard"
+                passive_order["entry_mark_check"] = exc.check
+            return {
+                **passive_order,
+                "status": "partially_filled",
+                "filled": filled,
+                "entry_residual_terminal": True,
+                "remaining_contracts": 0.0,
+                "entry_partial_fill_finalization": {
+                    **passive_finalization,
+                    "filled_contracts": filled,
+                },
+            }, post_only_execution_fact(
+                plan=plan,
+                outcome="partial_fill",
+                maker_fill_contracts=filled,
+                post_only_order_id=order_id,
+                fallback_reason=fallback_reason,
+            )
         # The submit response only acknowledges the market leg; confirm the
         # real fill before reporting a total, exactly as the plain market path
         # does. Reporting the requested size instead would fake a fill.

@@ -4195,11 +4195,29 @@ async def test_okx_submit_refreshes_missing_market_cache_once(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("action", [Action.LONG, Action.SHORT])
 @pytest.mark.parametrize("retry", [False, True])
-@pytest.mark.parametrize("drift", [False, True])
-async def test_training_ioc_reserves_final_size_profit(action, retry, drift, monkeypatch):
+@pytest.mark.parametrize(
+    "drift,mark_case",
+    [(False, "valid"), (True, "valid"), (False, "crossed"), (False, "stale"),
+     (False, "wrong_symbol"), (False, "missing"), (False, "invalid")],
+)
+async def test_training_ioc_reserves_final_size_profit(action, retry, drift, mark_case, monkeypatch):
     monkeypatch.setattr(okx_module.settings, "okx_entry_post_only_enabled", False)
 
     class Exchange(_AccountCapacityCcxt):
+        async def executionGetPublicMarkPrice(self, params):
+            if retry and not self.create_calls:
+                case = "valid"
+            else:
+                case = mark_case
+            if case == "missing":
+                raise TimeoutError
+            mark = 1 - sign * 0.12 if case == "crossed" else 1
+            return {"code": "0", "data": [{
+                "instId": "OTHER-USDT-SWAP" if case == "wrong_symbol" else params["instId"],
+                "markPx": "NaN" if case == "invalid" else str(mark),
+                "ts": str(int(datetime.now(UTC).timestamp() * 1000) - (60000 if case == "stale" else 0)),
+            }]}
+
         async def publicGetPublicPriceLimit(self, params):
             return {
                 "code": "0",
@@ -4249,6 +4267,13 @@ async def test_training_ioc_reserves_final_size_profit(action, retry, drift, mon
     )
     result = await _executor(exchange).place_order(decision, override_balance=100.0)
     calls = exchange.create_calls
+    if mark_case != "valid":
+        assert len(calls) == int(retry)
+        assert result.status == OrderStatus.REJECTED
+        assert result.raw_response["execution_blocker"] == "paper_training_mark_guard"
+        check = result.raw_response["entry_mark_check"]
+        assert check["reason"] == ("mark_at_or_beyond_stop" if mark_case == "crossed" else "mark_unverified")
+        return
     assert len(calls) == int(retry) + int(not drift), result.raw_response.get("error")
     if retry:
         assert calls[0][3] == 40
@@ -4308,6 +4333,12 @@ async def test_training_native_book_final_limit(side, sign, cap, drift, allowed,
             market["contractSize"] = 0.1
             market["info"].update(tickSz="0.01", ctVal="0.1")
             return market
+
+        async def executionGetPublicMarkPrice(self, params):
+            return {"code": "0", "data": [{
+                "instId": params["instId"], "markPx": "100",
+                "ts": str(int(datetime.now(UTC).timestamp() * 1000)),
+            }]}
 
         async def executionFetchOrderBook(self, _symbol):
             return {

@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Any
 from unittest.mock import AsyncMock
 
+import httpx
 import pytest
 
 from config.settings import settings
@@ -551,3 +552,193 @@ async def test_cancel_ack_without_terminal_proof_never_submits_fallback(
     with pytest.raises(OrderPlacementError, match="could not be cancelled"):
         await _place(executor, ccxt)
     assert [call["type"] for call in ccxt.create_order_calls] == ["post_only"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("side,stop", [("buy", 98.0), ("sell", 102.0)])
+@pytest.mark.parametrize("unknown", [False, True])
+async def test_partial_maker_fill_survives_mark_guard(side: str, stop: float, unknown: bool) -> None:
+    import time
+
+    class Exchange(_FakeCCXT):
+        queries = 0
+
+        async def create_order(self, *args):
+            if args[1] == "ioc":
+                self.create_order_calls.append({"type": "ioc", "amount": args[3]})
+                raise TimeoutError
+            return await super().create_order(*args)
+
+        async def privateGetTradeOrder(self, params):
+            if "clOrdId" in params:
+                self.queries += 1
+                return {"code": "0", "data": []}
+            response = await super().privateGetTradeOrder(params)
+            response["data"][0].update(side=side, fee="-0.08")
+            return response
+
+        async def executionGetPublicMarkPrice(self, params):
+            return {
+                "code": "0",
+                "data": [
+                    {
+                        "instId": params["instId"],
+                        "markPx": str(stop if self.create_order_calls and not unknown else 100),
+                        "ts": str(int(time.time() * 1000)),
+                    }
+                ],
+            }
+
+    exchange = Exchange()
+    exchange.detail_sequence = [4.0, 4.0, 4.0]
+    guard = {
+        "eligible": True,
+        "side": side,
+        "limit_price": 101.0 if side == "buy" else 99.0,
+        "stop_loss_price": stop,
+        "take_profit_price": 200.0 - stop,
+        "verify_training_mark": True,
+    }
+    executor = _executor()
+    order, fact = await executor._place_entry_with_post_only(
+        exchange,
+        okx_symbol=SYMBOL,
+        side=side,
+        quantity=10.0,
+        params={"tdMode": "cross", "clOrdId": "BBNP123456", "entry_execution_price_check": guard},
+        market={"info": {"tickSz": "0.1"}},
+        ticker={"bid": 99.0, "ask": 101.0},
+    )
+    assert order["filled"] == fact["maker_fill_contracts"] == 4.0
+    assert fact["taker_fill_contracts"] == 0.0
+    if unknown:
+        assert [c["type"] for c in exchange.create_order_calls] == ["post_only", "ioc"]
+        assert exchange.queries == 3
+        assert fact["fallback_reason"] == "paper_training_fallback_unknown"
+        assert order["entry_fallback_unknown"] == {"client_order_id": "BBNP123456", "contracts": 6.0}
+    else:
+        assert [c["type"] for c in exchange.create_order_calls] == ["post_only"]
+        assert fact["fallback_reason"] == "paper_training_mark_guard"
+        assert order["entry_mark_check"]["reason"] == "mark_at_or_beyond_stop"
+    order = await executor._confirm_market_order(exchange, order, SYMBOL)
+    order = await executor._finalize_partial_entry_order(
+        exchange, order, SYMBOL, allow_unfilled=True
+    )
+    assert len(exchange.cancel_calls) == 1
+    assert order["status"] == "partially_filled"
+    assert order["entry_residual_terminal"] is True
+    assert order["entry_partial_fill_finalization"]["filled_contracts"] == 4
+    assert order["remaining_contracts"] == 0
+    assert order["fee"]["cost"] == pytest.approx(0.08)
+
+
+@pytest.mark.asyncio
+async def test_training_retry_cannot_reuse_mark(monkeypatch):
+    import time
+
+    from executor.okx_executor import _PaperMarkRejected
+
+    monkeypatch.setattr("executor.okx_executor.RETRY_DELAY", 0)
+
+    class Exchange(_FakeCCXT):
+        async def executionGetPublicMarkPrice(self, params):
+            row = {
+                "instId": params["instId"],
+                "markPx": "97" if self.create_order_calls else "100",
+                "ts": str(int(time.time() * 1000)),
+            }
+            return {"code": "0", "data": [row]}
+
+        async def create_order(self, *args):
+            self.create_order_calls.append(args)
+            raise ExchangeAPIError("OKX rate limit [50011]")
+
+    exchange = Exchange()
+    guard = {
+        "eligible": True,
+        "side": "buy",
+        "limit_price": 101,
+        "stop_loss_price": 98,
+        "verify_training_mark": True,
+    }
+    with pytest.raises(_PaperMarkRejected, match="mark_at_or_beyond_stop"):
+        await _executor()._create_order_with_client_recovery(
+            exchange, SYMBOL, "buy", 10, {"entry_execution_price_check": guard}
+        )
+    assert len(exchange.create_order_calls) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "error,invalid_first",
+    [
+        (TimeoutError(), None),
+        (ConnectionError("network unavailable"), None),
+        (httpx.ReadError(""), None),
+        (ExchangeAPIError("OKX API error [50004]: request timeout", code="50004"), None),
+        (TimeoutError(), "wrong_instrument"),
+        (TimeoutError(), "multiple"),
+        (TimeoutError(), "error_response"),
+        (TimeoutError(), "wrong_size"),
+        (TimeoutError(), "overfill"),
+        (TimeoutError(), "filled_short"),
+        (TimeoutError(), "live_with_fill"),
+        (TimeoutError(), "unknown_state"),
+        (TimeoutError(), "empty_partial"),
+    ],
+)
+async def test_training_ambiguous_submit_recovers_once_by_client_id(error, invalid_first, monkeypatch):
+    import time
+
+    class Exchange(_FakeCCXT):
+        async def executionGetPublicMarkPrice(self, params):
+            row = {"instId": SYMBOL, "markPx": "100", "ts": str(int(time.time() * 1000))}
+            return {"code": "0", "data": [row]}
+
+        async def create_order(self, *args):
+            self.create_order_calls.append(args)
+            raise error
+
+        async def privateGetTradeOrder(self, params):
+            assert params == {"instId": SYMBOL, "clOrdId": "training1"}
+            self.queries += 1
+            row = dict(params, side="buy", ordId="111", state="filled", sz="10", accFillSz="10")
+            if self.queries == 1 and invalid_first:
+                bad = dict(row, ordId="222")
+                if invalid_first == "multiple":
+                    return {"code": "0", "data": [bad, row]}
+                if invalid_first == "error_response":
+                    return {"code": "1", "data": [bad]}
+                if invalid_first == "wrong_instrument":
+                    bad["instId"] = "ETH-USDT-SWAP"
+                if invalid_first == "wrong_size":
+                    bad["sz"] = "12"
+                if invalid_first == "overfill":
+                    bad["accFillSz"] = "11"
+                if invalid_first == "filled_short":
+                    bad["accFillSz"] = "4"
+                if invalid_first == "live_with_fill":
+                    bad["state"] = "live"
+                if invalid_first == "unknown_state":
+                    bad["state"] = "unknown"
+                if invalid_first == "empty_partial":
+                    bad.update(state="partially_filled", accFillSz="0")
+                return {"code": "0", "data": [bad]}
+            return {"code": "0", "data": [row]}
+
+    monkeypatch.setattr("executor.okx_executor.RETRY_DELAY", 0)
+    exchange = Exchange()
+    exchange.queries = 0
+    guard = {
+        "eligible": True,
+        "side": "buy",
+        "limit_price": 101,
+        "stop_loss_price": 98,
+        "verify_training_mark": True,
+    }
+    order = await _executor()._create_order_with_client_recovery(
+        exchange, SYMBOL, "buy", 10, {"clOrdId": "training1", "entry_execution_price_check": guard}
+    )
+    assert len(exchange.create_order_calls) == 1
+    assert exchange.queries == (2 if invalid_first else 1)
+    assert order["filled"] == 10 and order["id"] == "111"
