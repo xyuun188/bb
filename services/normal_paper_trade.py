@@ -134,12 +134,7 @@ def normal_paper_entry_return_ready(expected_net: Any, downside_return: Any) -> 
 
     expected = _float(expected_net, None)
     downside = _float(downside_return, None)
-    return (
-        expected is not None
-        and expected > 0.0
-        and downside is not None
-        and downside > 0.0
-    )
+    return expected is not None and expected > 0.0 and downside is not None and downside > 0.0
 
 
 def paper_training_order_economics(
@@ -309,9 +304,7 @@ def normalize_normal_paper_contract(value: Any) -> dict[str, Any]:
         _float(contract.get("server_profit_loss_probability"), 1.0),
     )
     route_kind = str(
-        contract.get("selection_reason")
-        or contract.get("route_kind")
-        or "historical_normalized"
+        contract.get("selection_reason") or contract.get("route_kind") or "historical_normalized"
     ).strip()
     observation = bool(
         contract.get("paper_quality_observation_only") is True
@@ -342,8 +335,7 @@ def normalize_normal_paper_contract(value: Any) -> dict[str, Any]:
             contract.get("decision_authority")
             or (
                 "ensemble"
-                if contract.get("order_creation_owner")
-                == "ensemble_trader_unified_decision"
+                if contract.get("order_creation_owner") == "ensemble_trader_unified_decision"
                 else "historical"
             )
         ),
@@ -362,18 +354,12 @@ def normalize_normal_paper_contract(value: Any) -> dict[str, Any]:
         "expected_net_return_pct": expected,
         "objective_net_return_pct": objective,
         "loss_probability": loss_probability,
-        "quant_evidence_families": list(
-            contract.get("quant_evidence_families") or []
-        ),
-        "strong_expert_opposition": bool(
-            contract.get("strong_expert_opposition") is True
-        ),
+        "quant_evidence_families": list(contract.get("quant_evidence_families") or []),
+        "strong_expert_opposition": bool(contract.get("strong_expert_opposition") is True),
         # Historical caps are preserved only inside source_contract. The
         # canonical projection must not carry old micro-sizing into new logic.
         "single_trade_risk_fraction_cap": NORMAL_PAPER_TRADE_MAX_SINGLE_TRADE_RISK_FRACTION,
-        "paper_quality_mode": (
-            "quality_observation" if observation else "validated"
-        ),
+        "paper_quality_mode": ("quality_observation" if observation else "validated"),
         "paper_quality_observation_only": observation,
         "quality_observation_reasons": list(
             contract.get("quality_observation_reasons")
@@ -532,27 +518,20 @@ def select_normal_paper_trade_side(
 ) -> dict[str, Any]:
     """Select a validated edge or a bounded paper-training candidate."""
 
-    by_side = {
-        side: dict(_dict(_dict(support_by_side).get(side)))
-        for side in ("long", "short")
-    }
+    by_side = {side: dict(_dict(_dict(support_by_side).get(side))) for side in ("long", "short")}
     for support in by_side.values():
         expected_net = _float(support.get("expected_net_return_pct"), None)
         objective_net = _float(support.get("objective_net_return_pct"), None)
         quality_permissions = _dict(support.get("quant_quality_permissions"))
         quality_permission_ready = _quality_permissions_ready(quality_permissions)
-        quality_permission_denied = bool(
-            quality_permissions and not quality_permission_ready
-        )
+        quality_permission_denied = bool(quality_permissions and not quality_permission_ready)
         training_scope = bool(
             support.get("paper_training_only") is True
             or support.get("paper_quality_observation_only") is True
             or quality_permission_denied
         )
         reasons = [
-            str(reason)
-            for reason in support.get("blocking_reasons") or []
-            if str(reason).strip()
+            str(reason) for reason in support.get("blocking_reasons") or [] if str(reason).strip()
         ]
         if support.get("eligible") is not True:
             reason = str(support.get("reason") or "").strip()
@@ -587,10 +566,7 @@ def select_normal_paper_trade_side(
         objective_net = _float(support.get("objective_net_return_pct"), None)
         quality_permissions = _dict(support.get("quant_quality_permissions"))
         quality_permission_ready = _quality_permissions_ready(quality_permissions)
-        quality_permission_denied = bool(
-            quality_permissions
-            and not quality_permission_ready
-        )
+        quality_permission_denied = bool(quality_permissions and not quality_permission_ready)
         observation_only = support.get("paper_quality_observation_only") is True
         loss_probability = _float(support.get("loss_probability"), 1.0)
         raw_expected = _float(
@@ -602,7 +578,8 @@ def select_normal_paper_trade_side(
             and normal_paper_current_return_ready(expected_net, objective_net)
         )
         ordinary_return_ready = normal_paper_entry_return_ready(
-            expected_net, objective_net,
+            expected_net,
+            objective_net,
         )
         families = sorted(
             {
@@ -619,7 +596,9 @@ def select_normal_paper_trade_side(
             and objective_net is not None
             and raw_expected is not None
             and raw_expected > 0.0
-            and 0.0 <= loss_probability <= NORMAL_PAPER_TRADE_MAX_QUALITY_OBSERVATION_LOSS_PROBABILITY
+            and 0.0
+            <= loss_probability
+            <= NORMAL_PAPER_TRADE_MAX_QUALITY_OBSERVATION_LOSS_PROBABILITY
             and not support["blocking_reasons"]
             and support.get("strong_expert_opposition") is not True
             and (
@@ -632,7 +611,9 @@ def select_normal_paper_trade_side(
             training_candidate
             and _dict(support.get("recent_side_loss_guard")).get("blocked") is True
         ):
-            support["blocking_reasons"].append("direction_support_recent_side_loss")
+            support["eligible"] = False
+            support["reason"] = "direction_support_recent_side_loss"
+            support["blocking_reasons"].append(support["reason"])
             training_candidate = False
         validated_edge = bool(
             current_edge
@@ -663,7 +644,8 @@ def select_normal_paper_trade_side(
                             *(support.get("paper_training_reasons") or []),
                             *(
                                 ["historical_quality_gate_is_observation_only"]
-                                if observation_only or quality_permission_denied else []
+                                if observation_only or quality_permission_denied
+                                else []
                             ),
                             "current_directional_evidence_is_training_eligible",
                         ],
@@ -898,7 +880,9 @@ def build_normal_paper_trade_contract(
             and _dict(support.get("recent_side_loss_guard")).get("blocked") is True
         )
         or loss_probability is None
-        or not 0.0 <= loss_probability <= NORMAL_PAPER_TRADE_MAX_QUALITY_OBSERVATION_LOSS_PROBABILITY
+        or not 0.0
+        <= loss_probability
+        <= NORMAL_PAPER_TRADE_MAX_QUALITY_OBSERVATION_LOSS_PROBABILITY
         or not _quality_permissions_well_formed(quality_permissions)
         or (
             selection_reason == "strategy_edge_selected"
@@ -914,8 +898,7 @@ def build_normal_paper_trade_contract(
                 not quality_observation_only
                 or not quality_observation_reasons
                 or loss_probability is None
-                or loss_probability
-                > NORMAL_PAPER_TRADE_MAX_QUALITY_OBSERVATION_LOSS_PROBABILITY
+                or loss_probability > NORMAL_PAPER_TRADE_MAX_QUALITY_OBSERVATION_LOSS_PROBABILITY
             )
         )
         or (
@@ -982,8 +965,11 @@ def build_normal_paper_trade_contract(
         "quant_quality_permissions": quality_permissions,
         "current_edge_validated": current_edge_validated,
         "paper_quality_mode": (
-            "training" if paper_training_only
-            else "quality_observation" if quality_observation_only else "validated"
+            "training"
+            if paper_training_only
+            else "quality_observation"
+            if quality_observation_only
+            else "validated"
         ),
         "paper_quality_observation_only": quality_observation_only,
         "quality_observation_reasons": quality_observation_reasons,
@@ -1043,16 +1029,12 @@ def reconcile_normal_paper_trade_contract(
     previous = {
         "expected_net_return_pct": contract.get("expected_net_return_pct"),
         "objective_net_return_pct": contract.get("objective_net_return_pct"),
-        "current_raw_expected_return_pct": contract.get(
-            "current_raw_expected_return_pct"
-        ),
+        "current_raw_expected_return_pct": contract.get("current_raw_expected_return_pct"),
     }
     contract["expected_net_return_pct"] = (
         round(expected_net, 8) if expected_net is not None else None
     )
-    contract["objective_net_return_pct"] = (
-        round(return_lcb, 8) if return_lcb is not None else None
-    )
+    contract["objective_net_return_pct"] = round(return_lcb, 8) if return_lcb is not None else None
     contract["current_raw_expected_return_pct"] = (
         round(gross_expected, 8) if gross_expected is not None else None
     )
@@ -1084,9 +1066,9 @@ def reconcile_normal_paper_trade_contract(
         and current_raw > 0.0
         and training_return_ready
         and current_loss_probability is not None
-        and 0.0 <= current_loss_probability <= (
-            NORMAL_PAPER_TRADE_MAX_QUALITY_OBSERVATION_LOSS_PROBABILITY
-        )
+        and 0.0
+        <= current_loss_probability
+        <= (NORMAL_PAPER_TRADE_MAX_QUALITY_OBSERVATION_LOSS_PROBABILITY)
     )
     validated_entry_eligible = bool(
         selection_reason == "strategy_edge_selected"
@@ -1094,9 +1076,9 @@ def reconcile_normal_paper_trade_contract(
         and contract["current_edge_validated"]
         and normal_paper_entry_return_ready(expected_net, return_lcb)
         and current_loss_probability is not None
-        and 0.0 <= current_loss_probability <= (
-            NORMAL_PAPER_TRADE_MAX_QUALITY_OBSERVATION_LOSS_PROBABILITY
-        )
+        and 0.0
+        <= current_loss_probability
+        <= (NORMAL_PAPER_TRADE_MAX_QUALITY_OBSERVATION_LOSS_PROBABILITY)
     )
     entry_eligible = original_valid and (training_entry_eligible or validated_entry_eligible)
     reconciliation_reason = (
@@ -1117,9 +1099,9 @@ def reconcile_normal_paper_trade_contract(
         else "current_execution_loss_probability_missing"
         if current_loss_probability is None
         else "current_execution_loss_probability_invalid"
-        if not 0.0 <= current_loss_probability <= (
-            NORMAL_PAPER_TRADE_MAX_QUALITY_OBSERVATION_LOSS_PROBABILITY
-        )
+        if not 0.0
+        <= current_loss_probability
+        <= (NORMAL_PAPER_TRADE_MAX_QUALITY_OBSERVATION_LOSS_PROBABILITY)
         else "original_direction_contract_not_authorized"
         if not original_valid
         else None
@@ -1129,13 +1111,10 @@ def reconcile_normal_paper_trade_contract(
         "source": "opportunity_score",
         "status": (
             "authorized"
-            if entry_eligible
-            and contract.get("authorized") is True
+            if entry_eligible and contract.get("authorized") is True
             else "blocked_current_execution_return"
         ),
-        "reason": (
-            reconciliation_reason
-        ),
+        "reason": (reconciliation_reason),
         "previous": previous,
         "current": {
             "expected_net_return_pct": (
@@ -1162,9 +1141,7 @@ def reconcile_normal_paper_trade_contract(
     }
     if not entry_eligible:
         contract["authorized"] = False
-    contract["contract_fingerprint"] = _fingerprint(
-        _contract_fingerprint_payload(contract)
-    )
+    contract["contract_fingerprint"] = _fingerprint(_contract_fingerprint_payload(contract))
     contract["reconciliation"]["blocking_reasons"] = (
         normal_paper_entry_contract_reasons(contract)
         if contract.get("authorized") is not True
@@ -1271,9 +1248,7 @@ def _normal_strategy_trade_contract_reasons(
     training_mode = selection_reason == "paper_training_entry"
     expected_net = _float(contract.get("expected_net_return_pct"), None)
     objective_net = _float(contract.get("objective_net_return_pct"), None)
-    observation_only = bool(
-        allow_unauthorized_observation and (observation_mode or training_mode)
-    )
+    observation_only = bool(allow_unauthorized_observation and (observation_mode or training_mode))
     if contract.get("authorized") is not True and not observation_only:
         reasons.append("normal_paper_trade_not_authorized")
     if contract.get("trade_mode") != "paper":
@@ -1357,7 +1332,11 @@ def _normal_strategy_trade_contract_reasons(
         reasons.append("normal_paper_trade_quality_observation_reason_missing")
     if contract.get("paper_training_only") is not training_mode:
         reasons.append("normal_paper_trade_training_scope_invalid")
-    training_reasons = [str(reason) for reason in contract.get("paper_training_reasons") or [] if str(reason).strip()]
+    training_reasons = [
+        str(reason)
+        for reason in contract.get("paper_training_reasons") or []
+        if str(reason).strip()
+    ]
     if training_mode and not training_reasons:
         reasons.append("normal_paper_trade_training_reason_missing")
     if (
@@ -1369,11 +1348,11 @@ def _normal_strategy_trade_contract_reasons(
     loss_probability = _float(contract.get("loss_probability"), None)
     if (
         loss_probability is None
-        or not 0.0 <= loss_probability <= NORMAL_PAPER_TRADE_MAX_QUALITY_OBSERVATION_LOSS_PROBABILITY
+        or not 0.0
+        <= loss_probability
+        <= NORMAL_PAPER_TRADE_MAX_QUALITY_OBSERVATION_LOSS_PROBABILITY
     ):
-        reasons.append(
-            "normal_paper_trade_quality_observation_loss_probability_too_high"
-        )
+        reasons.append("normal_paper_trade_quality_observation_loss_probability_too_high")
     if require_quality_permission:
         quality_permissions = _dict(contract.get("quant_quality_permissions"))
         if not quality_permissions:
@@ -1385,9 +1364,7 @@ def _normal_strategy_trade_contract_reasons(
             and not training_mode
             and not _quality_permissions_ready(quality_permissions)
         ):
-            reasons.append(
-                "normal_paper_trade_quality_permission_not_profit_validated"
-            )
+            reasons.append("normal_paper_trade_quality_permission_not_profit_validated")
     horizon = _float(contract.get("prediction_horizon_minutes"), 0.0) or 0.0
     valid_for = _float(contract.get("valid_for_seconds"), 0.0) or 0.0
     if horizon <= 0.0 or not isclose(valid_for, horizon * 60.0, abs_tol=1e-8):

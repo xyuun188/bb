@@ -105,6 +105,11 @@ def test_recent_trusted_side_loss_blocks_training_without_forcing_opposite(side:
     selection = select_normal_paper_trade_side({side: support})
     assert selection["selected_side"] == "neutral"
     assert "direction_support_recent_side_loss" in selection["blocking_reasons"]
+    rejected = selection["by_side"][side]
+    assert rejected["eligible"] is False
+    assert rejected["reason"] == "direction_support_recent_side_loss"
+    assert rejected["blocking_reasons"] == [rejected["reason"]]
+    assert support["eligible"] is True  # The upstream assessment remains unchanged.
     opposite = "short" if side == "long" else "long"
     other = _training_support(opposite, strategy, raw=0.05)
     assert select_normal_paper_trade_side({side: support, opposite: other})["selected"] is False
