@@ -290,6 +290,59 @@ async def test_cloud_reviewer_connection_uses_chat_when_model_catalog_is_restric
     }
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("listed", "returned", "code", "content", "status"),
+    [
+        (False, "review-v2", 200, "OK", "ready"),
+        (False, None, 200, "OK", "model_identity_missing"),
+        (False, "review-v1", 200, "OK", "model_identity_mismatch"),
+        (True, "review-v1", 200, "OK", "model_identity_mismatch"),
+        (False, "review-v2", 200, "", "invalid_response"),
+        (False, None, 403, "", "chat_probe_http_error"),
+        (False, None, 404, "", "chat_probe_http_error"),
+    ],
+)
+async def test_cloud_reviewer_chat_identity_with_partial_catalog(
+    monkeypatch: pytest.MonkeyPatch,
+    listed: bool,
+    returned: str | None,
+    code: int,
+    content: str,
+    status: str,
+) -> None:
+    calls = []
+    saved = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        if request.method == "GET":
+            return httpx.Response(200, json={"data": [{"id": "review-v2" if listed else "other"}]})
+        assert json.loads(request.content)["model"] == "review-v2"
+        body = {"choices": [{"message": {"content": content}}]}
+        if returned is not None:
+            body["model"] = returned
+        return httpx.Response(code, json=body)
+
+    def save(**kwargs: Any) -> dict[str, Any]:
+        saved.append(kwargs["identity_source"])
+        return {"verified_at": "now"}
+
+    client = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+    monkeypatch.setattr(settings_api.httpx, "AsyncClient", lambda **kwargs: client)
+    monkeypatch.setattr(settings_api, "save_cloud_reviewer_verification", save)
+    result = await settings_api.test_high_risk_review_connection(
+        settings_api.CloudReviewerTestRequest(
+            api_base="https://review.example/v1", api_key="review-key", model="review-v2"
+        )
+    )
+    assert calls == ["/v1/models", "/v1/chat/completions"]
+    assert result["status"] == status
+    assert result["status_code"] == code
+    assert result["success"] is (status == "ready")
+    assert saved == (["chat_probe"] if status == "ready" else [])
+
+
 class CapturingReviewer(HighRiskReviewService):
     def __init__(self) -> None:
         super().__init__()

@@ -26,6 +26,9 @@ from config.settings import (
 from core.model_runtime import (
     HIGH_RISK_REVIEW_TOKEN_CAP,
     HIGH_RISK_REVIEW_TOKEN_FLOOR,
+    apply_non_thinking_request_controls,
+    provider_non_thinking_extra_body,
+    supports_provider_thinking_disable,
 )
 from core.phase3_model_contract import PHASE3_TARGET_MODEL_ID
 from core.safe_output import safe_error_text
@@ -1249,48 +1252,28 @@ async def test_high_risk_review_connection(req: CloudReviewerTestRequest):
             min(float(settings.high_risk_review_timeout_seconds or 30.0), 60.0),
         )
         async with httpx.AsyncClient(timeout=reviewer_timeout) as client:
-            models_response = await client.get(f"{api_base}/models", headers=headers)
+            # Catalogs can be partial. Reserve the dashboard timeout for actual inference.
             model_ids: set[str] = set()
-            if models_response.is_success:
-                payload = models_response.json()
-                rows = payload.get("data") if isinstance(payload, dict) else []
-                model_ids = {
-                    str(item.get("id") or item.get("root") or "").strip()
-                    for item in rows
-                    if isinstance(item, dict)
-                }
-                model_ids.discard("")
-                if model_ids and model not in model_ids:
-                    return {
-                        "success": False,
-                        "status": "model_not_found",
-                        "status_code": models_response.status_code,
-                        "latency_ms": round((time.perf_counter() - started) * 1000, 1),
-                        "error": "cloud reviewer model identity was not returned by /models",
-                        "provider": urlsplit(api_base).netloc,
-                        "model": model,
-                        "revision": revision,
+            try:
+                models_response = await asyncio.wait_for(
+                    client.get(f"{api_base}/models", headers=headers), timeout=3.0
+                )
+                payload = models_response.json() if models_response.is_success else None
+                rows = payload.get("data") if isinstance(payload, dict) else None
+                if isinstance(rows, list):
+                    model_ids = {
+                        str(item.get("id") or item.get("root") or "").strip()
+                        for item in rows
+                        if isinstance(item, dict)
                     }
-            elif models_response.status_code not in {401, 403, 404, 405}:
-                latency_ms = round((time.perf_counter() - started) * 1000, 1)
-                return {
-                    "success": False,
-                    "status": "http_error",
-                    "status_code": models_response.status_code,
-                    "latency_ms": latency_ms,
-                    "error": f"cloud reviewer returned HTTP {models_response.status_code} for /models",
-                    "provider": urlsplit(api_base).netloc,
-                    "model": model,
-                    "revision": revision,
-                }
+                    model_ids.discard("")
+            except (TimeoutError, httpx.HTTPError, ValueError):
+                # The chat endpoint can still identify the requested model.
+                pass
 
-            # A catalog response alone does not prove that the account can use
-            # this exact model.  Keep the probe deliberately tiny, but exercise
-            # the same chat-completions route used by the runtime reviewer.
-            response = await client.post(
-                f"{api_base}/chat/completions",
-                headers=headers,
-                json={
+            probe = apply_non_thinking_request_controls(
+                model,
+                {
                     "model": model,
                     "messages": [
                         {
@@ -1299,8 +1282,14 @@ async def test_high_risk_review_connection(req: CloudReviewerTestRequest):
                         }
                     ],
                     "temperature": 0,
-                    "max_tokens": 2,
+                    "max_tokens": 16,
+                    "stream": False,
                 },
+            )
+            if supports_provider_thinking_disable(model):
+                probe = provider_non_thinking_extra_body(probe)
+            response = await client.post(
+                f"{api_base}/chat/completions", headers=headers, json=probe
             )
         latency_ms = round((time.perf_counter() - started) * 1000, 1)
         if not response.is_success:
@@ -1316,18 +1305,32 @@ async def test_high_risk_review_connection(req: CloudReviewerTestRequest):
             }
         completion_payload = response.json()
         choices = completion_payload.get("choices") if isinstance(completion_payload, dict) else []
-        if not isinstance(choices, list) or not choices:
+        choice = choices[0] if isinstance(choices, list) and choices else None
+        message = choice.get("message") if isinstance(choice, dict) else None
+        content = message.get("content") if isinstance(message, dict) else None
+        returned = completion_payload.get("model") if isinstance(completion_payload, dict) else None
+        listed = model in model_ids
+        # Keep chat-only compatibility for providers with no catalog. A nonempty
+        # catalog omitting the requested ID requires explicit confirmation in chat.
+        failure = None
+        if not isinstance(content, str) or not content.strip():
+            failure = ("invalid_response", "对话接口没有返回有效的回复内容")
+        elif returned is not None and (not isinstance(returned, str) or returned.strip() != model):
+            failure = ("model_identity_mismatch", "对话接口返回的模型 ID 与配置不一致")
+        elif model_ids and not listed and returned is None:
+            failure = ("model_identity_missing", "模型列表未列出该模型，且对话响应未返回模型 ID")
+        if failure:
             return {
                 "success": False,
-                "status": "invalid_response",
+                "status": failure[0],
                 "status_code": response.status_code,
                 "latency_ms": latency_ms,
-                "error": "cloud reviewer chat probe returned no choices",
+                "error": failure[1],
                 "provider": urlsplit(api_base).netloc,
                 "model": model,
                 "revision": revision,
             }
-        identity_source = "models_and_chat_probe" if model_ids else "chat_probe"
+        identity_source = "models_and_chat_probe" if listed else "chat_probe"
         verification = save_cloud_reviewer_verification(
             api_base=api_base,
             model=model,
