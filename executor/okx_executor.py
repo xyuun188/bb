@@ -51,6 +51,7 @@ from services.entry_profit_risk_sizing import (
     reconcile_profit_risk_sizing,
     select_okx_leverage_tier,
     stop_gap_stressed_loss_fraction,
+    training_return_budget_resize,
     uplift_profit_risk_sizing_to_exchange_minimum,
 )
 from services.exchange_position_state import parse_exchange_position_snapshot
@@ -2220,6 +2221,37 @@ class OKXExecutor(AbstractExecutor):
                         f"系统已把原计划 {market_size_adjustment['original_planned_order_contracts']:g} 张"
                         f"缩到 {order_quantity:g} 张后提交。"
                     )
+                # Only a failed training return budget can reach here with a
+                # rejection. Never relax the account, size or protection caps.
+                if rejection is not None and self.executor_mode == "paper":
+                    resize = training_return_budget_resize(
+                        decision,
+                        maximum_contracts=order_quantity,
+                        minimum_contracts=minimum_contracts,
+                        contract_step=self._amount_step(market),
+                        notional_per_contract=contract_size * price,
+                        limit_price=bounded_entry_limit,
+                    )
+                    if resize is not None:
+                        order_quantity = resize["selected_contracts"]
+                        base_quantity = order_quantity * contract_size
+                        okx_order_rules.update(
+                            self._entry_order_rule_snapshot(
+                                market,
+                                price=price,
+                                balance=balance,
+                                leverage=decision.suggested_leverage,
+                                planned_notional_usdt=position_value,
+                                final_contracts=order_quantity,
+                                fill_risk_price=fill_risk_price,
+                                authorized_fill_ceiling_usdt=self._sizing_fill_ceiling(decision),
+                            )
+                        )
+                        okx_order_rules["training_return_budget_resize"] = resize
+                        order_resize_note = (
+                            f"模拟训练按费后收益预算从 {resize['original_contracts']:g} 张"
+                            f"缩至 {order_quantity:g} 张，按新数量复核后提交。"
+                        )
                 okx_order_rules["account_order_within_max_size"] = (
                     order_quantity <= account_max
                 )

@@ -109,6 +109,7 @@ def solve_size_aware_positive_expected_net(
     stressed_loss_fraction: float = 0.0,
     minimum_expected_profit_usdt: float = 0.0,
     minimum_expected_profit_to_stress: float = 0.0,
+    adverse_move_pct: float = 0.0,
 ) -> dict[str, Any]:
     """Maximize expected net profit within the risk budget and native book.
 
@@ -356,12 +357,15 @@ def solve_size_aware_positive_expected_net(
         return result
     return_profitable = [candidate for candidate in evaluated if passes_return_gate(candidate)]
     profitable = [candidate for candidate in evaluated if passes_selection_gate(candidate)]
+    # Rank only already eligible sizes. Keep the audited distribution intact:
+    # the independent price guard debits the actual adverse move at submission.
+    drift = max(_safe_float(adverse_move_pct, 0.0), 0.0)
     selection_pool = profitable or return_profitable or evaluated
     selected = (
         max(
             selection_pool,
             key=lambda candidate: (
-                candidate["notional"] * candidate["expected"] / 100.0,
+                candidate["notional"] * (candidate["expected"] - drift) / 100.0,
                 candidate["expected"],
                 -candidate["notional"],
             ),
@@ -369,6 +373,11 @@ def solve_size_aware_positive_expected_net(
         if profitable
         else min(evaluated, key=lambda candidate: candidate["notional"])
     )
+    if drift > 0.0:
+        result["selection_adverse_move_pct"] = drift
+        result["selection_net_after_move_usdt"] = (
+            selected["notional"] * (selected["expected"] - drift) / 100.0
+        )
     iterations = len(evaluated)
     reduced = selected["notional"] + 1e-9 < result["original_notional_usdt"]
 
@@ -928,6 +937,89 @@ def _training_quote_fingerprint(opportunity: dict[str, Any]) -> str:
             "cost": opportunity.get("execution_cost"),
         }
     )
+
+
+def _execution_slippage_floor_pct(distribution: dict[str, Any]) -> float:
+    distribution_transformations = _safe_dict(distribution.get("transformations"))
+    slippage_cost_basis = str(
+        distribution_transformations.get("authoritative_slippage_cost_basis") or ""
+    )
+    return (
+        max(
+            _safe_float(
+                distribution_transformations.get("authoritative_slippage_expected_pct"),
+                0.0,
+            ),
+            0.0,
+        )
+        if slippage_cost_basis == "expected"
+        else 0.0
+    )
+
+
+def training_return_budget_resize(
+    decision: DecisionOutput,
+    *,
+    maximum_contracts: float,
+    minimum_contracts: float,
+    contract_step: float,
+    notional_per_contract: float,
+    limit_price: float,
+) -> dict[str, float] | None:
+    """Propose a smaller lot on the authorized book; never grant execution permission."""
+    raw = _safe_dict(decision.raw_response)
+    sizing = _safe_dict(raw.get("profit_risk_sizing"))
+    check = _safe_dict(raw.get("entry_execution_price_check"))
+    snapshot = _safe_dict(decision.feature_snapshot)
+    side = _side(decision)
+    original = _safe_float(check.get("snapshot_price"), 0.0)
+    if not (
+        sizing.get("execution_scope") == "paper_only"
+        and sizing.get("paper_training_entry_mode") is True
+        and check.get("reason") == "paper_execution_quote_consumed_return_budget"
+        and side in {"long", "short"}
+        and snapshot.get("orderbook_asks")
+        and snapshot.get("orderbook_bids")
+        and min(original, limit_price, contract_step, notional_per_contract) > 0
+        and maximum_contracts > max(minimum_contracts, contract_step)
+    ):
+        return None
+    # Reserve drift to the first executable tick, not just the last ticker price.
+    # The final price guard checks the repriced (unadjusted) edge independently.
+    direction = 1 if side == "long" else -1
+    drift_pct = max(0.0, direction * (limit_price - original) / original * 100.0)
+    opportunity = _safe_dict(raw.get("opportunity_score"))
+    distribution = _safe_dict(opportunity.get("return_distribution_contract"))
+    step_value = contract_step * notional_per_contract
+    solution = solve_size_aware_positive_expected_net(
+        feature_snapshot=snapshot,
+        side=side,
+        maximum_notional_usdt=maximum_contracts * notional_per_contract,
+        minimum_notional_usdt=max(
+            minimum_contracts * notional_per_contract,
+            _safe_float(sizing.get("minimum_order_notional_usdt"), 0.0),
+        ),
+        contract_step_notional_usdt=step_value,
+        expected_net_return_pct=_safe_float(sizing.get("expected_net_return_pct"), float("nan"))
+        - drift_pct,
+        return_lcb_pct=_safe_float(sizing.get("return_lcb_pct"), float("nan")),
+        execution_cost=_safe_dict(sizing.get("execution_cost")),
+        execution_slippage_floor_pct=_execution_slippage_floor_pct(distribution),
+        require_positive_lcb=False,
+        minimum_expected_profit_usdt=PAPER_TRAINING_BOUNDED_MIN_EXPECTED_PROFIT_USDT,
+    )
+    if solution["production_eligible"] is not True:
+        return None
+    lots = round(solution["selected_notional_usdt"] / step_value)
+    selected = round(lots * contract_step, 12)
+    if not 0 < selected < maximum_contracts or selected < minimum_contracts:
+        return None
+    return {
+        "original_contracts": maximum_contracts,
+        "selected_contracts": selected,
+        "drift_pct": drift_pct,
+        "expected_profit_usdt": solution["expected_net_profit_usdt"],
+    }
 
 
 def reconcile_profit_risk_sizing(
@@ -2484,22 +2576,25 @@ class EntryProfitRiskSizingPolicy:
             )
         if not isfinite(return_lcb):
             return_lcb = _safe_float(normal_trade.get("objective_net_return_pct"), 0.0)
-        distribution_transformations = _safe_dict(distribution.get("transformations"))
-        slippage_cost_basis = str(
-            distribution_transformations.get("authoritative_slippage_cost_basis") or ""
-        )
-        execution_slippage_floor_pct = (
-            max(
-                _safe_float(
-                    distribution_transformations.get("authoritative_slippage_expected_pct"),
-                    0.0,
-                ),
-                0.0,
-            )
-            if slippage_cost_basis == "expected"
-            else 0.0
-        )
+        execution_slippage_floor_pct = _execution_slippage_floor_pct(distribution)
+        adverse_move_pct = 0.0
+        if training_mode and snapshot.get("orderbook_bids") and snapshot.get("orderbook_asks"):
+            basis = _safe_dict(raw.get("pre_execution_analysis_basis"))
+            check = _safe_dict(raw.get("pre_execution_price_check"))
+            original = _safe_float(basis.get("snapshot_price"), 0.0)
+            latest = _safe_float(check.get("latest_price"), 0.0)
+            if (
+                basis.get("validated") is True
+                and basis.get("symbol") == decision.symbol
+                and basis.get("action") == decision.action.value
+                and original > 0.0
+                and latest > 0.0
+                and _safe_float(check.get("snapshot_price"), 0.0) == original
+            ):
+                direction = 1 if side == "long" else -1
+                adverse_move_pct = max(0.0, direction * (latest - original) / original * 100.0)
         size_aware_solution = solve_size_aware_positive_expected_net(
+            adverse_move_pct=adverse_move_pct,
             feature_snapshot=snapshot,
             side=side,
             maximum_notional_usdt=target_notional,
