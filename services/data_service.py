@@ -4517,13 +4517,14 @@ class DataService:
                 return False
         except (TypeError, ValueError):
             return False
-        funding_time = data.get("funding_time")
-        if funding_time:
-            current_settlement = availability_timestamp(funding_time)
-            if current_settlement is None or current_settlement <= datetime.now(UTC):
-                return False
+        # Legacy snapshots only carry next_funding_time. A recent receipt
+        # cannot make the quoted rate valid past its first settlement.
+        next_funding = data.get("next_funding_time")
+        settlement = availability_timestamp(data.get("funding_time") or next_funding)
         return bool(
-            data.get("next_funding_time")
+            next_funding
+            and settlement is not None
+            and settlement > datetime.now(UTC)
             and data.get("funding_rate_observed_at")
         )
 

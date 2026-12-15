@@ -2678,9 +2678,13 @@ async def test_blocking_derivatives_read_refreshes_stale_cache() -> None:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("funding_age_seconds", [None, 1, 30])
+@pytest.mark.parametrize(
+    "funding_age_seconds, settlement_seconds",
+    [(None, 3600), (1, 3600), (30, 3600), (1, -1), (1, 0)],
+)
 async def test_final_derivatives_cache_age_uses_funding_receipt(
     funding_age_seconds,
+    settlement_seconds,
 ) -> None:
     service = _service()
     service._derivatives_update_interval = 20.0
@@ -2702,8 +2706,8 @@ async def test_final_derivatives_cache_age_uses_funding_receipt(
         "funding_data_available": True,
         "funding_rate": 0.0001,
         "funding_interval_minutes": 480.0,
-        "next_funding_time": (now + timedelta(hours=1)).isoformat(),
-        "funding_rate_observed_at": now.isoformat(),
+        "next_funding_time": (now + timedelta(seconds=settlement_seconds)).isoformat(),
+        "funding_rate_observed_at": (now - timedelta(seconds=31)).isoformat(),
     }
     if funding_age_seconds is not None:
         cached["funding_rate_received_at"] = (
@@ -2723,11 +2727,9 @@ async def test_final_derivatives_cache_age_uses_funding_receipt(
 
     service._refresh_derivatives_snapshot = refresh
 
-    result = await service._get_derivatives_snapshot(
-        "ETH/USDT", require_funding=True
-    )
+    result = await service._get_derivatives_snapshot("ETH/USDT", require_funding=True)
 
-    if funding_age_seconds == 1:
+    if funding_age_seconds == 1 and settlement_seconds > 0:
         assert calls == []
         assert result == cached
     else:
