@@ -3,7 +3,7 @@ from __future__ import annotations
 from contextlib import nullcontext
 from datetime import datetime
 
-from sqlalchemy import and_, func, literal, or_, select, text
+from sqlalchemy import and_, func, literal, or_, select, text, union_all
 from sqlalchemy.exc import IntegrityError
 
 from core.symbols import trading_symbol_variants
@@ -32,11 +32,16 @@ class TradeRepository(BaseRepository):
         # are being repaired.
         exchange_order_id = str(data.get("exchange_order_id") or "").strip()
         execution_mode = str(data.get("execution_mode") or "").strip()
-        if exchange_order_id and execution_mode and exchange_order_id not in {
-            "hold",
-            "rejected",
-            "no_position",
-        }:
+        if (
+            exchange_order_id
+            and execution_mode
+            and exchange_order_id
+            not in {
+                "hold",
+                "rejected",
+                "no_position",
+            }
+        ):
             bind = self.session.get_bind()
             if bind is not None and bind.dialect.name == "postgresql":
                 lock_identity = f"order-fact:{execution_mode}:{exchange_order_id}"
@@ -126,7 +131,11 @@ class TradeRepository(BaseRepository):
             if current in (None, "", {}, []):
                 setattr(order, field, incoming)
                 continue
-            if field == "okx_raw_fills" and isinstance(current, dict) and isinstance(incoming, dict):
+            if (
+                field == "okx_raw_fills"
+                and isinstance(current, dict)
+                and isinstance(incoming, dict)
+            ):
                 setattr(order, field, {**current, **incoming})
         incoming_status = str(data.get("status") or "").lower()
         current_status = str(getattr(order, "status", "") or "").lower()
@@ -313,7 +322,8 @@ class TradeRepository(BaseRepository):
         )
         result = await self.session.execute(stmt.order_by(Position.id.asc()))
         return [
-            row for row in result.scalars().all()
+            row
+            for row in result.scalars().all()
             if str(row.settlement_status or "") != "superseded_position_residual"
         ]
 
@@ -345,8 +355,10 @@ class TradeRepository(BaseRepository):
         result = await self.session.execute(stmt.order_by(Position.created_at.asc()))
         return list(result.scalars().all())
 
-    async def paper_guard_settlements(self, *, model_name: str, limit: int):
-        """Attribute reconciled OKX exits without changing the stored position owner."""
+    async def paper_guard_settlements(
+        self, *, model_name: str, limit: int, include_open: bool = False
+    ):
+        """Project verified paper exits and, for strategy snapshots, current model exposure."""
         verified_entry = (
             select(Order.id)
             .join(AIDecision, AIDecision.id == Order.decision_id)
@@ -376,35 +388,71 @@ class TradeRepository(BaseRepository):
             func.trim(Position.entry_exchange_order_id) != "",
             verified_entry,
         )
-        # A projected row keeps the ORM identity map and ordinary queries intact.
-        stmt = (
-            select(
-                literal(model_name).label("model_name"),
-                Position.id,
-                Position.execution_mode,
-                Position.symbol,
-                Position.side,
-                Position.is_open,
-                Position.created_at,
-                Position.closed_at,
-                Position.entry_exchange_order_id,
-                Position.close_exchange_order_id,
-                Position.settlement_status,
-                Position.settlement_source,
-                Position.settlement_raw,
-                Position.realized_pnl,
-                Position.quantity,
-                Position.entry_price,
-            )
-            .where(
-                Position.execution_mode == "paper",
-                Position.is_open.is_(False),
-                or_(Position.model_name == model_name, synced),
-            )
-            .order_by(Position.closed_at.desc().nullslast(), Position.created_at.desc())
-            .limit(limit)
+        closed = and_(
+            Position.is_open.is_(False),
+            or_(Position.model_name == model_name, synced),
         )
-        return (await self.session.execute(stmt)).all()
+        closed_stmt = select(
+            literal(model_name).label("model_name"),
+            Position.id.label("id"),
+            Position.execution_mode.label("execution_mode"),
+            Position.symbol.label("symbol"),
+            Position.side.label("side"),
+            Position.is_open.label("is_open"),
+            Position.created_at.label("created_at"),
+            Position.closed_at.label("closed_at"),
+            Position.entry_exchange_order_id.label("entry_exchange_order_id"),
+            Position.close_exchange_order_id.label("close_exchange_order_id"),
+            Position.settlement_status.label("settlement_status"),
+            Position.settlement_source.label("settlement_source"),
+            Position.settlement_raw.label("settlement_raw"),
+            Position.realized_pnl.label("realized_pnl"),
+            Position.quantity.label("quantity"),
+            Position.entry_price.label("entry_price"),
+            literal(0.0).label("unrealized_pnl"),
+        ).where(Position.execution_mode == "paper", closed)
+
+        if not include_open:
+            stmt = closed_stmt.order_by(
+                Position.closed_at.desc().nullslast(), Position.created_at.desc()
+            ).limit(limit)
+            return (await self.session.execute(stmt)).all()
+
+        # Always retain the latest bounded set of settlements independently from
+        # exposure rows; a large close history must never evict open PnL.
+        closed_ranked = select(
+            closed_stmt.subquery(),
+            func.row_number()
+            .over(order_by=text("closed_at DESC NULLS LAST, created_at DESC, id DESC"))
+            .label("row_rank"),
+        ).subquery()
+        closed_limited = select(
+            *[closed_ranked.c[name] for name in closed_stmt.selected_columns.keys()]
+        ).where(closed_ranked.c.row_rank <= limit)
+        open_stmt = select(
+            literal(model_name).label("model_name"),
+            Position.id.label("id"),
+            Position.execution_mode.label("execution_mode"),
+            Position.symbol.label("symbol"),
+            Position.side.label("side"),
+            Position.is_open.label("is_open"),
+            Position.created_at.label("created_at"),
+            Position.closed_at.label("closed_at"),
+            Position.entry_exchange_order_id.label("entry_exchange_order_id"),
+            Position.close_exchange_order_id.label("close_exchange_order_id"),
+            Position.settlement_status.label("settlement_status"),
+            Position.settlement_source.label("settlement_source"),
+            Position.settlement_raw.label("settlement_raw"),
+            Position.realized_pnl.label("realized_pnl"),
+            Position.quantity.label("quantity"),
+            Position.entry_price.label("entry_price"),
+            Position.unrealized_pnl.label("unrealized_pnl"),
+        ).where(
+            Position.execution_mode == "paper",
+            Position.is_open.is_(True),
+            Position.model_name == model_name,
+        )
+        return (await self.session.execute(union_all(closed_limited, open_stmt))).all()
 
     async def get_position_records(
         self,

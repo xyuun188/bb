@@ -9,6 +9,7 @@ from typing import Any
 from config.settings import ENSEMBLE_TRADER_NAME
 from db.repositories.trade_repo import TradeRepository
 from db.session import get_session_ctx
+from services.entry_performance_samples import guard_settlements
 from services.trade_fact_trust import closed_position_trade_fact_trusted
 
 SessionFactory = Callable[[], Any]
@@ -36,10 +37,12 @@ class DailyPerformanceService:
 
         selected_mode = "live" if mode == "live" else "paper"
         async with self._session_factory() as session:
-            rows = await self._trade_repository_factory(session).get_position_records(
+            rows = await guard_settlements(
+                self._trade_repository_factory(session),
                 execution_mode=selected_mode,
                 model_name=self._model_name,
                 limit=5000,
+                include_open=True,
             )
         return self.build_state(rows)
 

@@ -8,15 +8,26 @@ from typing import Any
 from services.trade_fact_trust import closed_position_trade_fact_trusted, split_exchange_order_ids
 
 
-async def guard_settlements(repository: Any, *, execution_mode: str, model_name: str, limit: int):
-    """Use proven paper entry ownership only for the model-scoped loss guards."""
+async def guard_settlements(
+    repository: Any,
+    *,
+    execution_mode: str,
+    model_name: str,
+    limit: int,
+    include_open: bool = False,
+):
+    """Use proven paper entry ownership for model-scoped performance guards."""
     load = getattr(repository, "paper_guard_settlements", None)
     if execution_mode == "paper" and model_name and callable(load):
-        return await load(model_name=model_name, limit=limit)
+        return await load(
+            model_name=model_name,
+            limit=limit,
+            include_open=include_open,
+        )
     return await repository.get_position_records(
         execution_mode=execution_mode,
         model_name=model_name,
-        is_open=False,
+        is_open=None if include_open else False,
         limit=limit,
     )
 

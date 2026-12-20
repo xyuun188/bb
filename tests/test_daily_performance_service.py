@@ -66,6 +66,7 @@ async def test_daily_performance_state_uses_today_closed_and_open_unrealized() -
         {
             "execution_mode": "paper",
             "model_name": "ensemble_trader",
+            "is_open": None,
             "limit": 5000,
         }
     ]

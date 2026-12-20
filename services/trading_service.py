@@ -7823,6 +7823,24 @@ class TradingService(ModelTrainingCoordinatorMixin):
             "execution_trade_calibration": context["execution_trade_calibration"],
         }
         if selected_mode == "paper":
+            # A learning-cache hit may retain historical strategy metadata, but
+            # it must never replace the latest execution-return evidence used
+            # by paper entry guards and sizing.
+            current_evidence.update(
+                {
+                    key: context[key]
+                    for key in (
+                        "side_performance",
+                        "side_performance_multiday",
+                        "side_quality",
+                        "today_total_pnl",
+                        "today_high_water_pnl",
+                        "drawdown_usdt",
+                        "drawdown_pressure",
+                    )
+                    if key in context
+                }
+            )
             current_evidence["paper_training_settlements"] = (
                 performance_values.get("paper_training_settlements")
                 if "paper_training_settlements"
@@ -10951,8 +10969,7 @@ class TradingService(ModelTrainingCoordinatorMixin):
                     == "paper_training_same_side_capacity_full"
                 )
                 skip_kind = (
-                    training_capacity.get("block_reason")
-                    or "paper_training_review_capacity_full"
+                    training_capacity.get("block_reason") or "paper_training_review_capacity_full"
                 )
                 reason = (
                     "同方向训练仓位已达上限，本次模拟训练信号继续用于观察。"

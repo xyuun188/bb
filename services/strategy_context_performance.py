@@ -45,14 +45,24 @@ class StrategyContextPerformanceService:
     async def recent(self, mode: str) -> dict[str, dict[str, Any]]:
         selected_mode = "live" if mode == "live" else "paper"
         async with self._session_factory() as session:
-            rows = await self._trade_repository_factory(session).get_position_records(
-                execution_mode=selected_mode,
-                model_name=self._model_name,
-                limit=self._position_limit,
-            )
+            repository = self._trade_repository_factory(session)
+            paper_rows = getattr(repository, "paper_guard_settlements", None)
+            if selected_mode == "paper" and self._model_name and callable(paper_rows):
+                # Match the guard's verified entry attribution, not the owner of each exit leg.
+                rows = await paper_rows(
+                    model_name=self._model_name, limit=self._position_limit, include_open=True
+                )
+            else:
+                rows = await repository.get_position_records(
+                    execution_mode=selected_mode,
+                    model_name=self._model_name,
+                    limit=self._position_limit,
+                )
         return {
             "daily_perf": self._daily_performance.build_state(rows),
             "today_side_perf": self._daily_side_performance.build(rows),
-            "multiday_side_perf": self._daily_side_performance.build_window(rows, lookback_days=5.0),
+            "multiday_side_perf": self._daily_side_performance.build_window(
+                rows, lookback_days=5.0
+            ),
             "symbol_side_perf": self._symbol_side_performance.build_profiles(rows),
         }
