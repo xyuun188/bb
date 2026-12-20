@@ -161,6 +161,18 @@ async def test_synced_exit_net_by_verified_paper_entry(side):
         assert day["today_realized_pnl"] == pytest.approx(-0.62460411, abs=1e-6)
         assert day["today_total_pnl"] == pytest.approx(1.37539589, abs=1e-6)
         assert snapshot["multiday_side_perf"][side]["count"] == 4
+        from services.daily_performance_service import DailyPerformanceService
+
+        # Standalone daily telemetry and the unified entry snapshot must agree
+        # on verified close ownership and fee-after PnL, while keeping open PnL
+        # separate from the closed-trade sample.
+        standalone = await DailyPerformanceService(
+            session_factory=sessions, model_name=model, clock=lambda: now
+        ).state("paper")
+        assert standalone == pytest.approx(day)
+        assert standalone["today_realized_pnl"] == pytest.approx(-0.62460411, abs=1e-6)
+        assert standalone["open_unrealized_pnl"] == pytest.approx(2.0)
+
         profile = snapshot["symbol_side_perf"][f"{symbol}|{side}"]
         assert profile["count"] == 4
         assert profile["pnl"] == pytest.approx(-0.62460411, abs=1e-6)
