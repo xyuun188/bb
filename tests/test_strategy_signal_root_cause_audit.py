@@ -608,3 +608,104 @@ def test_exchange_zero_capacity_classification_requires_terminal_unsubmitted_rec
     assert report["pre_sizing_guard_blocked_count"] == 0
     assert report["contract_validation_entry_count"] == 1
     assert report["contract_blocker_counts"]
+
+
+def _environment_recheck_refusal():
+    reason = (
+        "OKX 模拟合约复核未通过（okx_entry_live_execution_environment_incompatible: "
+        "environment_price_missing, execution_ticker_quote_incomplete），本次未提交订单。"
+    )
+    return SimpleNamespace(
+        action="long",
+        was_executed=False,
+        execution_reason=reason,
+        raw_llm_response={
+            "market_entry_instrument_recheck": {
+                "mode": "paper",
+                "available": False,
+                "source": "okx_private_account_and_live_execution_environment",
+                "reason": "okx_entry_live_execution_environment_incompatible",
+                "environment_compatibility_blockers": [
+                    "environment_price_missing",
+                    "execution_ticker_quote_incomplete",
+                ],
+            },
+            "decision_state_machine": {
+                "current_stage": "risk_check",
+                "current_status": "skipped",
+                "last_reason": reason,
+                "stages": [{"stage": "risk_check", "status": "skipped", "reason": reason}],
+            },
+        },
+    )
+
+
+def test_environment_recheck_refusal_keeps_market_evidence_warning():
+    report = StrategySignalRootCauseAuditService().summarize(
+        decisions=[_environment_recheck_refusal()],
+        shadows=[],
+        ml_status={},
+    )
+    assert report["status"] == "warning"
+    assert report["pre_sizing_blocker_counts"] == {
+        "okx_entry_live_execution_environment_incompatible": 1,
+    }
+    assert report["contract_validation_entry_count"] == 0
+    assert report["contract_blocker_counts"] == {}
+    assert report["can_force_open"] is False
+
+
+@pytest.mark.parametrize(
+    "corruption",
+    [
+        "executed",
+        "unknown",
+        "sizing",
+        "stage",
+        "reason",
+        "submitted",
+        "missing_probe",
+        "available",
+        "mode",
+        "source",
+        "probe_reason",
+        "blockers",
+    ],
+)
+def test_environment_recheck_never_masks_execution_or_unproven_refusal(corruption):
+    decision = _environment_recheck_refusal()
+    raw = decision.raw_llm_response
+    machine = raw["decision_state_machine"]
+    probe = raw["market_entry_instrument_recheck"]
+    if corruption == "executed":
+        decision.was_executed = True
+    elif corruption == "unknown":
+        decision.was_executed = None
+    elif corruption == "sizing":
+        raw["profit_risk_sizing"] = {"final_notional_usdt": 100}
+    elif corruption == "stage":
+        machine["current_stage"] = "exchange_submit"
+    elif corruption == "reason":
+        machine["last_reason"] = "different reason"
+    elif corruption == "submitted":
+        machine["stages"].append({"stage": "exchange_submit"})
+    elif corruption == "missing_probe":
+        raw.pop("market_entry_instrument_recheck")
+    elif corruption == "available":
+        probe["available"] = True
+    elif corruption == "mode":
+        probe["mode"] = "live"
+    elif corruption == "source":
+        probe["source"] = "unverified"
+    elif corruption == "probe_reason":
+        probe["reason"] = "unknown"
+    elif corruption == "blockers":
+        probe["environment_compatibility_blockers"] = []
+    report = StrategySignalRootCauseAuditService().summarize(
+        decisions=[decision],
+        shadows=[],
+        ml_status={},
+    )
+    assert report["pre_sizing_guard_blocked_count"] == 0
+    assert report["contract_validation_entry_count"] == 1
+    assert report["contract_blocker_counts"]

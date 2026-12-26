@@ -346,6 +346,36 @@ def _pre_sizing_guard_blocker(row: Any, raw: dict[str, Any] | None = None) -> st
         ):
             return "okx_account_max_open_zero"
         return None
+    if reason.startswith("OKX 模拟合约复核未通过（"):
+        from services.entry_price_guard import entry_environment_reason
+
+        data = _safe_dict(raw)
+        probe = _safe_dict(data.get("market_entry_instrument_recheck"))
+        machine = _safe_dict(data.get("decision_state_machine"))
+        code = "okx_entry_live_execution_environment_incompatible"
+        blockers = probe.get("environment_compatibility_blockers")
+        detail = entry_environment_reason(code, blockers)
+        if (
+            getattr(row, "was_executed", None) is False
+            and data.get("profit_risk_sizing") in (None, {})
+            and probe.get("mode") == "paper"
+            and probe.get("available") is False
+            and probe.get("source") == "okx_private_account_and_live_execution_environment"
+            and probe.get("reason") == code
+            and isinstance(blockers, list)
+            and detail != code
+            and reason == f"OKX 模拟合约复核未通过（{detail}），本次未提交订单。"
+            and machine.get("current_stage") == "risk_check"
+            and machine.get("current_status") == "skipped"
+            and machine.get("last_reason") == reason
+            and not any(
+                isinstance(stage, dict)
+                and stage.get("stage") in {"exchange_submit", "exchange_confirm", "local_sync"}
+                for stage in machine.get("stages") or []
+            )
+        ):
+            return code
+        return None
     markers = (
         (
             "authoritative pre-order execution facts are incomplete",
