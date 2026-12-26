@@ -109,7 +109,7 @@ class StrategySignalRootCauseAuditService:
             if observation_only_reason is not None:
                 observation_only_counts[observation_only_reason] += 1
                 continue
-            pre_sizing_blocker = _pre_sizing_guard_blocker(row)
+            pre_sizing_blocker = _pre_sizing_guard_blocker(row, raw)
             if pre_sizing_blocker is not None:
                 pre_sizing_blocker_counts[pre_sizing_blocker] += 1
                 continue
@@ -319,7 +319,7 @@ def _observation_only_guard_blocker(row: Any, raw: dict[str, Any]) -> str | None
     return reason.strip() or None if isinstance(reason, str) else None
 
 
-def _pre_sizing_guard_blocker(row: Any) -> str | None:
+def _pre_sizing_guard_blocker(row: Any, raw: dict[str, Any] | None = None) -> str | None:
     """Classify terminal guards that ran before any sizing contract existed."""
 
     if bool(getattr(row, "was_executed", False)):
@@ -327,6 +327,24 @@ def _pre_sizing_guard_blocker(row: Any) -> str | None:
     reason = str(getattr(row, "execution_reason", None) or "").strip()
     lowered = reason.lower()
     if not lowered:
+        return None
+    if "OKX 账户当前该合约方向最大可开数量为 0 张，未提交订单" in reason:
+        data = _safe_dict(raw)
+        machine = _safe_dict(data.get("decision_state_machine"))
+        if (
+            getattr(row, "was_executed", None) is False
+            and data.get("profit_risk_sizing") in (None, {})
+            and machine.get("current_stage") == "risk_check"
+            and machine.get("current_status") == "failed"
+            and machine.get("last_reason_code") == "RISK_CAPACITY"
+            and machine.get("last_reason") == reason
+            and not any(
+                isinstance(stage, dict)
+                and stage.get("stage") in {"exchange_submit", "exchange_confirm", "local_sync"}
+                for stage in machine.get("stages") or []
+            )
+        ):
+            return "okx_account_max_open_zero"
         return None
     markers = (
         (

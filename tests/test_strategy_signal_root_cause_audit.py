@@ -534,3 +534,77 @@ def test_training_refusal_does_not_hide_execution_or_conflicting_evidence(code, 
     assert report["training_guard_blocked_count"] == 0
     assert report["contract_validation_entry_count"] == 1
     assert report["contract_blocker_counts"]
+
+
+def _exchange_capacity_refusal():
+    reason = (
+        "动态费后收益风险预算生成失败，本次 entry 失败关闭："
+        "OKX 账户当前该合约方向最大可开数量为 0 张，未提交订单；"
+        "系统将自动复查额度，不影响其他合约或方向。"
+    )
+    return SimpleNamespace(
+        action="long",
+        was_executed=False,
+        execution_reason=reason,
+        raw_llm_response={
+            "decision_state_machine": {
+                "current_stage": "risk_check",
+                "current_status": "failed",
+                "last_reason": reason,
+                "last_reason_code": "RISK_CAPACITY",
+                "stages": [{"stage": "risk_check", "status": "failed", "reason": reason}],
+            }
+        },
+    )
+
+
+def test_exchange_zero_capacity_is_reported_as_pre_sizing_refusal():
+    report = StrategySignalRootCauseAuditService().summarize(
+        decisions=[_exchange_capacity_refusal()],
+        shadows=[],
+        ml_status={},
+    )
+    assert report["status"] == "warning"
+    assert report["pre_sizing_blocker_counts"] == {"okx_account_max_open_zero": 1}
+    assert report["contract_validation_entry_count"] == 0
+    assert report["contract_blocker_counts"] == {}
+
+
+@pytest.mark.parametrize(
+    "corruption",
+    [
+        "executed",
+        "unknown",
+        "sizing",
+        "wrong_stage",
+        "reason",
+        "code",
+        "submitted",
+    ],
+)
+def test_exchange_zero_capacity_classification_requires_terminal_unsubmitted_record(corruption):
+    decision = _exchange_capacity_refusal()
+    raw = decision.raw_llm_response
+    machine = raw["decision_state_machine"]
+    if corruption == "executed":
+        decision.was_executed = True
+    elif corruption == "unknown":
+        decision.was_executed = None
+    elif corruption == "sizing":
+        raw["profit_risk_sizing"] = {"final_notional_usdt": 100}
+    elif corruption == "wrong_stage":
+        machine["current_stage"] = "exchange_submit"
+    elif corruption == "reason":
+        machine["last_reason"] = "different reason"
+    elif corruption == "code":
+        machine["last_reason_code"] = "SIGNAL_ENTRY"
+    elif corruption == "submitted":
+        machine["stages"].append({"stage": "exchange_submit"})
+    report = StrategySignalRootCauseAuditService().summarize(
+        decisions=[decision],
+        shadows=[],
+        ml_status={},
+    )
+    assert report["pre_sizing_guard_blocked_count"] == 0
+    assert report["contract_validation_entry_count"] == 1
+    assert report["contract_blocker_counts"]

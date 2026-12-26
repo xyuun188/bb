@@ -110,6 +110,10 @@ async def collect_scan_report(
         if truncated and scan_limit is not None:
             positions = positions[:scan_limit]
         for position in positions:
+            # Retired duplicate projections intentionally keep their original
+            # missing links. Re-linking them would revive an obsolete fact.
+            if position.settlement_status == "superseded_position_residual":
+                continue
             if not str(getattr(position, "entry_exchange_order_id", "") or "").strip():
                 order = await _matching_order(session, position, entry=True)
                 if order is not None:
@@ -320,9 +324,7 @@ def _classify_plan(plan: PositionFactLinkPlan) -> dict[str, Any]:
     if order_time is None:
         reasons.append("missing_order_filled_at")
     if reference_time is not None and order_time is not None:
-        delta = abs(
-            (_ensure_aware(order_time) - _ensure_aware(reference_time)).total_seconds()
-        )
+        delta = abs((_ensure_aware(order_time) - _ensure_aware(reference_time)).total_seconds())
         if delta > MATCH_WINDOW_SECONDS:
             reasons.append("order_outside_match_window")
     if plan.link_kind == "entry" and str(plan.old_entry_exchange_order_id or "").strip():

@@ -238,3 +238,37 @@ async def test_position_fact_link_scan_respects_existing_okx_inst_id(
         assert report.diagnostics[0]["reason"] == "missing_matching_entry_order"
     finally:
         await close_db()
+
+
+@pytest.mark.asyncio
+async def test_retired_position_is_never_proposed_for_link_repair(tmp_path, monkeypatch):
+    await close_db()
+    monkeypatch.setattr(
+        settings, "database_url", f"sqlite+aiosqlite:///{(tmp_path / 'retired.db').as_posix()}"
+    )
+    await init_db()
+    try:
+        async with get_session_ctx() as session:
+            position = Position(
+                model_name="ensemble_trader",
+                execution_mode="paper",
+                symbol="ETH/USDT",
+                side="short",
+                quantity=1,
+                entry_price=100,
+                current_price=101,
+                realized_pnl=-1,
+                is_open=False,
+                closed_at=datetime.now(UTC),
+                settlement_status="superseded_position_residual",
+            )
+            session.add(position)
+            await session.flush()
+            position_id = position.id
+        for ids in [(), (position_id,)]:
+            report = await collect_scan_report(position_ids=ids)
+            assert report.candidate_link_count == 0
+            assert report.plans == []
+            assert report.manual_review_count == 0
+    finally:
+        await close_db()
