@@ -283,11 +283,14 @@ def _list_of_dicts(value: Any) -> list[dict[str, Any]]:
 
 
 def _authoritative_entry_fee_available(order: Order) -> bool:
-    """Require a linked OKX fill fact before treating an entry fee as complete."""
+    """Accept complete fees from filled or confirmed terminal partial entries."""
+
+    from services.okx_order_fact_sync import is_confirmed_terminal_partial_order
 
     raw = _dict_value(order.okx_raw_fills)
     return bool(
-        str(order.exchange_order_id or "").strip()
+        (order.status == OrderStatus.FILLED.value or is_confirmed_terminal_partial_order(order))
+        and str(order.exchange_order_id or "").strip()
         and raw.get("fee_abs") is not None
         and (
             raw.get("fills_history_confirmed") is True
@@ -2804,16 +2807,12 @@ class OkxSyncService:
                 dict.fromkeys(original_entry_contract_gaps)
             )
             original_entry_contract_complete = bool(
-                entry_order_ids
-                and entry_orders_by_decision
-                and not original_entry_contract_gaps
+                entry_order_ids and entry_orders_by_decision and not original_entry_contract_gaps
             )
             entry_fee_evidence_complete = bool(
                 entry_orders
                 and all(
-                    order is not None
-                    and order.status == OrderStatus.FILLED.value
-                    and _authoritative_entry_fee_available(order)
+                    order is not None and _authoritative_entry_fee_available(order)
                     for order in entry_orders
                 )
             )

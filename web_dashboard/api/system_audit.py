@@ -53,7 +53,7 @@ from services.model_training_registry import (
     build_model_training_registry,
     local_ml_entry_profitability,
 )
-from services.model_training_state import ModelTrainingStateStore
+from services.model_training_state import ModelTrainingStateStore, training_result_failed
 from services.okx_authoritative_sync import OkxAuthoritativeSyncService
 from services.okx_integrity_gate import (
     okx_integrity_has_current_blocking_issue,
@@ -112,7 +112,7 @@ SYSTEM_AUDIT_LATEST_FILE = "system_audit_latest.json"
 # Persisted snapshots are an optimization only.  Bump this whenever the
 # audit classification or safety contract changes so an older snapshot cannot
 # replay obsolete blockers after deployment.
-SYSTEM_AUDIT_SCHEMA_VERSION = "2026-11-09.v3"
+SYSTEM_AUDIT_SCHEMA_VERSION = "2026-12-26.runtime-training-health.v4"
 POSITION_PRICE_SPLIT_WARN_PCT = 0.03
 POSITION_PNL_SPLIT_WARN_USDT = 0.5
 OKX_RECONCILIATION_CACHE_TTL_SECONDS = 120
@@ -228,9 +228,7 @@ SYSTEM_AUDIT_SECTION_TIMEOUT_OVERRIDES = {
     "visible_text_encoding": 60.0,
     "runtime_text_integrity": 60.0,
 }
-PRIORITY_AUDIT_KEYS = (
-    "trade_execution_contract",
-)
+PRIORITY_AUDIT_KEYS = ("trade_execution_contract",)
 REQUIRED_AUDIT_KEYS = (
     "position_capacity_release",
     "model_training",
@@ -239,9 +237,7 @@ REQUIRED_AUDIT_KEYS = (
 # DB scan. Each card records its own generation time so a stale structure can
 # never be replayed forever just because the enclosing snapshot was refreshed.
 REQUIRED_AUDIT_GENERATED_AT_KEY = "required_audit_generated_at"
-EARLY_DB_AUDIT_KEYS = (
-    "production_source_health",
-)
+EARLY_DB_AUDIT_KEYS = ("production_source_health",)
 DB_AUDIT_KEYS = (
     # This card feeds the entry/risk nodes. Run it before slow historical
     # reports so a queue delay cannot be presented as a capacity violation.
@@ -330,11 +326,14 @@ _system_audit_refresh_task: asyncio.Task[Any] | None = None
 _system_audit_subprocess_task: asyncio.Task[dict[str, Any]] | None = None
 _okx_authoritative_sync_cache: tuple[datetime, dict[str, Any]] | None = None
 _system_audit_collect_lock: asyncio.Lock | None = None
-_trade_execution_contract_cache: tuple[
-    float,
-    tuple[int, int],
-    dict[str, Any],
-] | None = None
+_trade_execution_contract_cache: (
+    tuple[
+        float,
+        tuple[int, int],
+        dict[str, Any],
+    ]
+    | None
+) = None
 _trade_execution_contract_report_task: asyncio.Task[dict[str, Any]] | None = None
 _trade_execution_contract_report_lock: asyncio.Lock | None = None
 
@@ -367,9 +366,7 @@ def _training_scheduler_scope(state: dict[str, Any]) -> dict[str, Any]:
     required_stale = sorted(stale_scheduler_ids & REQUIRED_TRAINING_SCHEDULER_IDS)
     optional_stale = sorted(stale_scheduler_ids & OPTIONAL_TRAINING_SCHEDULER_IDS)
     unknown_stale = sorted(
-        stale_scheduler_ids
-        - REQUIRED_TRAINING_SCHEDULER_IDS
-        - OPTIONAL_TRAINING_SCHEDULER_IDS
+        stale_scheduler_ids - REQUIRED_TRAINING_SCHEDULER_IDS - OPTIONAL_TRAINING_SCHEDULER_IDS
     )
     return {
         "stale_scheduler_ids": sorted(stale_scheduler_ids),
@@ -548,9 +545,7 @@ def _is_optional_cloud_model_row(row: dict[str, Any]) -> bool:
         for key in ("name", "role", "slot", "route", "route_id")
     )
     configured_model = str(getattr(settings, "high_risk_review_model", "") or "").strip().lower()
-    configured_base = str(
-        getattr(settings, "high_risk_review_api_base", "") or ""
-    ).strip().lower()
+    configured_base = str(getattr(settings, "high_risk_review_api_base", "") or "").strip().lower()
     return bool(
         "review" in route_name
         or "high_risk" in route_name
@@ -988,15 +983,10 @@ def _trade_execution_contract_observation_only(details: dict[str, Any]) -> bool:
         summary.get("direction_concentration_alert") is True
         and policy.get("paper_direction_concentration_is_execution_quota") is False
     )
-    single_family_count = _safe_int_value(
-        summary.get("single_family_authorized_entry_count")
-    )
+    single_family_count = _safe_int_value(summary.get("single_family_authorized_entry_count"))
     single_family_observation = bool(
         single_family_count > 0
-        and _safe_int_value(
-            policy.get("paper_entry_requires_independent_quant_family_count")
-        )
-        == 1
+        and _safe_int_value(policy.get("paper_entry_requires_independent_quant_family_count")) == 1
     )
     return bool(
         not details.get("error")
@@ -1239,9 +1229,7 @@ def _phase3_preflight_needs_live_refresh(
         readiness = _load_phase3_model_server_readiness_latest_report()
         readiness_at = _report_checked_at(readiness)
         persisted_at = _report_checked_at(report)
-        if readiness_at is not None and (
-            persisted_at is None or readiness_at > persisted_at
-        ):
+        if readiness_at is not None and (persisted_at is None or readiness_at > persisted_at):
             return True, "model_readiness_newer_than_preflight"
         if report_age_seconds is None or report_age_seconds > 5 * 60:
             return True, "model_blocker_snapshot_older_than_live_probe_window"
@@ -1304,11 +1292,7 @@ def _phase3_dynamic_return_gate_status() -> dict[str, Any]:
         go_no_go_fresh
         and preflight_fresh
         and not ready
-        and (
-            go_status == "no_go"
-            or not can_resume_paper
-            or bool(go_no_go_details.get("blockers"))
-        )
+        and (go_status == "no_go" or not can_resume_paper or bool(go_no_go_details.get("blockers")))
     )
     return {
         "ready": ready,
@@ -1391,8 +1375,7 @@ async def _acquire_shared_audit_slot(
     remaining = deadline - time.perf_counter()
     if remaining <= 0:
         raise TimeoutError(
-            "system audit collection budget exhausted before "
-            f"section {key} acquired a shared slot"
+            f"system audit collection budget exhausted before section {key} acquired a shared slot"
         )
     try:
         await asyncio.wait_for(semaphore.acquire(), timeout=remaining)
@@ -1431,8 +1414,7 @@ async def _run_audit_specs(
                     remaining = deadline - time.perf_counter()
                     if remaining <= 0:
                         raise TimeoutError(
-                            "system audit collection budget exhausted before "
-                            f"section {key} started"
+                            f"system audit collection budget exhausted before section {key} started"
                         )
                     section_timeout = min(section_timeout, remaining)
                 results[key] = await _audit_maybe_async(
@@ -1465,8 +1447,7 @@ async def _run_audit_specs(
                     remaining = deadline - time.perf_counter()
                     if remaining <= 0:
                         raise TimeoutError(
-                            "system audit collection budget exhausted before "
-                            f"section {key} started"
+                            f"system audit collection budget exhausted before section {key} started"
                         )
                     section_timeout = min(section_timeout, remaining)
                 return key, await _audit_maybe_async(
@@ -1698,7 +1679,7 @@ def _load_trading_runtime_audit_window() -> dict[str, Any]:
         "started_at_iso": _iso(started_at),
         "heartbeat_at": heartbeat_at,
         "heartbeat_at_iso": _iso(heartbeat_at),
-        "running": bool(payload.get("running", False)),
+        "running": payload.get("running") if isinstance(payload.get("running"), bool) else None,
         "paused": bool(payload.get("paused", False)),
         "mode": payload.get("mode"),
         "decision_interval": payload.get("decision_interval"),
@@ -1765,6 +1746,8 @@ async def _trade_loop_audit() -> dict[str, Any]:
     runtime_heartbeat_fresh = (
         heartbeat_age_seconds is not None and heartbeat_age_seconds <= heartbeat_fresh_seconds
     )
+    runtime_inactive = runtime_window.get("running") is False
+    runtime_unavailable = not isinstance(runtime_window.get("running"), bool)
     runtime_running = bool(runtime_window.get("running")) and runtime_heartbeat_fresh
     stale_runtime_heartbeat = bool(runtime_window.get("running")) and not runtime_heartbeat_fresh
     market_analysis_paused = (
@@ -1776,14 +1759,13 @@ async def _trade_loop_audit() -> dict[str, Any]:
     dynamic_return_gate = (
         _phase3_dynamic_return_gate_status() if not runtime_running else {"ready": False}
     )
-    execution_mode = str(
-        runtime_window.get("mode") or control_state.get("mode") or "paper"
-    ).lower()
-    controlled_no_go = (
-        execution_mode == "live" and bool(dynamic_return_gate.get("controlled_no_go"))
+    execution_mode = str(runtime_window.get("mode") or control_state.get("mode") or "paper").lower()
+    controlled_no_go = execution_mode == "live" and bool(
+        dynamic_return_gate.get("controlled_no_go")
     )
     stalled = (
-        not controlled_no_go
+        bool(runtime_window.get("running"))
+        and not controlled_no_go
         and not market_analysis_paused
         and not cold_start
         and (recent_count == 0 or (latest_decision_age is not None and latest_decision_age > 600))
@@ -1799,7 +1781,8 @@ async def _trade_loop_audit() -> dict[str, Any]:
         and runtime_heartbeat_fresh
     )
     status = _status_from_counts(
-        critical=stalled,
+        critical=(runtime_inactive or runtime_unavailable or stale_runtime_heartbeat or stalled)
+        and not controlled_no_go,
         warning=(
             bool(dynamic_return_gate.get("ready"))
             or controlled_no_go
@@ -1833,9 +1816,16 @@ async def _trade_loop_audit() -> dict[str, Any]:
         )
     elif controlled_no_go:
         summary = (
-        "Trading is intentionally stopped by a fresh Phase 3 operator control; "
-        "model promotion No-Go does not by itself stop paper sampling."
+            "Trading is intentionally stopped by a fresh Phase 3 operator control; "
+            "model promotion No-Go does not by itself stop paper sampling."
         )
+    if not controlled_no_go:
+        if runtime_unavailable:
+            summary = "交易运行状态不可用，请检查运行时心跳文件和服务状态。"
+        elif runtime_inactive:
+            summary = "交易运行时报告已停止，请核对服务停止原因和恢复条件。"
+        elif stale_runtime_heartbeat:
+            summary = "交易运行时报告运行中，但心跳已过期，请核对进程和调度状态。"
     return _audit_card(
         "trade_loop",
         "交易闭环",
@@ -1856,6 +1846,8 @@ async def _trade_loop_audit() -> dict[str, Any]:
             "controlled_no_go": controlled_no_go,
             "production_gate_controls_runtime": execution_mode == "live",
             "dynamic_return_gate": dynamic_return_gate,
+            "runtime_inactive": runtime_inactive,
+            "runtime_unavailable": runtime_unavailable,
             "stale_runtime_heartbeat": stale_runtime_heartbeat,
             "runtime_heartbeat_fresh": runtime_heartbeat_fresh,
             "runtime_age_seconds": (
@@ -2881,9 +2873,7 @@ async def _position_price_integrity_audit() -> dict[str, Any]:
                             "local_quantity": round(_safe_float(position.quantity), 8),
                             "local_entry_price": round(_safe_float(position.entry_price), 8),
                             "local_price": round(_safe_float(position.current_price), 8),
-                            "local_unrealized_pnl": round(
-                                _safe_float(position.unrealized_pnl), 8
-                            ),
+                            "local_unrealized_pnl": round(_safe_float(position.unrealized_pnl), 8),
                             "root_cause": "local_position_pending_okx_close_sync",
                         }
                     )
@@ -2965,9 +2955,7 @@ async def _position_price_integrity_audit() -> dict[str, Any]:
                         "symbol": key[0],
                         "side": key[1],
                         "okx_contracts": round(_safe_float(snapshot.get("contracts")), 8),
-                        "okx_contract_size": round(
-                            _safe_float(snapshot.get("contract_size")), 8
-                        ),
+                        "okx_contract_size": round(_safe_float(snapshot.get("contract_size")), 8),
                         "root_cause": "okx_open_position_pending_local_sync",
                     }
                 )
@@ -3840,6 +3828,7 @@ async def _load_trade_execution_contract_report() -> dict[str, Any]:
 
     global _trade_execution_contract_cache, _trade_execution_contract_report_task
     cache_key = (TRADE_EXECUTION_CONTRACT_AUDIT_HOURS, TRADE_EXECUTION_CONTRACT_AUDIT_LIMIT)
+
     def _cached_report() -> dict[str, Any] | None:
         cached = _trade_execution_contract_cache
         if cached is None:
@@ -4041,10 +4030,7 @@ async def _trade_execution_contract_audit() -> dict[str, Any]:
     single_family_count = int(summary.get("single_family_authorized_entry_count") or 0)
     coverage_complete = report.get("coverage_complete", True) is True
     warning = bool(
-        fill_sync_pending
-        or direction_alert
-        or single_family_count
-        or not coverage_complete
+        fill_sync_pending or direction_alert or single_family_count or not coverage_complete
     )
     return _audit_card(
         "trade_execution_contract",
@@ -4619,14 +4605,10 @@ async def _model_training_audit() -> dict[str, Any]:
     local_tools_status = str(local_tools.get("status") or "").lower()
     data_collection_status = str(data_status.get("status") or "").lower()
     data_collection_freshness = _safe_dict(data_status.get("freshness"))
-    data_collection_stale = (
-        data_collection_status == "stale"
-        or bool(data_collection_freshness.get("is_stale"))
+    data_collection_stale = data_collection_status == "stale" or bool(
+        data_collection_freshness.get("is_stale")
     )
-    data_collection_warming = (
-        data_collection_status == "warming"
-        or local_tools_status == "warming"
-    )
+    data_collection_warming = data_collection_status == "warming" or local_tools_status == "warming"
     local_tools_probe_timeout = local_tools_status in {"timeout", "status_error", "error"} and (
         str(local_tools.get("section") or "") == "local_ai_training_status"
         or "timeout" in str(local_tools.get("error") or "").lower()
@@ -4685,20 +4667,33 @@ async def _model_training_audit() -> dict[str, Any]:
         if isinstance(training_scheduler_state.get("models"), dict)
         else {}
     )
+    training_failure_models: list[dict[str, Any]] = []
     resource_failure_models: list[dict[str, Any]] = []
     for model_id, model_state in scheduler_models.items():
         if not isinstance(model_state, dict):
             continue
         last_result = model_state.get("last_result")
         last_result = last_result if isinstance(last_result, dict) else {}
-        error_text = str(
-            model_state.get("last_error")
-            or last_result.get("error")
-            or ""
-        )
-        if "memoryerror" not in error_text.lower() and str(
-            model_state.get("resource_error_class") or ""
-        ).lower() != "resource":
+        error_text = str(model_state.get("last_error") or last_result.get("error") or "")
+        if (
+            training_result_failed(last_result)
+            or model_state.get("state") in {"failed", "interrupted", "resource_blocked"}
+            or model_state.get("training_timeout_exceeded") is True
+        ):
+            training_failure_models.append(
+                {
+                    "model": str(model_id),
+                    "state": model_state.get("state"),
+                    "reason": last_result.get("reason"),
+                    "error": error_text[:180] or None,
+                    "retry_count": int(model_state.get("retry_count") or 0),
+                    "next_check_at": model_state.get("next_check_at"),
+                }
+            )
+        if (
+            "memoryerror" not in error_text.lower()
+            and str(model_state.get("resource_error_class") or "").lower() != "resource"
+        ):
             continue
         resource_failure_models.append(
             {
@@ -4706,18 +4701,17 @@ async def _model_training_audit() -> dict[str, Any]:
                 "state": model_state.get("state"),
                 "error": error_text[:180] or "resource_failure",
                 "retry_count": int(model_state.get("retry_count") or 0),
-                "resource_failure_count": int(
-                    model_state.get("resource_failure_count") or 0
-                ),
+                "resource_failure_count": int(model_state.get("resource_failure_count") or 0),
                 "next_check_at": model_state.get("next_check_at"),
             }
         )
     training_scheduler_summary = {
         "status": training_scheduler_state.get("status"),
+        "failed_model_count": len(training_failure_models),
+        "failed_models": training_failure_models[:8],
         "resource_failure_model_count": len(resource_failure_models),
         "resource_failure_count": sum(
-            int(item.get("resource_failure_count") or 0)
-            for item in resource_failure_models
+            int(item.get("resource_failure_count") or 0) for item in resource_failure_models
         ),
         "resource_models": resource_failure_models[:8],
         "stale_scheduler_ids": sorted(stale_scheduler_ids),
@@ -4729,6 +4723,7 @@ async def _model_training_audit() -> dict[str, Any]:
     }
     hard_failure = (
         bool(model_critical)
+        or bool(training_failure_models)
         or bool(hard_source_warnings)
         or local_tools_hard_missing
         or runtime_probe_hard_failure
@@ -4804,7 +4799,15 @@ async def _model_training_audit() -> dict[str, Any]:
     )
     summary = "模型和训练数据状态正常。"
     if hard_failure:
-        summary = "模型服务或训练数据源存在硬故障，需要处理。"
+        summary = (
+            "自动训练存在未恢复错误，请检查样本查询、资源和重试状态。"
+            if training_failure_models
+            and not model_critical
+            and not local_tools_hard_missing
+            and not runtime_probe_hard_failure
+            and not hard_source_warnings
+            else "模型服务或训练数据源存在硬故障，需要处理。"
+        )
     elif observing:
         observing_reasons: list[str] = []
         if optional_source_warnings:
@@ -4853,16 +4856,10 @@ async def _model_training_audit() -> dict[str, Any]:
                 "shadow_sample_count": local_tools.get("shadow_sample_count"),
                 "trade_sample_count": local_tools.get("trade_sample_count"),
                 "text_sentiment_sample_count": local_tools.get("text_sentiment_sample_count"),
-                "training_shadow_sample_count": local_tools.get(
-                    "training_shadow_sample_count"
-                ),
-                "training_trade_sample_count": local_tools.get(
-                    "training_trade_sample_count"
-                ),
+                "training_shadow_sample_count": local_tools.get("training_shadow_sample_count"),
+                "training_trade_sample_count": local_tools.get("training_trade_sample_count"),
                 "sample_count_state": local_tools.get("sample_count_state"),
-                "sample_count_warnings": list(
-                    local_tools.get("sample_count_warnings") or []
-                )[:4],
+                "sample_count_warnings": list(local_tools.get("sample_count_warnings") or [])[:4],
                 "training_scheduler_summary": training_scheduler_summary,
                 "training_mode": phase3_training_governance["training_mode"],
                 "model_stage": phase3_training_governance["model_stage"],
@@ -4924,6 +4921,7 @@ async def _model_training_audit() -> dict[str, Any]:
             "runtime_probe_attempts": runtime_probe_attempts,
             "runtime_probe_retried": runtime_probe_retried,
             "hard_failure": hard_failure,
+            "training_failure_models": training_failure_models,
             "observing": observing,
             "clean_training_view_available": clean_training_view_available,
             "local_tools_status_probe_slow": local_tools_status_probe_slow,
@@ -5170,12 +5168,8 @@ async def _phase3_paper_resume_preflight_audit(
         "paper_trading_already_active",
         "okx_authoritative_pull_unavailable",
     }
-    blocker_codes = {
-        str(item.get("code") or "") for item in blockers if isinstance(item, dict)
-    }
-    consumed_after_resume = bool(
-        paper_active and "paper_trading_already_active" in blocker_codes
-    )
+    blocker_codes = {str(item.get("code") or "") for item in blockers if isinstance(item, dict)}
+    consumed_after_resume = bool(paper_active and "paper_trading_already_active" in blocker_codes)
     consumed_blockers = [
         item
         for item in blockers
@@ -5203,9 +5197,7 @@ async def _phase3_paper_resume_preflight_audit(
     details["consumed_after_resume"] = consumed_after_resume
     details["consumed_blockers"] = consumed_blockers
     details["effective_blockers"] = effective_blockers
-    details["observing"] = bool(
-        consumed_after_resume and warnings and not effective_blockers
-    )
+    details["observing"] = bool(consumed_after_resume and warnings and not effective_blockers)
     return _audit_card(
         "phase3_paper_resume_preflight",
         "三期模拟盘恢复硬检查",
@@ -5251,9 +5243,7 @@ async def _phase3_paper_resume_observation_audit(
     report = _read_latest_phase3_report(PHASE3_PAPER_RESUME_OBSERVATION_REPORT_REL_PATH)
     checked_at = _report_checked_at(report)
     age_seconds = (
-        max((_now() - checked_at).total_seconds(), 0.0)
-        if checked_at is not None
-        else None
+        max((_now() - checked_at).total_seconds(), 0.0) if checked_at is not None else None
     )
     if not force_live and _report_fresh(
         report,
@@ -5848,21 +5838,13 @@ def _phase3_artifact_wait_observation_only(card: dict[str, Any]) -> bool:
         if not bool(details.get("consumed_after_resume")) or not artifact_wait_is_proven():
             return False
         blockers = _safe_list(details.get("effective_blockers"))
-        codes = {
-            str(item.get("code") or "")
-            for item in blockers
-            if isinstance(item, dict)
-        }
+        codes = {str(item.get("code") or "") for item in blockers if isinstance(item, dict)}
         return codes == {"phase3_quant_api_child_endpoints_unavailable"}
     if key == "phase3_paper_resume_observation":
         if not bool(details.get("paper_active")) or not artifact_wait_is_proven():
             return False
         blockers = _safe_list(details.get("blockers"))
-        codes = {
-            str(item.get("code") or "")
-            for item in blockers
-            if isinstance(item, dict)
-        }
+        codes = {str(item.get("code") or "") for item in blockers if isinstance(item, dict)}
         return codes == {"phase3_quant_api_child_endpoint_unhealthy_after_resume"}
     return False
 
@@ -5884,10 +5866,7 @@ def _issue_ledger_state(
         return "observing", "历史/样本观察 / 当前未复现硬错误"
     if _phase3_profitability_gate_observation_only(card):
         return "observing", "实盘收益门槛未满足 / 运行链路保持可用"
-    if (
-        status in {"warning", "critical"}
-        and _phase3_artifact_wait_observation_only(card)
-    ):
+    if status in {"warning", "critical"} and _phase3_artifact_wait_observation_only(card):
         return "observing", "服务链路在线 / 模型产物或收益门禁待满足"
     if (
         key == "trade_execution_contract"
@@ -6702,11 +6681,7 @@ def _cached_required_audit_card(key: str) -> dict[str, Any] | None:
     checked_at, payload = snapshot
     cards = payload.get("cards") if isinstance(payload.get("cards"), list) else []
     card = next(
-        (
-            item
-            for item in cards
-            if isinstance(item, dict) and str(item.get("key") or "") == key
-        ),
+        (item for item in cards if isinstance(item, dict) and str(item.get("key") or "") == key),
         None,
     )
     if not isinstance(card, dict):
@@ -6717,17 +6692,13 @@ def _cached_required_audit_card(key: str) -> dict[str, Any] | None:
     card_sources = card.get("details")
     card_generated_at = None
     if isinstance(card_sources, dict):
-        card_generated_at = _parse_utc_datetime(
-            card_sources.get(REQUIRED_AUDIT_GENERATED_AT_KEY)
-        )
+        card_generated_at = _parse_utc_datetime(card_sources.get(REQUIRED_AUDIT_GENERATED_AT_KEY))
     reference_at = card_generated_at or checked_at
     age_seconds = max((_now() - reference_at).total_seconds(), 0.0)
     if age_seconds > REQUIRED_AUDIT_SNAPSHOT_MAX_AGE_SECONDS:
         return None
     if key == "model_training":
-        model_evidence = _safe_dict(
-            _safe_dict(card_sources).get("local_ml_profit_quality")
-        )
+        model_evidence = _safe_dict(_safe_dict(card_sources).get("local_ml_profit_quality"))
         try:
             current_model = MLSignalService().status_metadata()
         except Exception:
@@ -6891,8 +6862,7 @@ async def _run_system_audit_subprocess_once(
     if os.name != "nt":
         process_env["BB_SYSTEM_AUDIT_NICE"] = "10"
     isolated_snapshot_path = (
-        settings.data_dir
-        / f".system_audit_runner_{os.getpid()}_{time.time_ns()}.json"
+        settings.data_dir / f".system_audit_runner_{os.getpid()}_{time.time_ns()}.json"
     )
     process_env["BB_SYSTEM_AUDIT_SNAPSHOT_PATH"] = str(isolated_snapshot_path)
 
@@ -7327,9 +7297,7 @@ async def _collect_system_audit_status_unlocked(
         str(card.get("key") or "") in {"phase3_go_no_go", "phase3_stage_handoff"}
         for card in observing_cards
     )
-    status_label = {"ok": "正常", "warning": "需关注", "critical": "异常"}.get(
-        status, status
-    )
+    status_label = {"ok": "正常", "warning": "需关注", "critical": "异常"}.get(status, status)
     if status == "warning" and not unresolved_cards and profitability_gate_observing:
         status_label = "运行正常，实盘收益门槛未满足"
     payload = sanitize_payload(

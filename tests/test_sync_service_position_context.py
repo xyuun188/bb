@@ -22,9 +22,8 @@ from services.dynamic_exit_policy import apply_dynamic_exit
 from services.exit_execution_singleflight import EXIT_INTENT_KEY, PROFIT_LOCK_LEDGER_KEY
 from services.normal_paper_trade import (
     NORMAL_PAPER_TRADE_LEVERAGE_POLICY,
-    NORMAL_PAPER_TRADE_MAX_SINGLE_TRADE_RISK_FRACTION,
-    PAPER_TRAINING_SINGLE_TRADE_RISK_FRACTION,
     NORMAL_PAPER_TRADE_VERSION,
+    PAPER_TRAINING_SINGLE_TRADE_RISK_FRACTION,
     _contract_fingerprint_payload,
     _fingerprint,
     build_normal_paper_trade_contract,
@@ -634,11 +633,13 @@ def test_okx_close_fill_order_payload_does_not_invent_contract_size_authority() 
     assert payload["okx_raw_fills"]["contract_size_source"] == "missing"
 
 
+@pytest.mark.parametrize("terminal_partial", [False, True])
 @pytest.mark.parametrize("concurrent_exit", [False, True])
 @pytest.mark.asyncio
 async def test_management_refresh_builds_one_contract_for_fragmented_okx_net_position(
     monkeypatch: pytest.MonkeyPatch,
     concurrent_exit: bool,
+    terminal_partial: bool,
 ) -> None:
     first = SimpleNamespace(
         id=1,
@@ -693,6 +694,14 @@ async def test_management_refresh_builds_one_contract_for_fragmented_okx_net_pos
         ),
     ]
 
+    if terminal_partial:
+        for order in orders:
+            order.status = "partial"
+            order.okx_state = "canceled"
+            order.okx_sync_status = "okx_confirmed"
+            order.okx_fill_contracts = order.quantity
+            order.okx_trade_ids = "fill-" + order.exchange_order_id
+
     decision_rows = [
         SimpleNamespace(
             id=11,
@@ -701,7 +710,7 @@ async def test_management_refresh_builds_one_contract_for_fragmented_okx_net_pos
             is_paper=True,
             was_executed=True,
             decision_learning_snapshot={
-                    "profit_risk_sizing": {"risk_fraction": 0.01},
+                "profit_risk_sizing": {"risk_fraction": 0.01},
                 "normal_paper_trade": build_normal_paper_trade_contract(
                     symbol="BTC/USDT",
                     side="long",
@@ -720,7 +729,7 @@ async def test_management_refresh_builds_one_contract_for_fragmented_okx_net_pos
                         "paper_training_reasons": ["historical_quality_gate_is_observation_only"],
                         "strong_expert_opposition": False,
                     },
-                )
+                ),
             },
         ),
         SimpleNamespace(
@@ -835,6 +844,8 @@ async def test_management_refresh_builds_one_contract_for_fragmented_okx_net_pos
     assert contract["position_fragment_ids"] == [1, 2]
     assert contract["original_entry_contract_status"] == "complete_at_entry"
     assert contract["original_entry_contract_gaps"] == []
+    assert contract["entry_fee_evidence_complete"] is True
+    assert "authoritative_entry_fee_evidence_incomplete" not in contract["blockers"]
     assert contract["entry_fee_usdt"] == pytest.approx(0.3)
     assert fee_calls == ["fees"]
     assert contract["exit_fee_rate"] == pytest.approx(0.0005)

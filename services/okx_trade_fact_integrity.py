@@ -132,6 +132,7 @@ class OkxTradeFactIntegrityService:
                     Order.quantity,
                     Order.price,
                     Order.status,
+                    Order.okx_sync_status,
                     Order.decision_id,
                     Order.exchange_order_id,
                     Order.filled_at,
@@ -286,6 +287,7 @@ class OkxTradeFactIntegrityService:
                         Order.quantity,
                         Order.price,
                         Order.status,
+                        Order.okx_sync_status,
                         Order.decision_id,
                         Order.exchange_order_id,
                         Order.filled_at,
@@ -726,9 +728,7 @@ class OkxTradeFactIntegrityService:
             ):
                 settlement_raw = getattr(position, "settlement_raw", None)
                 settlement_raw = settlement_raw if isinstance(settlement_raw, dict) else {}
-                if (
-                    _is_terminal_settlement_quarantine(position, settlement_raw)
-                ):
+                if _is_terminal_settlement_quarantine(position, settlement_raw):
                     issues.append(
                         TradeFactIssue(
                             kind="closed_position_settlement_quarantined",
@@ -811,9 +811,7 @@ async def _start_consistent_read_snapshot(session: Any) -> None:
     """
 
     session_info = getattr(session, "info", None)
-    if isinstance(session_info, dict) and session_info.get(
-        "bb_consistent_read_snapshot_started"
-    ):
+    if isinstance(session_info, dict) and session_info.get("bb_consistent_read_snapshot_started"):
         return
     try:
         bind = session.get_bind()
@@ -1039,6 +1037,50 @@ def _related_positions_for_order(
         expected_symbols.update(trading_symbol_variants(symbol))
     expected_symbols = {normalize_trading_symbol(symbol) for symbol in expected_symbols if symbol}
 
+    # Exchange-triggered protection fills are discovered by the sync model,
+    # while the closed position retains its original strategy model.
+    if (
+        not entry_action
+        and str(getattr(order, "model_name", "")) == OKX_AUTHORITATIVE_POSITION_MODEL
+        and getattr(order, "status", None) == "filled"
+        and getattr(order, "okx_sync_status", None) == "okx_confirmed"
+        and raw.get("fills_history_confirmed") is True
+        and _order_position_alignment_action(order, decision, raw) == action
+    ):
+        execution = raw.get("protection_execution")
+        if (
+            isinstance(execution, dict)
+            and execution.get("version") == OKX_PROTECTION_EXECUTION_VERSION
+            and execution.get("source_authority") == "okx_algo_history_plus_fills_history"
+            and execution.get("lifecycle_complete") is True
+            and execution.get("actual_side") in {"sl", "tp"}
+            and str(execution.get("generated_order_id") or "").strip()
+            in _split_exchange_order_ids(order.exchange_order_id)
+        ):
+            order_ids = _split_exchange_order_ids(order.exchange_order_id)
+            protection_matches = [
+                position
+                for position in positions
+                if str(position.execution_mode or "") == str(order.execution_mode or "")
+                and _position_authoritative_symbol(position) == authoritative_order_symbol
+                and str(position.side or "").lower() == side
+                and str(order.side or "").lower() == ("sell" if side == "long" else "buy")
+                and not position.is_open
+                and order_ids.intersection(
+                    _split_exchange_order_ids(getattr(position, "close_exchange_order_id", None))
+                )
+                and _ensure_aware(position.closed_at) is not None
+                and abs((_ensure_aware(position.closed_at) - order_time).total_seconds())
+                <= POSITION_MATCH_WINDOW.total_seconds()
+                and _relative_close_enough(
+                    abs(_safe_float(position.quantity)),
+                    abs(_safe_float(order.quantity)),
+                    QUANTITY_TOLERANCE_RATIO,
+                )
+            ]
+            if protection_matches:
+                return protection_matches
+
     direct_matches = _directly_linked_positions_for_order(
         order,
         positions,
@@ -1119,9 +1161,7 @@ def _related_authoritative_histories_for_order(
         _raw_exchange_symbol(raw, fallback=normalize_trading_symbol(order.symbol)),
     ):
         expected_symbols.update(trading_symbol_variants(symbol))
-    expected_symbols = {
-        normalize_trading_symbol(symbol) for symbol in expected_symbols if symbol
-    }
+    expected_symbols = {normalize_trading_symbol(symbol) for symbol in expected_symbols if symbol}
 
     matches: list[tuple[float, OkxPositionHistory]] = []
     for history in histories:
@@ -1473,8 +1513,7 @@ def _is_terminal_settlement_quarantine(
     """
 
     if (
-        str(getattr(position, "settlement_status", "") or "").strip()
-        != "settlement_quarantined"
+        str(getattr(position, "settlement_status", "") or "").strip() != "settlement_quarantined"
         or str(settlement_raw.get("quarantine_reason") or "").strip()
         != "official_position_history_identity_unresolved"
     ):
@@ -1482,9 +1521,7 @@ def _is_terminal_settlement_quarantine(
     evidence = settlement_raw.get("quarantine_evidence")
     evidence = evidence if isinstance(evidence, dict) else {}
     triggers = {
-        str(value).strip()
-        for value in evidence.get("triggers") or ()
-        if str(value).strip()
+        str(value).strip() for value in evidence.get("triggers") or () if str(value).strip()
     }
     if triggers.intersection({"attempt_limit", "closed_age_limit"}):
         return True

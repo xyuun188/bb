@@ -58,7 +58,10 @@ from services.local_ai_training_contract import (  # noqa: E402
     LOCAL_AI_TOOLS_TRAINING_TRANSPORT_VERSION,
 )
 from services.ml_training_contract import PRIMARY_PREDICTION_HORIZON_MINUTES
-from services.ml_training_dataset import crypto_shadow_candidate_filters
+from services.ml_training_dataset import (
+    crypto_shadow_candidate_filters,
+    shadow_training_candidate_filters,
+)
 from services.model_promotion_policy import (
     build_phase3_promotion_recommendation,
     build_return_objective_report,
@@ -1175,10 +1178,7 @@ async def _completed_shadow_sample_count() -> int:
     async with _training_read_session_ctx() as session:
         result = await session.execute(
             select(func.count(ShadowBacktest.id)).where(
-                ShadowBacktest.status == "completed",
-                ShadowBacktest.created_at >= epoch_start,
-                ShadowBacktest.long_return_pct.is_not(None),
-                ShadowBacktest.short_return_pct.is_not(None),
+                *shadow_training_candidate_filters(epoch_start, executable_features_only=True),
                 *crypto_shadow_candidate_filters(),
             )
         )

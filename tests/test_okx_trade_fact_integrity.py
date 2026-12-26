@@ -362,9 +362,7 @@ async def test_authoritative_position_history_satisfies_order_lifecycle_evidence
         report = await OkxTradeFactIntegrityService(lookback_hours=24).audit()
 
         assert report["checked_authoritative_histories"] == 2
-        assert "order_position_missing" not in {
-            issue["kind"] for issue in report["issues"]
-        }
+        assert "order_position_missing" not in {issue["kind"] for issue in report["issues"]}
         assert report["status"] == "ok"
     finally:
         await close_db()
@@ -2330,3 +2328,162 @@ async def test_position_matching_does_not_use_absolute_one_price_floor(
         assert report["issue_count"] == 0
     finally:
         await close_db()
+
+
+@pytest.mark.parametrize("side", ["long", "short"])
+def test_authoritative_protection_order_matches_exact_local_close_link(side):
+    from types import SimpleNamespace
+
+    from services.okx_trade_fact_integrity import _related_positions_for_order
+
+    now = datetime.now(UTC)
+    raw = {
+        "fills_history_confirmed": True,
+        "inst_id": "CAP-USDT-SWAP",
+        "protection_execution": {
+            "version": OKX_PROTECTION_EXECUTION_VERSION,
+            "source_authority": "okx_algo_history_plus_fills_history",
+            "lifecycle_complete": True,
+            "actual_side": "tp",
+            "generated_order_id": "cap-close",
+        },
+    }
+    order = SimpleNamespace(
+        id=26329,
+        model_name="okx_authoritative_sync",
+        execution_mode="paper",
+        symbol="CAP/USDT",
+        side="sell" if side == "long" else "buy",
+        status="filled",
+        okx_sync_status="okx_confirmed",
+        exchange_order_id="cap-close",
+        filled_at=now,
+        created_at=now,
+        quantity=300,
+        price=0.11147,
+        okx_raw_fills=raw,
+    )
+    position = SimpleNamespace(
+        id=18350,
+        model_name="ensemble_trader",
+        execution_mode="paper",
+        symbol="CAP/USDT",
+        okx_inst_id="CAP-USDT-SWAP",
+        side=side,
+        close_exchange_order_id="cap-close",
+        entry_exchange_order_id="cap-entry",
+        is_open=False,
+        quantity=300,
+        entry_price=0.10581,
+        exit_price=0.11147,
+        created_at=now - timedelta(hours=10),
+        closed_at=now,
+    )
+    decision = SimpleNamespace(action=side, symbol="CAP/USDT")
+    assert _related_positions_for_order(
+        order,
+        decision,
+        raw,
+        [position],
+        action=f"close_{side}",
+        side=side,
+    ) == [position]
+
+    for field, invalid in [
+        ("exchange_order_id", "other-order"),
+        ("execution_mode", "live"),
+        ("symbol", "OTHER/USDT"),
+        ("side", "buy" if side == "long" else "sell"),
+        ("okx_sync_status", "okx_unverified"),
+        ("status", "partial"),
+    ]:
+        original = getattr(order, field)
+        setattr(order, field, invalid)
+        assert (
+            _related_positions_for_order(
+                order,
+                decision,
+                raw,
+                [position],
+                action=f"close_{side}",
+                side=side,
+            )
+            == []
+        ), field
+        setattr(order, field, original)
+    raw["protection_execution"]["lifecycle_complete"] = False
+    assert (
+        _related_positions_for_order(
+            order,
+            decision,
+            raw,
+            [position],
+            action=f"close_{side}",
+            side=side,
+        )
+        == []
+    )
+
+
+@pytest.mark.parametrize("action", ["long", "close_long"])
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("version", "invalid"),
+        ("source_authority", "unverified"),
+        ("generated_order_id", "other-order"),
+        ("actual_side", "unknown"),
+        ("lifecycle_complete", False),
+    ],
+)
+def test_cross_model_protection_link_requires_complete_protection_evidence(action, field, value):
+    from types import SimpleNamespace
+
+    from services.okx_trade_fact_integrity import _related_positions_for_order
+
+    now = datetime.now(UTC)
+    execution = {
+        "version": OKX_PROTECTION_EXECUTION_VERSION,
+        "source_authority": "okx_algo_history_plus_fills_history",
+        "lifecycle_complete": True,
+        "actual_side": "tp",
+        "generated_order_id": "close-1",
+    }
+    execution[field] = value
+    order = SimpleNamespace(
+        model_name="okx_authoritative_sync",
+        execution_mode="paper",
+        symbol="CAP/USDT",
+        side="sell",
+        status="filled",
+        okx_sync_status="okx_confirmed",
+        exchange_order_id="close-1",
+        filled_at=now,
+        created_at=now,
+        quantity=300,
+        price=0.11147,
+    )
+    position = SimpleNamespace(
+        id=1,
+        model_name="ensemble_trader",
+        execution_mode="paper",
+        symbol="CAP/USDT",
+        okx_inst_id="CAP-USDT-SWAP",
+        side="long",
+        is_open=False,
+        quantity=300,
+        close_exchange_order_id="close-1",
+        closed_at=now,
+    )
+    raw = {"fills_history_confirmed": True, "protection_execution": execution}
+    assert (
+        _related_positions_for_order(
+            order,
+            SimpleNamespace(action=action, symbol="CAP/USDT"),
+            raw,
+            [position],
+            action="close_long",
+            side="long",
+        )
+        == []
+    )

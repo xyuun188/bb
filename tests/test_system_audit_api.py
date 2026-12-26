@@ -6024,3 +6024,81 @@ def test_optional_cloud_model_failure_is_not_local_ml_critical(
             "name": "decision_maker",
         }
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "model_state",
+    [
+        {
+            "state": "failed",
+            "last_result": {"reason": "error", "trained": False, "error": "statement timeout"},
+        },
+        {"state": "skipped", "last_result": {"reason": "timeout", "trained": False}},
+        {"state": "interrupted", "last_result": {}},
+        {"state": "resource_blocked", "last_error": "MemoryError", "last_result": {}},
+        {"state": "running", "training_timeout_exceeded": True, "last_result": {}},
+    ],
+)
+async def test_model_training_failed_models_are_unresolved_until_recovery(monkeypatch, model_state):
+    async def data_status():
+        return {
+            "status": "ok",
+            "training": {"local_ai_tools": {"available": True, "status": "ready"}},
+            "sources": [],
+        }
+
+    async def runtime_status():
+        return (
+            {"ai_models": [], "local_ai_tools": {"available": True, "configured": True}},
+            1,
+            False,
+        )
+
+    monkeypatch.setattr(system_audit, "_data_collection_status_for_audit", data_status)
+    monkeypatch.setattr(system_audit, "_probe_platform_runtime_with_retry", runtime_status)
+    monkeypatch.setattr(
+        system_audit, "_specialist_shadow_latest_report", lambda: {"available": True}
+    )
+    _patch_historical_trade_fact_audit(monkeypatch)
+    _patch_artifact_retirement_audit(monkeypatch)
+    current = {
+        "status": "ok",
+        "models": {"local_ai_profit_prediction": dict(model_state)},
+        "schedulers": {},
+    }
+    monkeypatch.setattr(system_audit.MODEL_TRAINING_STATE_STORE, "read", lambda: current)
+
+    card = await system_audit._model_training_audit()
+    assert card["status"] == "warning"
+    assert "自动训练存在未恢复错误" in card["summary"]
+    assert card["details"]["hard_failure"] is True
+    assert card["details"]["observing"] is False
+    assert card["details"]["training_failure_models"][0]["model"] == "local_ai_profit_prediction"
+    summary = card["details"]["local_ai_tools"]["training_scheduler_summary"]
+    assert summary["failed_model_count"] == 1
+    assert system_audit._issue_ledger_from_cards([card])["summary"]["unresolved"] == 1
+
+    # A completed but rejected challenger is a successful evaluation.
+    current["models"]["local_ai_profit_prediction"] = {
+        "state": "succeeded",
+        "last_error": None,
+        "last_result": {"reason": "trained_challenger_rejected", "trained": True},
+    }
+    recovered = await system_audit._model_training_audit()
+    assert recovered["status"] == "ok"
+    assert recovered["details"]["training_failure_models"] == []
+    assert recovered["details"]["hard_failure"] is False
+    assert system_audit._issue_ledger_from_cards([recovered])["summary"]["unresolved"] == 0
+
+    # Historical errors do not survive a current healthy cadence check.
+    current["models"]["local_ai_profit_prediction"] = {
+        "state": "skipped",
+        "last_error": None,
+        "last_training_attempt_error": "old statement timeout",
+        "resource_failure_count": 1,
+        "last_result": {"reason": "not_due", "trained": False},
+    }
+    waiting = await system_audit._model_training_audit()
+    assert waiting["status"] == "ok"
+    assert waiting["details"]["training_failure_models"] == []

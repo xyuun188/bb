@@ -97,6 +97,7 @@ class StrategySignalRootCauseAuditService:
         observation_only_counts: Counter[str] = Counter()
         pre_sizing_blocker_counts: Counter[str] = Counter()
         economic_blocker_counts: Counter[str] = Counter()
+        training_guard_counts: Counter[str] = Counter()
         expected_returns: list[float] = []
         return_lcbs: list[float] = []
         ready_count = 0
@@ -114,6 +115,10 @@ class StrategySignalRootCauseAuditService:
                 continue
             lifecycle = entry_contract_lifecycle(raw)
             lifecycle_counts[lifecycle] += 1
+            training_guard = _training_sizing_guard_blocker(row, raw)
+            if training_guard is not None:
+                training_guard_counts[training_guard] += 1
+                continue
             economic_blocker = _economic_sizing_guard_blocker(row, raw)
             if economic_blocker is not None:
                 economic_blocker_counts[economic_blocker] += 1
@@ -164,6 +169,8 @@ class StrategySignalRootCauseAuditService:
                 if causes
                 else "开仓在仓位计算前被权威事实校验阻断。"
                 if pre_sizing_blocker_counts
+                else "模拟训练候选因容量或最低费后收益限制保留观察，未提交订单。"
+                if training_guard_counts
                 else "扣费后预期收益不为正，已拒绝开仓。"
                 if economic_blocker_counts
                 else "执行契约检查通过；仅观察记录已单独统计，未进入下单。"
@@ -185,6 +192,7 @@ class StrategySignalRootCauseAuditService:
                 - sum(observation_only_counts.values())
                 - sum(pre_sizing_blocker_counts.values())
                 - sum(economic_blocker_counts.values())
+                - sum(training_guard_counts.values())
             ),
             "observation_only_entry_count": sum(observation_only_counts.values()),
             "observation_only_reason_counts": dict(observation_only_counts),
@@ -192,6 +200,8 @@ class StrategySignalRootCauseAuditService:
             "pre_sizing_blocker_counts": dict(pre_sizing_blocker_counts),
             "economic_guard_blocked_count": sum(economic_blocker_counts.values()),
             "economic_guard_blocker_counts": dict(economic_blocker_counts),
+            "training_guard_blocked_count": sum(training_guard_counts.values()),
+            "training_guard_blocker_counts": dict(training_guard_counts),
             "entry_contract_ready_count": ready_count,
             "high_quality_entry_count": lifecycle_ready_counts["live_ml"],
             "live_ml_ready_count": lifecycle_ready_counts["live_ml"],
@@ -302,8 +312,7 @@ def _observation_only_guard_blocker(row: Any, raw: dict[str, Any]) -> str | None
     ):
         return None
     if str(getattr(row, "execution_reason", None) or "").strip() != (
-        "该币种仅用于扩大市场观察覆盖，未通过交易候选质量层；"
-        "分析结果不能进入开仓执行链路。"
+        "该币种仅用于扩大市场观察覆盖，未通过交易候选质量层；分析结果不能进入开仓执行链路。"
     ):
         return None
     reason = contract.get("reason")
@@ -320,12 +329,27 @@ def _pre_sizing_guard_blocker(row: Any) -> str | None:
     if not lowered:
         return None
     markers = (
-        ("authoritative pre-order execution facts are incomplete", "pre_order_execution_facts_incomplete"),
-        ("authoritative pre-order execution facts are unavailable", "pre_order_execution_facts_unavailable"),
-        ("authoritative pre-order execution snapshot is missing", "pre_order_execution_snapshot_missing"),
+        (
+            "authoritative pre-order execution facts are incomplete",
+            "pre_order_execution_facts_incomplete",
+        ),
+        (
+            "authoritative pre-order execution facts are unavailable",
+            "pre_order_execution_facts_unavailable",
+        ),
+        (
+            "authoritative pre-order execution snapshot is missing",
+            "pre_order_execution_snapshot_missing",
+        ),
         ("pre-order analysis market fact is invalid", "pre_order_analysis_market_fact_invalid"),
-        ("pre-order market fact and execution fact instrument mismatch", "pre_order_instrument_mismatch"),
-        ("fresh pre-order native market fact is incomplete", "pre_order_native_market_fact_incomplete"),
+        (
+            "pre-order market fact and execution fact instrument mismatch",
+            "pre_order_instrument_mismatch",
+        ),
+        (
+            "fresh pre-order native market fact is incomplete",
+            "pre_order_native_market_fact_incomplete",
+        ),
         ("fresh pre-order native price is unavailable", "pre_order_native_price_unavailable"),
         ("pre-order analysis price is missing", "pre_order_analysis_price_missing"),
     )
@@ -342,6 +366,58 @@ def _pre_sizing_guard_blocker(row: Any) -> str | None:
             if native_reasons:
                 return native_reasons[0]
         return fallback
+    return None
+
+
+def _training_sizing_guard_blocker(row: Any, raw: dict[str, Any]) -> str | None:
+    """Identify a completed paper refusal using its recorded sizing and risk stage."""
+
+    if getattr(row, "was_executed", None) is not False:
+        return None
+    sizing = _safe_dict(raw.get("profit_risk_sizing"))
+    if (
+        sizing.get("contract_lifecycle") != "normal_paper_trade"
+        or sizing.get("execution_scope") != "paper_only"
+        or sizing.get("production_eligible") is not False
+        or _maybe_float(sizing.get("final_notional_usdt")) != 0.0
+        or _maybe_float(sizing.get("position_size_pct")) != 0.0
+    ):
+        return None
+    reason = str(getattr(row, "execution_reason", None) or "").strip()
+    machine = _safe_dict(raw.get("decision_state_machine"))
+    if (
+        machine.get("current_stage") != "risk_check"
+        or machine.get("current_status") != "skipped"
+        or machine.get("last_reason") != reason
+    ):
+        return None
+    for stage in machine.get("stages") or []:
+        if isinstance(stage, dict) and stage.get("stage") in {
+            "exchange_submit",
+            "exchange_confirm",
+            "local_sync",
+        }:
+            return None
+    declared = {item.strip() for item in str(sizing.get("reason") or "").split(",") if item.strip()}
+    capacity = _safe_dict(sizing.get("paper_training_review_capacity"))
+    capacity_messages = {
+        "同方向训练仓位已达上限，本次模拟训练信号继续用于观察。": "paper_training_same_side_capacity_full",
+        "持仓复盘名额已满，本次模拟训练信号继续用于观察。": "paper_training_review_capacity_full",
+    }
+    code = capacity_messages.get(reason)
+    if code is not None:
+        if (
+            capacity.get("passed") is False
+            and capacity.get("block_reason") == code
+            and code in declared
+        ):
+            return code
+        return None
+    if reason == "模拟训练单的预计费后收益未达到最低价值，本次信号保留为观察。":
+        code = "paper_training_order_value_below_minimum"
+        economics = _safe_dict(sizing.get("paper_training_order_economics"))
+        if capacity.get("passed") is True and economics.get("passed") is False and code in declared:
+            return code
     return None
 
 

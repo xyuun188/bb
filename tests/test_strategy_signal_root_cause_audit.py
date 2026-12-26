@@ -96,12 +96,7 @@ def test_positive_expectation_without_provenance_fails_closed() -> None:
     )
 
     assert report["live_ml_ready_count"] == 0
-    assert (
-        report["contract_blocker_counts"][
-            "live_ml_profit_contract_provenance_incomplete"
-        ]
-        == 1
-    )
+    assert report["contract_blocker_counts"]["live_ml_profit_contract_provenance_incomplete"] == 1
 
 
 def _live_rules_canary_decision() -> SimpleNamespace:
@@ -199,9 +194,7 @@ def test_complete_paper_canary_is_a_ready_entry_not_a_production_gap() -> None:
 
     assert report["status"] == "ok"
     assert report["entry_contract_ready_count"] == 1
-    assert report["historical_entry_contracts"]["paper_bootstrap_canary"][
-        "ready_count"
-    ] == 1
+    assert report["historical_entry_contracts"]["paper_bootstrap_canary"]["ready_count"] == 1
     assert report["live_ml_ready_count"] == 0
     assert report["contract_blocker_counts"] == {}
 
@@ -267,9 +260,7 @@ def test_pre_sizing_native_fact_block_is_not_reported_as_sizing_contract_failure
     assert report["status"] == "warning"
     assert report["contract_validation_entry_count"] == 0
     assert report["pre_sizing_guard_blocked_count"] == 1
-    assert report["pre_sizing_blocker_counts"] == {
-        "okx_private_entry_instrument_unavailable": 1
-    }
+    assert report["pre_sizing_blocker_counts"] == {"okx_private_entry_instrument_unavailable": 1}
     assert report["contract_blocker_counts"] == {}
     assert report["normal_paper_blocked_count"] == 0
 
@@ -299,7 +290,9 @@ def _economic_rejection() -> SimpleNamespace:
 
 def test_nonpositive_economic_refusal_is_not_an_execution_contract_gap() -> None:
     report = StrategySignalRootCauseAuditService().summarize(
-        decisions=[_economic_rejection()], shadows=[], ml_status={},
+        decisions=[_economic_rejection()],
+        shadows=[],
+        ml_status={},
     )
     assert report["status"] == "ok"
     assert report["contract_validation_entry_count"] == 0
@@ -326,7 +319,9 @@ def test_economic_refusal_never_masks_execution_or_incomplete_evidence(field, va
     else:
         decision.raw_llm_response["profit_risk_sizing"][field] = value
     report = StrategySignalRootCauseAuditService().summarize(
-        decisions=[decision], shadows=[], ml_status={},
+        decisions=[decision],
+        shadows=[],
+        ml_status={},
     )
     assert report["status"] == "warning"
     assert report["economic_guard_blocked_count"] == 0
@@ -339,8 +334,7 @@ def _observation_only_rejection() -> SimpleNamespace:
         action="short",
         was_executed=False,
         execution_reason=(
-            "该币种仅用于扩大市场观察覆盖，未通过交易候选质量层；"
-            "分析结果不能进入开仓执行链路。"
+            "该币种仅用于扩大市场观察覆盖，未通过交易候选质量层；分析结果不能进入开仓执行链路。"
         ),
         raw_llm_response={
             "market_analysis_only": True,
@@ -358,7 +352,9 @@ def _observation_only_rejection() -> SimpleNamespace:
 def test_observation_veto_is_counted_separately_from_execution_contract_gaps() -> None:
     decision = _observation_only_rejection()
     report = StrategySignalRootCauseAuditService().summarize(
-        decisions=[decision, _decision(complete=True)], shadows=[], ml_status={},
+        decisions=[decision, _decision(complete=True)],
+        shadows=[],
+        ml_status={},
     )
 
     assert report["status"] == "ok"
@@ -404,11 +400,137 @@ def test_observation_veto_never_masks_executed_promoted_or_unproven_entries(path
         decision.raw_llm_response[path[0]][path[1]] = value
 
     report = StrategySignalRootCauseAuditService().summarize(
-        decisions=[decision], shadows=[], ml_status={},
+        decisions=[decision],
+        shadows=[],
+        ml_status={},
     )
 
     assert report["status"] == "warning"
     assert report["observation_only_entry_count"] == 0
     assert report["contract_validation_entry_count"] == 1
     assert report["entry_contract_ready_count"] == 0
+    assert report["contract_blocker_counts"]
+
+
+_TRAINING_REFUSALS = [
+    (
+        "paper_training_same_side_capacity_full",
+        "同方向训练仓位已达上限，本次模拟训练信号继续用于观察。",
+    ),
+    ("paper_training_review_capacity_full", "持仓复盘名额已满，本次模拟训练信号继续用于观察。"),
+    (
+        "paper_training_order_value_below_minimum",
+        "模拟训练单的预计费后收益未达到最低价值，本次信号保留为观察。",
+    ),
+]
+
+
+def _training_refusal(code, reason):
+    capacity_block = code != "paper_training_order_value_below_minimum"
+    return SimpleNamespace(
+        action="short",
+        was_executed=False,
+        execution_reason=reason,
+        raw_llm_response={
+            "normal_paper_trade": {"version": "normal-paper"},
+            "profit_risk_sizing": {
+                "contract_lifecycle": "normal_paper_trade",
+                "execution_scope": "paper_only",
+                "production_eligible": False,
+                "final_notional_usdt": 0.0,
+                "position_size_pct": 0.0,
+                "reason": code,
+                "paper_training_order_economics": {"passed": capacity_block},
+                "paper_training_review_capacity": {
+                    "passed": not capacity_block,
+                    "block_reason": code if capacity_block else None,
+                },
+            },
+            "decision_state_machine": {
+                "current_stage": "risk_check",
+                "current_status": "skipped",
+                "last_reason": reason,
+                "stages": [{"stage": "risk_check", "status": "skipped", "reason": reason}],
+            },
+        },
+    )
+
+
+@pytest.mark.parametrize("code,reason", _TRAINING_REFUSALS)
+def test_training_refusals_are_counted_without_execution_contract_gaps(code, reason):
+    decision = _training_refusal(code, reason)
+    report = StrategySignalRootCauseAuditService().summarize(
+        decisions=[decision], shadows=[], ml_status={}
+    )
+    assert report["status"] == "ok"
+    assert report["training_guard_blocked_count"] == 1
+    assert report["training_guard_blocker_counts"] == {code: 1}
+    assert report["contract_validation_entry_count"] == 0
+    assert report["entry_contract_ready_count"] == 0
+    assert report["normal_paper_blocked_count"] == 1
+    assert report["contract_blocker_counts"] == {}
+    assert decision.was_executed is False
+
+
+@pytest.mark.parametrize("code,reason", _TRAINING_REFUSALS)
+@pytest.mark.parametrize(
+    "corruption",
+    [
+        "executed",
+        "unknown_execution",
+        "positive_notional",
+        "missing_notional",
+        "positive_position",
+        "eligible",
+        "live",
+        "other_lifecycle",
+        "wrong_reason",
+        "wrong_stage",
+        "stage_reason",
+        "submitted",
+        "missing_declared",
+        "guard_passed",
+    ],
+)
+def test_training_refusal_does_not_hide_execution_or_conflicting_evidence(code, reason, corruption):
+    decision = _training_refusal(code, reason)
+    raw = decision.raw_llm_response
+    sizing = raw["profit_risk_sizing"]
+    machine = raw["decision_state_machine"]
+    if corruption == "executed":
+        decision.was_executed = True
+    elif corruption == "unknown_execution":
+        decision.was_executed = None
+    elif corruption == "positive_notional":
+        sizing["final_notional_usdt"] = 1.0
+    elif corruption == "missing_notional":
+        sizing.pop("final_notional_usdt")
+    elif corruption == "positive_position":
+        sizing["position_size_pct"] = 0.01
+    elif corruption == "eligible":
+        sizing["production_eligible"] = True
+    elif corruption == "live":
+        sizing["execution_scope"] = "live"
+    elif corruption == "other_lifecycle":
+        sizing["contract_lifecycle"] = "live_ml"
+    elif corruption == "wrong_reason":
+        decision.execution_reason = "Order submitted"
+    elif corruption == "wrong_stage":
+        machine["current_stage"] = "exchange_submit"
+    elif corruption == "stage_reason":
+        machine["last_reason"] = "different reason"
+    elif corruption == "submitted":
+        machine["stages"].append({"stage": "exchange_submit", "status": "completed"})
+    elif corruption == "missing_declared":
+        sizing["reason"] = "native_exchange_contract_missing"
+    elif code == "paper_training_order_value_below_minimum":
+        sizing["paper_training_order_economics"]["passed"] = True
+    else:
+        sizing["paper_training_review_capacity"]["passed"] = True
+    report = StrategySignalRootCauseAuditService().summarize(
+        decisions=[decision], shadows=[], ml_status={}
+    )
+    assert report["status"] == "warning"
+    assert report["training_guard_blocked_count"] == 0
+    assert report["contract_validation_entry_count"] == 1
     assert report["contract_blocker_counts"]
