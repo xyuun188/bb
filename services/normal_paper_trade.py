@@ -429,8 +429,9 @@ def normal_paper_order_identity_reasons(
     *,
     decision_id: Any,
     contract: Any,
+    allow_confirmed_fill_recovery: bool = False,
 ) -> list[str]:
-    """Validate the identity against its exact decision and strategy contract."""
+    """Validate an order identity for a new submission or confirmed fill recovery."""
 
     identity = _dict(value)
     normal_contract = _dict(contract)
@@ -454,16 +455,31 @@ def normal_paper_order_identity_reasons(
         reasons.append("normal_paper_order_identity_entry_type_invalid")
     if identity.get("production_permission") is not False:
         reasons.append("normal_paper_order_identity_production_permission_invalid")
+    current = normal_contract.get("version") == NORMAL_PAPER_TRADE_VERSION
     identity_contract_reasons = (
-        normal_paper_entry_contract_reasons(normal_contract)
-        if normal_contract.get("version") == NORMAL_PAPER_TRADE_VERSION
-        else normal_paper_settlement_contract_reasons(normal_contract)
+        normal_paper_settlement_contract_reasons(normal_contract)
+        if allow_confirmed_fill_recovery or not current
+        else normal_paper_entry_contract_reasons(normal_contract)
     )
     if identity_contract_reasons:
         reasons.append("normal_paper_order_identity_trade_contract_invalid")
-    if identity.get("normal_trade_contract_fingerprint") != normal_contract.get(
-        "contract_fingerprint"
-    ):
+    submitted = identity.get("normal_trade_contract_fingerprint")
+    # A later quote can change the stored contract, but never excuses damage to
+    # that contract, an absent identity, or a mismatch on a new submission.
+    reconciliation = _dict(normal_contract.get("reconciliation"))
+    repriced = (
+        allow_confirmed_fill_recovery
+        and current
+        and normal_contract.get("authorized") is True
+        and normal_contract.get("selection_reason")
+        in NORMAL_PAPER_TRADE_NEW_ENTRY_SELECTION_REASONS
+        and reconciliation.get("source") == "opportunity_score"
+        and reconciliation.get("status") == "authorized"
+        and isinstance(submitted, str)
+        and len(submitted) == 64
+        and all(c in "0123456789abcdef" for c in submitted)
+    )
+    if not submitted or (submitted != normal_contract.get("contract_fingerprint") and not repriced):
         reasons.append("normal_paper_order_identity_contract_mismatch")
     return list(dict.fromkeys(reasons))
 
@@ -522,14 +538,6 @@ def select_normal_paper_trade_side(
     for support in by_side.values():
         expected_net = _float(support.get("expected_net_return_pct"), None)
         objective_net = _float(support.get("objective_net_return_pct"), None)
-        quality_permissions = _dict(support.get("quant_quality_permissions"))
-        quality_permission_ready = _quality_permissions_ready(quality_permissions)
-        quality_permission_denied = bool(quality_permissions and not quality_permission_ready)
-        training_scope = bool(
-            support.get("paper_training_only") is True
-            or support.get("paper_quality_observation_only") is True
-            or quality_permission_denied
-        )
         reasons = [
             str(reason) for reason in support.get("blocking_reasons") or [] if str(reason).strip()
         ]
@@ -541,7 +549,7 @@ def select_normal_paper_trade_side(
             reasons.append("direction_support_expected_net_not_positive")
         if objective_net is None:
             reasons.append("direction_support_objective_net_missing")
-        elif objective_net <= 0 and not training_scope:
+        elif objective_net <= 0:
             reasons.append("direction_support_risk_adjusted_return_not_positive")
         if not support.get("quant_evidence_families"):
             if not support.get("quant_family_summaries"):
@@ -593,7 +601,7 @@ def select_normal_paper_trade_side(
             and _quality_permissions_well_formed(quality_permissions)
             and expected_net is not None
             and expected_net > 0.0
-            and objective_net is not None
+            and ordinary_return_ready
             and raw_expected is not None
             and raw_expected > 0.0
             and 0.0
@@ -869,7 +877,6 @@ def build_normal_paper_trade_contract(
         or objective_net is None
         or (
             selection_reason in NORMAL_PAPER_TRADE_NEW_ENTRY_SELECTION_REASONS
-            and selection_reason != "paper_training_entry"
             and not normal_paper_entry_return_ready(
                 expected_net,
                 objective_net,
@@ -1010,17 +1017,11 @@ def reconcile_normal_paper_trade_contract(
     training_objective_consistent = (
         quote_objective is not None
         and return_lcb is not None
+        and quote_objective > 0.0
         and isclose(quote_objective, return_lcb, rel_tol=0.0, abs_tol=1e-8)
     )
-    # A bounded training entry only needs a positive fee-after mean and a
-    # consistent, present risk-adjusted quote.  Requiring the conservative
-    # bound (mean - full dispersion - tail penalty) to be positive as well
-    # means demanding an ~84% win probability over the horizon; no realistic
-    # model clears it, so the training channel never collected a sample and
-    # cold-start deadlocked at zero entries.  The objective stays recorded for
-    # audit and still sizes the stop; it is no longer a precondition here.
     training_return_ready = (
-        normal_paper_current_return_ready(expected_net, return_lcb)
+        normal_paper_entry_return_ready(expected_net, return_lcb)
         and training_objective_consistent
         and quote_lower is not None
     )
@@ -1080,7 +1081,13 @@ def reconcile_normal_paper_trade_contract(
         <= current_loss_probability
         <= (NORMAL_PAPER_TRADE_MAX_QUALITY_OBSERVATION_LOSS_PROBABILITY)
     )
-    entry_eligible = original_valid and (training_entry_eligible or validated_entry_eligible)
+    entry_eligible = (
+        original_valid
+        and (training_entry_eligible or validated_entry_eligible)
+        and normal_paper_entry_return_ready(
+            contract["expected_net_return_pct"], contract["objective_net_return_pct"]
+        )
+    )
     reconciliation_reason = (
         "current_execution_expected_return_missing"
         if expected_net is None
@@ -1089,7 +1096,7 @@ def reconcile_normal_paper_trade_contract(
         else "current_execution_return_lcb_missing"
         if return_lcb is None
         else "current_execution_return_lcb_not_positive"
-        if not training_entry and return_lcb <= 0.0
+        if return_lcb <= 0.0
         else "current_execution_direction_objective_missing"
         if training_entry and quote_objective is None
         else "current_execution_direction_objective_mismatch"
@@ -1123,12 +1130,8 @@ def reconcile_normal_paper_trade_contract(
             "return_lcb_pct": round(return_lcb, 8) if return_lcb is not None else None,
             "risk_adjusted_net_return_pct": quote_objective,
             "lower_quantile_net_return_pct": quote_lower,
-            "new_entry_return_ready": (
-                normal_paper_entry_return_ready(expected_net, return_lcb)
-                if not training_entry
-                else training_return_ready
-            ),
-            "positive_return_lcb_required": not training_entry,
+            "new_entry_return_ready": entry_eligible,
+            "positive_return_lcb_required": True,
             "gross_expected_return_pct": (
                 round(gross_expected, 8) if gross_expected is not None else None
             ),
@@ -1274,7 +1277,6 @@ def _normal_strategy_trade_contract_reasons(
         reasons.append("normal_paper_trade_current_edge_not_validated")
     if (
         require_new_entry_permission
-        and not training_mode
         and _float(contract.get("direction_objective_net_return_pct"), 0.0) <= 0.0
     ):
         reasons.append("normal_paper_trade_direction_objective_not_positive")
@@ -1291,23 +1293,24 @@ def _normal_strategy_trade_contract_reasons(
         reasons.append("normal_paper_trade_training_raw_return_not_positive")
     if objective_net is None:
         reasons.append("normal_paper_trade_objective_net_missing")
-    elif require_new_entry_permission and training_mode and contract.get("reconciliation"):
-        current = _dict(_dict(contract.get("reconciliation")).get("current"))
-        reconciled_objective = _float(current.get("risk_adjusted_net_return_pct"), None)
-        if reconciled_objective is None or not isclose(
-            objective_net, reconciled_objective, rel_tol=0.0, abs_tol=1e-8
-        ):
-            reasons.append("current_execution_direction_objective_mismatch")
-        # A training entry is bounded sampling, not an ordinary entry: the
-        # conservative bound is audited, not required to be positive here.
-        if objective_net is None or reconciled_objective is None:
-            reasons.append("paper_training_conservative_return_missing")
-    elif (
-        require_new_entry_permission
-        and not training_mode
-        and not normal_paper_entry_return_ready(expected_net, objective_net)
+    if require_new_entry_permission and not normal_paper_entry_return_ready(
+        expected_net, objective_net
     ):
         reasons.append("normal_paper_trade_return_lcb_not_positive")
+    if require_new_entry_permission and training_mode and "reconciliation" in contract:
+        current = _dict(_dict(contract.get("reconciliation")).get("current"))
+        for field in ("risk_adjusted_net_return_pct", "return_lcb_pct"):
+            quoted = _float(current.get(field), None)
+            if (
+                objective_net is None
+                or quoted is None
+                or quoted <= 0.0
+                or not isclose(objective_net, quoted, rel_tol=0.0, abs_tol=1e-8)
+            ):
+                reasons.append("current_execution_direction_objective_mismatch")
+                break
+        if _float(current.get("lower_quantile_net_return_pct"), None) is None:
+            reasons.append("current_execution_lower_quantile_missing")
     if contract.get("uses_shared_order_pipeline") is not True:
         reasons.append("normal_paper_trade_order_pipeline_split")
     if contract.get("uses_shared_position_ledger") is not True:
@@ -1413,20 +1416,7 @@ def normal_paper_trade_contract_reasons(value: Any) -> list[str]:
 def normal_paper_entry_contract_reasons(value: Any) -> list[str]:
     """Validate the stricter contract required immediately before submission."""
 
-    contract = _dict(value)
-    reasons = normal_paper_trade_contract_reasons(contract)
-    return_ready = normal_paper_entry_return_ready(
-        contract.get("expected_net_return_pct"),
-        contract.get("objective_net_return_pct"),
-    )
-    current_return_ready = normal_paper_current_return_ready(
-        contract.get("expected_net_return_pct"),
-        contract.get("objective_net_return_pct"),
-    )
-    training_mode = contract.get("selection_reason") == "paper_training_entry"
-    if not return_ready and not (training_mode and current_return_ready):
-        reasons.append("normal_paper_trade_return_lcb_not_positive")
-    return list(dict.fromkeys(reasons))
+    return normal_paper_trade_contract_reasons(value)
 
 
 def normal_paper_trade_observation_contract_reasons(value: Any) -> list[str]:

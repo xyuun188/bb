@@ -39,9 +39,11 @@ def test_paper_selection_display_preserves_side_blockers_without_mixing_them(
         "blocking_reasons_by_side": {"short": [], "long": [blocker]},
     }
 
-    displayed = dashboard._display_paper_trade_selection({
-        "paper_trade_selection": selection,
-    })
+    displayed = dashboard._display_paper_trade_selection(
+        {
+            "paper_trade_selection": selection,
+        }
+    )
 
     assert displayed["blocking_reasons"] == ([] if selected else [blocker])
     assert displayed["by_side"]["long"]["blocking_reasons"] == [blocker]
@@ -68,9 +70,11 @@ def test_paper_selection_display_keeps_blockers_when_side_evidence_is_missing() 
         "blocking_reasons": ["unresolved_legacy_blocker"],
     }
 
-    displayed = dashboard._display_paper_trade_selection({
-        "paper_trade_selection": selection,
-    })
+    displayed = dashboard._display_paper_trade_selection(
+        {
+            "paper_trade_selection": selection,
+        }
+    )
 
     assert displayed["blocking_reasons"] == ["unresolved_legacy_blocker"]
 
@@ -302,7 +306,7 @@ def _build_server_monitor_service(
 
 def test_safe_error_text_redacts_and_truncates_secret_bearing_text() -> None:
     leaked_value = "abcdefghijklmnopqrstuvwxyz123456"
-    text = f"Authorization: Bearer {leaked_value} failed. " "x" * 120
+    text = f"Authorization: Bearer {leaked_value} failed. x" * 120
 
     result = safe_error_text(text, limit=40)
 
@@ -387,14 +391,17 @@ def test_dashboard_execution_account_refuses_synthetic_balance_when_okx_missing(
 
 @pytest.mark.parametrize("mode", ["paper", "live"])
 def test_dashboard_execution_account_distinguishes_verified_zero_from_unavailable(
-    monkeypatch, mode,
+    monkeypatch,
+    mode,
 ) -> None:
     monkeypatch.setattr(dashboard, "_trading_service", None)
     snapshot = {"free": 0.0, "equity": 0.0, "total": 40.0, "verified": True}
     pnl_summary = {"today_equity_baseline": 40.0}
 
     zero = dashboard._build_execution_account_status(
-        mode, okx_account=snapshot, pnl_summary=pnl_summary,
+        mode,
+        okx_account=snapshot,
+        pnl_summary=pnl_summary,
     )
     assert zero["account_equity"] == 0.0
     assert zero["available_balance"] == 0.0
@@ -402,7 +409,8 @@ def test_dashboard_execution_account_distinguishes_verified_zero_from_unavailabl
     assert zero["balance_error"] is None
 
     stale = dashboard._build_execution_account_status(
-        mode, okx_account={**snapshot, "stale": True, "stale_age_seconds": 12, "error": "timeout"},
+        mode,
+        okx_account={**snapshot, "stale": True, "stale_age_seconds": 12, "error": "timeout"},
         pnl_summary=pnl_summary,
     )
     assert stale["account_equity"] == 0.0
@@ -411,7 +419,8 @@ def test_dashboard_execution_account_distinguishes_verified_zero_from_unavailabl
     assert stale["balance_error"] is None
 
     unavailable = dashboard._build_execution_account_status(
-        mode, okx_account={"free": 0.0, "equity": 0.0, "verified": False, "error": "timeout"},
+        mode,
+        okx_account={"free": 0.0, "equity": 0.0, "verified": False, "error": "timeout"},
         pnl_summary={**pnl_summary, "phase3_equity_pnl": -40.0},
     )
     assert unavailable["available_balance"] is None
@@ -633,6 +642,41 @@ async def test_dashboard_pnl_history_uses_only_okx_equity_snapshots(
 
     assert history["source"] == "okx_equity_snapshots"
     assert history["pnl_curve"] == [0.0, pytest.approx(0.060022)]
+
+
+@pytest.mark.asyncio
+async def test_dashboard_pnl_history_reports_temporary_database_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def failing_history(_mode: str) -> dict[str, list[dict[str, Any]]]:
+        raise TimeoutError("simulated database timeout")
+
+    monkeypatch.setattr(dashboard, "_build_okx_equity_pnl_history", failing_history)
+
+    with pytest.raises(dashboard.HTTPException) as exc_info:
+        await dashboard.get_pnl_history("paper")
+
+    assert exc_info.value.status_code == 503
+    assert "权益曲线暂时无法读取" in str(exc_info.value.detail)
+
+
+@pytest.mark.asyncio
+async def test_dashboard_pnl_history_does_not_turn_database_timeout_into_empty_curve(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from contextlib import asynccontextmanager
+
+    from db import session as session_module
+
+    @asynccontextmanager
+    async def failing_session():
+        raise TimeoutError("simulated database timeout")
+        yield None
+
+    monkeypatch.setattr(session_module, "get_session_ctx", failing_session)
+
+    with pytest.raises(TimeoutError, match="simulated database timeout"):
+        await dashboard._build_okx_equity_pnl_history("paper")
 
 
 @pytest.mark.asyncio
@@ -880,8 +924,12 @@ async def test_dashboard_execution_pnl_summary_gets_okx_equity_without_trading_s
 
     monkeypatch.setattr(dashboard, "_trading_service", None)
     monkeypatch.setattr(dashboard, "_dashboard_okx_balance_snapshot_for_mode", okx_snapshot)
-    monkeypatch.setattr(dashboard, "_get_exchange_position_mark_map", lambda _mode: _async_value({}))
-    monkeypatch.setattr(dashboard, "_get_exchange_open_position_symbols", lambda _mode: _async_value(set()))
+    monkeypatch.setattr(
+        dashboard, "_get_exchange_position_mark_map", lambda _mode: _async_value({})
+    )
+    monkeypatch.setattr(
+        dashboard, "_get_exchange_open_position_symbols", lambda _mode: _async_value(set())
+    )
 
     try:
         summary = await dashboard._get_execution_pnl_summary("paper")
@@ -922,8 +970,12 @@ async def test_execution_pnl_summary_includes_okx_authoritative_ledger_positions
 
     monkeypatch.setattr(dashboard, "_trading_service", None)
     monkeypatch.setattr(dashboard, "_dashboard_okx_balance_snapshot_for_mode", okx_snapshot)
-    monkeypatch.setattr(dashboard, "_get_exchange_position_mark_map", lambda _mode: _async_value(exchange_marks))
-    monkeypatch.setattr(dashboard, "_get_exchange_open_position_symbols", lambda _mode: _async_value({"XPL/USDT"}))
+    monkeypatch.setattr(
+        dashboard, "_get_exchange_position_mark_map", lambda _mode: _async_value(exchange_marks)
+    )
+    monkeypatch.setattr(
+        dashboard, "_get_exchange_open_position_symbols", lambda _mode: _async_value({"XPL/USDT"})
+    )
 
     try:
         async with get_session_ctx() as session:
@@ -1115,8 +1167,12 @@ async def test_execution_pnl_summary_does_not_use_local_open_position_when_okx_h
 
     monkeypatch.setattr(dashboard, "_trading_service", None)
     monkeypatch.setattr(dashboard, "_dashboard_okx_balance_snapshot_for_mode", okx_snapshot)
-    monkeypatch.setattr(dashboard, "_get_exchange_position_mark_map", lambda _mode: _async_value({}))
-    monkeypatch.setattr(dashboard, "_get_exchange_open_position_symbols", lambda _mode: _async_value(set()))
+    monkeypatch.setattr(
+        dashboard, "_get_exchange_position_mark_map", lambda _mode: _async_value({})
+    )
+    monkeypatch.setattr(
+        dashboard, "_get_exchange_open_position_symbols", lambda _mode: _async_value(set())
+    )
 
     try:
         async with get_session_ctx() as session:
@@ -1222,7 +1278,9 @@ async def test_display_open_positions_snapshot_keeps_local_rows_when_okx_tempora
         "OKX 持仓响应超时，已优先返回缓存数据",
         None,
     )
-    monkeypatch.setattr(dashboard, "_get_exchange_position_mark_map", lambda _mode=None: _async_value({}))
+    monkeypatch.setattr(
+        dashboard, "_get_exchange_position_mark_map", lambda _mode=None: _async_value({})
+    )
 
     try:
         async with get_session_ctx() as session:
@@ -1281,8 +1339,12 @@ async def test_execution_pnl_summary_uses_local_open_position_when_okx_temporari
         "OKX 持仓响应超时，已优先返回缓存数据",
         None,
     )
-    monkeypatch.setattr(dashboard, "_get_exchange_position_mark_map", lambda _mode=None: _async_value({}))
-    monkeypatch.setattr(dashboard, "_get_exchange_open_position_symbols", lambda _mode=None: _async_value(None))
+    monkeypatch.setattr(
+        dashboard, "_get_exchange_position_mark_map", lambda _mode=None: _async_value({})
+    )
+    monkeypatch.setattr(
+        dashboard, "_get_exchange_open_position_symbols", lambda _mode=None: _async_value(None)
+    )
 
     try:
         async with get_session_ctx() as session:
@@ -1334,8 +1396,12 @@ async def test_get_positions_open_only_keeps_local_rows_when_okx_temporarily_una
         "OKX 持仓响应超时，已优先返回缓存数据",
         None,
     )
-    monkeypatch.setattr(dashboard, "_get_exchange_position_mark_map", lambda _mode=None: _async_value({}))
-    monkeypatch.setattr(dashboard, "_get_exchange_open_position_symbols", lambda _mode=None: _async_value(None))
+    monkeypatch.setattr(
+        dashboard, "_get_exchange_position_mark_map", lambda _mode=None: _async_value({})
+    )
+    monkeypatch.setattr(
+        dashboard, "_get_exchange_open_position_symbols", lambda _mode=None: _async_value(None)
+    )
     monkeypatch.setattr(dashboard, "_get_public_ticker_map", lambda _symbols: _async_value({}))
 
     try:
@@ -1388,7 +1454,9 @@ async def test_daily_pnl_records_include_okx_authoritative_ledger_positions(
         return {}
 
     monkeypatch.setattr(dashboard, "_get_exchange_position_mark_map", exchange_marks)
-    monkeypatch.setattr(dashboard, "_get_exchange_open_position_symbols", lambda _mode: _async_value(set()))
+    monkeypatch.setattr(
+        dashboard, "_get_exchange_open_position_symbols", lambda _mode: _async_value(set())
+    )
     act_entry_at = datetime(2026, 6, 28, 5, 0, 59, tzinfo=UTC)
     act_close_at = datetime(2026, 6, 28, 7, 46, 45, tzinfo=UTC)
 
@@ -1423,19 +1491,19 @@ async def test_daily_pnl_records_include_okx_authoritative_ledger_positions(
             session.add_all(
                 [
                     Position(
-                    model_name="okx_authoritative_sync",
-                    execution_mode="paper",
-                    symbol="ACT/USDT",
-                    side="short",
-                    quantity=1270.0,
-                    entry_price=0.01049,
-                    current_price=0.00908,
-                    leverage=3.0,
-                    realized_pnl=1.77827305,
-                    settlement_status="reconciled",
-                    is_open=False,
-                    entry_exchange_order_id="3695029485428248576",
-                    close_exchange_order_id="3695363208212353024",
+                        model_name="okx_authoritative_sync",
+                        execution_mode="paper",
+                        symbol="ACT/USDT",
+                        side="short",
+                        quantity=1270.0,
+                        entry_price=0.01049,
+                        current_price=0.00908,
+                        leverage=3.0,
+                        realized_pnl=1.77827305,
+                        settlement_status="reconciled",
+                        is_open=False,
+                        entry_exchange_order_id="3695029485428248576",
+                        close_exchange_order_id="3695363208212353024",
                         created_at=act_entry_at,
                         closed_at=act_close_at,
                     ),
@@ -1531,7 +1599,9 @@ async def test_daily_pnl_records_include_phase3_closed_position_even_if_opened_b
     )
     await init_db()
 
-    monkeypatch.setattr(dashboard, "_get_exchange_position_mark_map", lambda _mode: _async_value({}))
+    monkeypatch.setattr(
+        dashboard, "_get_exchange_position_mark_map", lambda _mode: _async_value({})
+    )
     monkeypatch.setattr(
         dashboard, "_get_exchange_open_position_symbols", lambda _mode: _async_value(set())
     )
@@ -1569,19 +1639,19 @@ async def test_daily_pnl_records_include_phase3_closed_position_even_if_opened_b
             session.add_all(
                 [
                     Position(
-                    model_name="okx_authoritative_sync",
-                    execution_mode="paper",
-                    symbol="ACT/USDT",
-                    side="short",
-                    quantity=1270.0,
-                    entry_price=0.01049,
-                    current_price=0.00908,
-                    leverage=3.0,
-                    realized_pnl=1.77827305,
-                    settlement_status="reconciled",
-                    is_open=False,
-                    entry_exchange_order_id="3695029485428248576",
-                    close_exchange_order_id="3695363208212353024",
+                        model_name="okx_authoritative_sync",
+                        execution_mode="paper",
+                        symbol="ACT/USDT",
+                        side="short",
+                        quantity=1270.0,
+                        entry_price=0.01049,
+                        current_price=0.00908,
+                        leverage=3.0,
+                        realized_pnl=1.77827305,
+                        settlement_status="reconciled",
+                        is_open=False,
+                        entry_exchange_order_id="3695029485428248576",
+                        close_exchange_order_id="3695363208212353024",
                         created_at=act_entry_at,
                         closed_at=act_close_at,
                     ),
@@ -1629,7 +1699,9 @@ async def test_daily_pnl_records_exclude_local_position_without_okx_confirmed_or
     )
     await init_db()
 
-    monkeypatch.setattr(dashboard, "_get_exchange_position_mark_map", lambda _mode: _async_value({}))
+    monkeypatch.setattr(
+        dashboard, "_get_exchange_position_mark_map", lambda _mode: _async_value({})
+    )
     monkeypatch.setattr(
         dashboard, "_get_exchange_open_position_symbols", lambda _mode: _async_value(set())
     )
@@ -1678,7 +1750,9 @@ async def test_daily_pnl_records_show_order_count_without_closed_position(
     )
     await init_db()
 
-    monkeypatch.setattr(dashboard, "_get_exchange_position_mark_map", lambda _mode: _async_value({}))
+    monkeypatch.setattr(
+        dashboard, "_get_exchange_position_mark_map", lambda _mode: _async_value({})
+    )
     monkeypatch.setattr(
         dashboard,
         "_get_exchange_open_position_symbols",
@@ -1733,8 +1807,12 @@ async def test_daily_pnl_records_do_not_emit_future_rows_after_phase3_clamp(
             return value
 
     monkeypatch.setattr(dashboard, "datetime", FrozenDatetime)
-    monkeypatch.setattr(dashboard, "_get_exchange_position_mark_map", lambda _mode: _async_value({}))
-    monkeypatch.setattr(dashboard, "_get_exchange_open_position_symbols", lambda _mode: _async_value(set()))
+    monkeypatch.setattr(
+        dashboard, "_get_exchange_position_mark_map", lambda _mode: _async_value({})
+    )
+    monkeypatch.setattr(
+        dashboard, "_get_exchange_open_position_symbols", lambda _mode: _async_value(set())
+    )
 
     try:
         payload = await dashboard.get_daily_pnl_records(mode="paper", days=30)
@@ -1781,7 +1859,9 @@ async def test_daily_pnl_today_row_keeps_okx_equity_as_diagnostic_only(
         "_get_exchange_position_mark_map",
         lambda _mode: _async_value(exchange_marks),
     )
-    monkeypatch.setattr(dashboard, "_get_exchange_open_position_symbols", lambda _mode: _async_value(set()))
+    monkeypatch.setattr(
+        dashboard, "_get_exchange_open_position_symbols", lambda _mode: _async_value(set())
+    )
     monkeypatch.setattr(dashboard, "_get_dashboard_okx_account_snapshot", okx_snapshot)
 
     try:
@@ -1855,8 +1935,12 @@ async def test_daily_pnl_assigns_midnight_equity_change_to_completed_beijing_day
         return {"equity": 5015.0, "total": 5015.0, "free": 4900.0}
 
     monkeypatch.setattr(dashboard, "datetime", FrozenDatetime)
-    monkeypatch.setattr(dashboard, "_get_exchange_position_mark_map", lambda _mode: _async_value({}))
-    monkeypatch.setattr(dashboard, "_get_exchange_open_position_symbols", lambda _mode: _async_value(set()))
+    monkeypatch.setattr(
+        dashboard, "_get_exchange_position_mark_map", lambda _mode: _async_value({})
+    )
+    monkeypatch.setattr(
+        dashboard, "_get_exchange_open_position_symbols", lambda _mode: _async_value(set())
+    )
     monkeypatch.setattr(dashboard, "_get_dashboard_okx_account_snapshot", okx_snapshot)
 
     try:
@@ -1927,7 +2011,9 @@ async def test_daily_pnl_cumulative_equity_keeps_first_real_snapshot_outside_vie
         return {"equity": 122.0, "total": 122.0, "free": 100.0}
 
     monkeypatch.setattr(dashboard, "datetime", FrozenDatetime)
-    monkeypatch.setattr(dashboard, "_get_exchange_position_mark_map", lambda _mode: _async_value({}))
+    monkeypatch.setattr(
+        dashboard, "_get_exchange_position_mark_map", lambda _mode: _async_value({})
+    )
     monkeypatch.setattr(
         dashboard,
         "_get_exchange_open_position_symbols",
@@ -1958,7 +2044,6 @@ async def test_daily_pnl_cumulative_equity_keeps_first_real_snapshot_outside_vie
         payload = await dashboard.get_daily_pnl_records(mode="paper", days=3)
     finally:
         await close_db()
-
 
     rows = {row["date"]: row for row in payload["records"]}
     assert payload["start_date"] == "2026-07-28"
@@ -2168,7 +2253,9 @@ async def test_daily_pnl_shows_linked_entry_and_close_activity_before_settlement
         return {}
 
     monkeypatch.setattr(dashboard, "datetime", FrozenDatetime)
-    monkeypatch.setattr(dashboard, "_get_exchange_position_mark_map", lambda _mode: _async_value({}))
+    monkeypatch.setattr(
+        dashboard, "_get_exchange_position_mark_map", lambda _mode: _async_value({})
+    )
     monkeypatch.setattr(
         dashboard,
         "_get_exchange_open_position_symbols",
@@ -2253,7 +2340,9 @@ async def test_daily_pnl_records_use_grouped_okx_ledger_not_raw_position_rows(
             return cls(2026, 7, 2, 12, 0, tzinfo=tz or UTC)
 
     monkeypatch.setattr(dashboard, "datetime", FrozenDatetime)
-    monkeypatch.setattr(dashboard, "_get_exchange_position_mark_map", lambda _mode: _async_value({}))
+    monkeypatch.setattr(
+        dashboard, "_get_exchange_position_mark_map", lambda _mode: _async_value({})
+    )
     monkeypatch.setattr(
         dashboard,
         "_get_exchange_open_position_symbols",
@@ -2300,10 +2389,10 @@ async def test_daily_pnl_records_use_grouped_okx_ledger_not_raw_position_rows(
                         quantity=100.0,
                         entry_price=0.1,
                         current_price=0.251136,
-                            leverage=3.0,
-                            realized_pnl=15.1136,
-                            settlement_status="reconciled",
-                            is_open=False,
+                        leverage=3.0,
+                        realized_pnl=15.1136,
+                        settlement_status="reconciled",
+                        is_open=False,
                         okx_inst_id="AI16Z-USDT-SWAP",
                         okx_pos_id="ai16z-pos-1",
                         entry_exchange_order_id="ai16z-entry",
@@ -2389,7 +2478,9 @@ async def test_daily_pnl_records_include_final_settlement_snapshots(
         return {}
 
     monkeypatch.setattr(dashboard, "datetime", FrozenDatetime)
-    monkeypatch.setattr(dashboard, "_get_exchange_position_mark_map", lambda _mode: _async_value({}))
+    monkeypatch.setattr(
+        dashboard, "_get_exchange_position_mark_map", lambda _mode: _async_value({})
+    )
     monkeypatch.setattr(
         dashboard,
         "_get_exchange_open_position_symbols",
@@ -3216,9 +3307,7 @@ async def test_collect_platform_runtime_status_blocks_paper_permission_when_chil
     assert tools["paper_trading_permission"] is False
     assert tools["live_trading_permission"] is False
     assert tools["permission_status"] == "shadow"
-    assert tools["paper_trading_blockers"] == [
-        "phase3_quant_child_endpoints_not_ready"
-    ]
+    assert tools["paper_trading_blockers"] == ["phase3_quant_child_endpoints_not_ready"]
 
 
 async def test_collect_platform_runtime_status_uses_env_local_tools_key_when_settings_empty(

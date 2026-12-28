@@ -801,9 +801,10 @@ class OkxOrderFactSyncService:
                     orders=[*local_orders, *submit_recovery_orders],
                     now=datetime.now(UTC),
                 )
-                missing_include_historical = bool(
-                    set(missing_priority_ids) & set(self.recovery_order_ids)
-                ) or missing_include_historical
+                missing_include_historical = (
+                    bool(set(missing_priority_ids) & set(self.recovery_order_ids))
+                    or missing_include_historical
+                )
                 target_fills, target_fills_complete = await run_stage(
                     "fills_history_targeted",
                     lambda: native_facts.fetch_fill_groups(
@@ -893,9 +894,10 @@ class OkxOrderFactSyncService:
                     orders=[*local_orders, *discovered_local_orders, *submit_recovery_orders],
                     now=datetime.now(UTC),
                 )
-                incomplete_include_historical = bool(
-                    set(recovery_batch) & set(self.recovery_order_ids)
-                ) or incomplete_include_historical
+                incomplete_include_historical = (
+                    bool(set(recovery_batch) & set(self.recovery_order_ids))
+                    or incomplete_include_historical
+                )
                 incomplete_target_fills, incomplete_target_complete = await run_stage(
                     "fills_history_targeted_incomplete",
                     lambda: native_facts.fetch_fill_groups(
@@ -952,7 +954,9 @@ class OkxOrderFactSyncService:
             stop_recovery, _ = await run_stage(
                 "stop_fill_history_recovery",
                 lambda: self._pull_missing_signed_stop_fills(
-                    native_facts, fills=fills, since=stop_recovery_since,
+                    native_facts,
+                    fills=fills,
+                    since=stop_recovery_since,
                 ),
                 cap_seconds=PROTECTION_ALGO_HISTORY_TIMEOUT_SECONDS,
             )
@@ -1150,10 +1154,12 @@ class OkxOrderFactSyncService:
                     deferred_stages.append("order_facts_missing_public_contract_size")
                 if historical_stops:
                     stop_rows = await session.execute(
-                        select(Order).where(
+                        select(Order)
+                        .where(
                             Order.execution_mode == self.mode,
                             Order.exchange_order_id.in_(sorted(historical_stops)),
-                        ).with_for_update(skip_locked=True)
+                        )
+                        .with_for_update(skip_locked=True)
                     )
                     stop_orders = authoritative_orders_by_exchange_id(stop_rows.scalars().all())
                     for order_id, (fill, lifecycle) in historical_stops.items():
@@ -1164,7 +1170,8 @@ class OkxOrderFactSyncService:
                             and _stored_protection_execution_needs_refresh(order, lifecycle)
                         ):
                             order.okx_raw_fills = {
-                                **order.okx_raw_fills, "protection_execution": lifecycle,
+                                **order.okx_raw_fills,
+                                "protection_execution": lifecycle,
                             }
                             confirmed_count += 1
                             samples.append(_sample(order, kind="historical_signed_stop_recovered"))
@@ -1270,8 +1277,11 @@ class OkxOrderFactSyncService:
         since: datetime,
     ) -> tuple[dict[str, tuple[OkxNativeFillGroup, dict[str, Any]]], list[dict[str, Any]]]:
         algos = await native_facts.fetch_protection_algo_history_rows(
-            since=since, ord_types=("oco", "conditional"),
-            limit=100, max_pages=STOP_FILL_RECOVERY_MAX_PAGES, strict=True,
+            since=since,
+            ord_types=("oco", "conditional"),
+            limit=100,
+            max_pages=STOP_FILL_RECOVERY_MAX_PAGES,
+            strict=True,
         )
         stop_algos = {
             order_id: algo
@@ -1282,9 +1292,7 @@ class OkxOrderFactSyncService:
         if not stop_algos:
             return {}, []
 
-        complete_fills = {
-            fill.order_id: fill for fill in fills if fill.pagination_complete
-        }
+        complete_fills = {fill.order_id: fill for fill in fills if fill.pagination_complete}
         known = authoritative_orders_by_exchange_id(
             await self._load_discovered_orders(set(stop_algos))
         )
@@ -1303,9 +1311,11 @@ class OkxOrderFactSyncService:
             ):
                 continue
             stored = confirmed_protection_lifecycle(order)
-            if stored and stored.get("stop_loss_slippage_credential_scope") == algo[
-                "_bb_okx_credential_scope"
-            ]:
+            if (
+                stored
+                and stored.get("stop_loss_slippage_credential_scope")
+                == algo["_bb_okx_credential_scope"]
+            ):
                 continue
             missing.append(order_id)
         recovered: dict[str, tuple[OkxNativeFillGroup, dict[str, Any]]] = {}
@@ -1313,9 +1323,15 @@ class OkxOrderFactSyncService:
             # One unavailable historical receipt must not monopolize future batches.
             batch = sample(missing, min(len(missing), DEFAULT_TARGET_FILL_ORDER_QUERIES_PER_SYNC))
             targeted = await native_facts.fetch_fill_groups(
-                order_ids=batch, since=since, limit=100, max_pages=TARGET_ORDER_FILL_MAX_PAGES,
-                target_orders_only=True, target_order_query_limit=len(batch),
-                include_historical=False, historical_only=True, strict=True,
+                order_ids=batch,
+                since=since,
+                limit=100,
+                max_pages=TARGET_ORDER_FILL_MAX_PAGES,
+                target_orders_only=True,
+                target_order_query_limit=len(batch),
+                include_historical=False,
+                historical_only=True,
+                strict=True,
             )
             for fill in targeted:
                 algo = stop_algos.get(fill.order_id)
@@ -1483,12 +1499,14 @@ class OkxOrderFactSyncService:
         missing_order_ids = set(fills_by_exchange_id) - set(orders_by_exchange_id)
         if missing_order_ids:
             recovered_rows = await session.execute(
-                select(Order).where(
+                select(Order)
+                .where(
                     Order.execution_mode == self.mode,
                     Order.exchange_order_id.in_(missing_order_ids),
                     Order.decision_id.is_(None),
                     Order.model_name == UNLINKED_ORDER_MODEL,
-                ).with_for_update(skip_locked=True)
+                )
+                .with_for_update(skip_locked=True)
             )
             for order in recovered_rows.scalars():
                 if _order_has_confirmed_okx_fill_fact(order, require_verified_contract_size=True):
@@ -1999,10 +2017,15 @@ class OkxOrderFactSyncService:
             if backfilled_count:
                 await session.flush()
                 _, recovery_errors = await self._recover_exit_decision_lineages(
-                    session, orders=(), fills=recovery_fills, samples=samples,
+                    session,
+                    orders=(),
+                    fills=recovery_fills,
+                    samples=samples,
                 )
                 if recovery_errors:
-                    logger.warning("OKX priority exit lineage recovery incomplete", errors=recovery_errors)
+                    logger.warning(
+                        "OKX priority exit lineage recovery incomplete", errors=recovery_errors
+                    )
             return backfilled_count, contract_size_deferred_count, samples
 
     def _apply_local_order_facts(
@@ -2036,9 +2059,12 @@ class OkxOrderFactSyncService:
         pending_fills = {
             order: fill
             for order in orders
-            if (fill := _matching_native_full_close_pending_fill(
-                order, fills=fills, contract_sizes=contract_sizes
-            )) is not None
+            if (
+                fill := _matching_native_full_close_pending_fill(
+                    order, fills=fills, contract_sizes=contract_sizes
+                )
+            )
+            is not None
         }
         pending_claim_counts = Counter(fill.order_id for fill in pending_fills.values())
         for order in orders:
@@ -2067,9 +2093,7 @@ class OkxOrderFactSyncService:
                 exchange_id
                 for exchange_id in (
                     *_split_exchange_order_ids(order.exchange_order_id),
-                    *_sorted_exchange_ids(
-                        _decision_completed_submit_exchange_order_ids(decision)
-                    ),
+                    *_sorted_exchange_ids(_decision_completed_submit_exchange_order_ids(decision)),
                 )
                 if exchange_id
             ]
@@ -2095,9 +2119,7 @@ class OkxOrderFactSyncService:
             if fill is not None and canonical_orders_by_exchange_id:
                 canonical = canonical_orders_by_exchange_id.get(str(fill.order_id or "").strip())
                 if canonical is not None and canonical is not order:
-                    samples.append(
-                        _sample(order, kind="local_fill_reused_canonical_exchange_fact")
-                    )
+                    samples.append(_sample(order, kind="local_fill_reused_canonical_exchange_fact"))
                     order = canonical
             if (
                 fill is None
@@ -2109,9 +2131,7 @@ class OkxOrderFactSyncService:
                     order_row,
                     contract_size=_safe_float(
                         contract_sizes.get(
-                            str((order_row or {}).get("instId") or "")
-                            .strip()
-                            .upper()
+                            str((order_row or {}).get("instId") or "").strip().upper()
                         ),
                         0.0,
                     ),
@@ -2123,9 +2143,7 @@ class OkxOrderFactSyncService:
                         order_row=order_row,
                         contract_size=_safe_float(
                             contract_sizes.get(
-                                str((order_row or {}).get("instId") or "")
-                                .strip()
-                                .upper()
+                                str((order_row or {}).get("instId") or "").strip().upper()
                             ),
                             0.0,
                         ),
@@ -2153,7 +2171,9 @@ class OkxOrderFactSyncService:
                         samples.append(_sample(order, kind="native_full_close_fill_already_owned"))
                         continue
                     if pending_claim_counts[pending_fill.order_id] != 1:
-                        samples.append(_sample(order, kind="native_full_close_fill_pending_ambiguous"))
+                        samples.append(
+                            _sample(order, kind="native_full_close_fill_pending_ambiguous")
+                        )
                         continue
                     contract_size, contract_size_source = _contract_size_for_fill_with_source(
                         pending_fill,
@@ -2430,12 +2450,16 @@ class OkxOrderFactSyncService:
                 if len(stored_fills) == 1:
                     stored_fill = stored_fills[0]
                     stored_order_row = next(
-                        (row for row in fact.get("order_rows") or []
-                         if isinstance(row, dict) and _order_row_id(row) == stored_fill.order_id),
+                        (
+                            row
+                            for row in fact.get("order_rows") or []
+                            if isinstance(row, dict) and _order_row_id(row) == stored_fill.order_id
+                        ),
                         None,
                     )
                     decision = _decision_for_order_fact(
-                        fill=stored_fill, order_row=stored_order_row,
+                        fill=stored_fill,
+                        order_row=stored_order_row,
                         decisions_by_id=decisions_by_id or {},
                     )
                     if decision is not None:
@@ -2539,9 +2563,9 @@ class OkxOrderFactSyncService:
             order, created = await trade_repo.create_order_fact(
                 {
                     "model_name": (
-                    str(getattr(decision, "model_name", "") or "okx_authoritative_sync")
-                    if decision is not None
-                    else "okx_authoritative_sync"
+                        str(getattr(decision, "model_name", "") or "okx_authoritative_sync")
+                        if decision is not None
+                        else "okx_authoritative_sync"
                     ),
                     "execution_mode": self.mode,
                     "symbol": fill.symbol,
@@ -2836,7 +2860,10 @@ def _recover_okx_execution_result_fact_from_decision(
     if not isinstance(execution_result, dict):
         return False
     status = str(execution_result.get("status") or "").lower().strip()
-    if status not in {"filled", "partial"} or execution_result.get("exchange_confirmed") is not True:
+    if (
+        status not in {"filled", "partial"}
+        or execution_result.get("exchange_confirmed") is not True
+    ):
         return False
     raw_response = execution_result.get("raw_response")
     raw_response = raw_response if isinstance(raw_response, dict) else {}
@@ -3600,24 +3627,27 @@ def _apply_completed_submit_fill_recovery_to_decision(
 ) -> None:
     base_quantity = _fill_base_quantity(fill, contract_size)
     exit_progress = str(getattr(decision, "action", "") or "").lower() in {
-        "close_long", "close_short",
+        "close_long",
+        "close_short",
     }
     decision.was_executed = True
     decision.executed_at = fill.timestamp or now
     decision.execution_price = fill.avg_price
-    decision.execution_reason = (
-        "OKX 原生成交已确认，系统已根据交易所回报补齐执行结果。"
-    )
+    decision.execution_reason = "OKX 原生成交已确认，系统已根据交易所回报补齐执行结果。"
     raw = getattr(decision, "raw_llm_response", None)
     raw = dict(raw) if isinstance(raw, dict) else {}
     previous_execution_result = raw.get("execution_result")
-    previous_execution = previous_execution_result if isinstance(previous_execution_result, dict) else {}
+    previous_execution = (
+        previous_execution_result if isinstance(previous_execution_result, dict) else {}
+    )
     previous_raw = previous_execution.get("raw_response")
     receipt_raw = dict(previous_raw) if isinstance(previous_raw, dict) else {}
-    receipt_raw.update({
-        "recovered_from_completed_submit_stage": True,
-        "trade_ids": list(fill.trade_ids),
-    })
+    receipt_raw.update(
+        {
+            "recovered_from_completed_submit_stage": True,
+            "trade_ids": list(fill.trade_ids),
+        }
+    )
     recovery = {
         "version": "2026-07-26.completed-submit-fill-recovery.v1",
         "source_authority": "decision_submit_stage_plus_okx_native_fills",
@@ -3668,7 +3698,9 @@ def _apply_completed_submit_fill_recovery_to_decision(
         }
         raw["trade_recommendation_contract"] = recommendation
     decision.raw_llm_response = append_decision_stage(
-        raw, DecisionStage.EXCHANGE_CONFIRM, DecisionStageStatus.COMPLETED,
+        raw,
+        DecisionStage.EXCHANGE_CONFIRM,
+        DecisionStageStatus.COMPLETED,
         decision.execution_reason,
         {"exchange_order_id": fill.order_id, "recovered_from_completed_submit_stage": True},
         at=now,
@@ -3762,8 +3794,11 @@ def is_confirmed_terminal_partial_order(order: Any) -> bool:
     return (
         getattr(order, "status", None) in {"partial", "partially_filled"}
         and getattr(order, "okx_state", None) == "canceled"
-        and getattr(order, "okx_sync_status", None) in {
-            OKX_SYNC_CONFIRMED, OKX_SYNC_OKX_ONLY, OKX_SYNC_ORDER_DETAIL_CONFIRMED,
+        and getattr(order, "okx_sync_status", None)
+        in {
+            OKX_SYNC_CONFIRMED,
+            OKX_SYNC_OKX_ONLY,
+            OKX_SYNC_ORDER_DETAIL_CONFIRMED,
         }
         and _safe_float(getattr(order, "okx_fill_contracts", None), 0.0) > 0
         and bool(getattr(order, "okx_trade_ids", None))
@@ -3905,18 +3940,14 @@ def _fill_can_replace_order_fact(
     expected = _safe_float((order_row or {}).get("accFillSz"), 0.0)
     raw = getattr(order, "okx_raw_fills", None)
     raw = raw if isinstance(raw, dict) else {}
-    if (
-        str(raw.get("order_id") or "").strip() == fill.order_id
-        and (
-            _stored_okx_fill_fact_authority(raw) is not None
-            or raw.get("execution_result_confirmed") is True
-            or raw.get("order_detail_confirmed") is True
-        )
+    if str(raw.get("order_id") or "").strip() == fill.order_id and (
+        _stored_okx_fill_fact_authority(raw) is not None
+        or raw.get("execution_result_confirmed") is True
+        or raw.get("order_detail_confirmed") is True
     ):
         expected = max(expected, _safe_float(raw.get("contracts"), 0.0))
     return not (
-        expected > fill.contracts
-        and not _relative_close_enough(expected, fill.contracts, 0.000001)
+        expected > fill.contracts and not _relative_close_enough(expected, fill.contracts, 0.000001)
     )
 
 
@@ -4171,9 +4202,7 @@ def _fills_underreport_order_history(
     """Find non-empty fill groups truncated by account-level pagination."""
 
     fills_by_order_id = {
-        str(fill.order_id or "").strip(): fill
-        for fill in fills
-        if str(fill.order_id or "").strip()
+        str(fill.order_id or "").strip(): fill for fill in fills if str(fill.order_id or "").strip()
     }
     incomplete: set[str] = {
         order_id for order_id, fill in fills_by_order_id.items() if not fill.pagination_complete
@@ -4235,7 +4264,8 @@ def _account_order_fill_recovery_ids(
 
 
 def _stored_fill_matches_order_history(
-    order: Order | None, row: dict[str, Any] | None,
+    order: Order | None,
+    row: dict[str, Any] | None,
     observed: OkxNativeFillGroup | None = None,
 ) -> bool:
     if (
@@ -4252,8 +4282,7 @@ def _stored_fill_matches_order_history(
             if isinstance(value, dict) and value.get("tradeId")
         }
         if not observed.rows or not all(
-            stored_rows.get(str(value.get("tradeId") or ""))
-            == _authoritative_fill_row(value)
+            stored_rows.get(str(value.get("tradeId") or "")) == _authoritative_fill_row(value)
             for value in observed.rows
         ):
             return False
@@ -4287,25 +4316,26 @@ def _stored_fill_matches_order_history(
         and _order_row_id(row) == str(raw.get("order_id") or "").strip()
         and str(row.get("instId") or "").strip().upper()
         == str(raw.get("inst_id") or "").strip().upper()
-        and str(row.get("side") or "").strip().lower()
-        == str(order.side or "").strip().lower()
+        and str(row.get("side") or "").strip().lower() == str(order.side or "").strip().lower()
         and _relative_close_enough(_safe_float(raw.get("contracts"), 0.0), expected, 0.000001)
         and _relative_close_enough(
-            _safe_float(order.okx_fill_contracts, 0.0), expected, 0.000001,
+            _safe_float(order.okx_fill_contracts, 0.0),
+            expected,
+            0.000001,
         )
         and (
             average_price <= 0
             or _relative_close_enough(
-                _safe_float(raw.get("avg_price"), 0.0), average_price, 0.000001,
+                _safe_float(raw.get("avg_price"), 0.0),
+                average_price,
+                0.000001,
             )
         )
         and _order_fill_fact_matches_local(order, raw)
     )
 
 
-def _fill_matches_order_total(
-    fill: OkxNativeFillGroup, row: dict[str, Any] | None
-) -> bool:
+def _fill_matches_order_total(fill: OkxNativeFillGroup, row: dict[str, Any] | None) -> bool:
     expected = _safe_float((row or {}).get("accFillSz"), 0.0)
     return expected > 0 and _relative_close_enough(fill.contracts, expected, 0.000001)
 
@@ -4381,11 +4411,19 @@ def _decision_for_order_fact(
             identity,
             decision_id=getattr(decision, "id", None),
             contract=raw.get("normal_paper_trade"),
+            allow_confirmed_fill_recovery=(
+                fill.pagination_complete
+                and bool(fill.trade_ids)
+                and fill.contracts > 0
+                and fill.avg_price > 0
+                and bool(fill.order_id)
+            ),
         )
         if (
             identity_reasons
             or shared_reasons
-            or client_order_id not in {
+            or client_order_id
+            not in {
                 str(identity.get("client_order_id") or "").strip(),
                 str(identity.get("client_order_id") or "").strip() + "P",
             }
@@ -4393,6 +4431,22 @@ def _decision_for_order_fact(
             return None
         receipt = raw.get("execution_result")
         receipt = receipt if isinstance(receipt, dict) else {}
+        contract = raw.get("normal_paper_trade") or {}
+        if (
+            normalize_trading_symbol(contract.get("symbol"))
+            != normalize_trading_symbol(fill.symbol)
+            or contract.get("side") != decision.action
+            or any(
+                _order_row_client_order_id(row) not in ("", client_order_id) for row in fill.rows
+            )
+        ):
+            return None
+        if (
+            str(receipt.get("status") or "").lower() in {"cancelled", "canceled"}
+            and receipt.get("exchange_order_id")
+            and str(receipt["exchange_order_id"]) != fill.order_id
+        ):
+            return None
         if (
             client_order_id.endswith("P")
             and receipt.get("exchange_confirmed") is True
@@ -4437,7 +4491,8 @@ def _recover_confirmed_entry_decision(
         or getattr(order, "execution_mode", None) != "paper"
         or getattr(order, "decision_id", None) != decision.id
     ) or not _order_has_confirmed_okx_fill_fact(
-        order, require_verified_contract_size=True,
+        order,
+        require_verified_contract_size=True,
     ):
         return False
     raw = getattr(decision, "raw_llm_response", None)
@@ -4450,8 +4505,10 @@ def _recover_confirmed_entry_decision(
         getattr(decision, "was_executed", False)
         and execution.get("exchange_confirmed") is True
         and execution.get("exit_progress") is not True
-        and machine.get("current_status") not in {
-            DecisionStageStatus.PENDING, DecisionStageStatus.UNKNOWN,
+        and machine.get("current_status")
+        not in {
+            DecisionStageStatus.PENDING,
+            DecisionStageStatus.UNKNOWN,
         }
         and str(execution.get("exchange_order_id") or "")
         == str(getattr(order, "exchange_order_id", "") or "")
@@ -4468,37 +4525,56 @@ def _recover_confirmed_entry_decision(
     fill = fills[0]
     contract_size = _safe_float(fact.get("contract_size"), 0.0)
     if not _stored_order_matches_native_fill(
-        order, fill, contract_size=contract_size,
+        order,
+        fill,
+        contract_size=contract_size,
         contract_size_source=str(fact.get("contract_size_source") or ""),
     ):
         return False
     order_row = next(
-        (row for row in fact.get("order_rows") or []
-         if isinstance(row, dict) and _order_row_id(row) == fill.order_id),
+        (
+            row
+            for row in fact.get("order_rows") or []
+            if isinstance(row, dict) and _order_row_id(row) == fill.order_id
+        ),
         None,
     )
-    if _decision_for_order_fact(
-        fill=fill, order_row=order_row,
-        decisions_by_id={int(decision.id): decision},
-    ) is not decision:
+    if (
+        _decision_for_order_fact(
+            fill=fill,
+            order_row=order_row,
+            decisions_by_id={int(decision.id): decision},
+        )
+        is not decision
+    ):
         return False
     _apply_exchange_recovery_to_decision(
-        decision, fill=fill, client_order_id=_fill_client_order_id(fill, order_row), now=now,
+        decision,
+        fill=fill,
+        client_order_id=_fill_client_order_id(fill, order_row),
+        now=now,
     )
     raw = dict(decision.raw_llm_response)
     receipt = dict(execution)
-    receipt.update({
-        "source": "okx_native_fills_and_client_order_identity",
-        "order_id": fill.order_id,
-        "exchange_order_id": fill.order_id,
-        "status": "filled",
-        "quantity": _fill_base_quantity(fill, contract_size),
-        "price": fill.avg_price,
-        "fee": fill.fee_abs,
-        "pnl": fill.fill_pnl,
-        "exchange_confirmed": True,
-        "exit_progress": False,
-    })
+    fill_status = (
+        "partial"
+        if str(getattr(order, "status", "") or "").lower() in {"partial", "partially_filled"}
+        else "filled"
+    )
+    receipt.update(
+        {
+            "source": "okx_native_fills_and_client_order_identity",
+            "order_id": fill.order_id,
+            "exchange_order_id": fill.order_id,
+            "status": fill_status,
+            "quantity": _fill_base_quantity(fill, contract_size),
+            "price": fill.avg_price,
+            "fee": fill.fee_abs,
+            "pnl": fill.fill_pnl,
+            "exchange_confirmed": True,
+            "exit_progress": False,
+        }
+    )
     receipt_raw = receipt.get("raw_response")
     receipt_raw = dict(receipt_raw) if isinstance(receipt_raw, dict) else {}
     receipt_raw["recovered_from_authoritative_order_fact"] = True
@@ -4507,7 +4583,9 @@ def _recover_confirmed_entry_decision(
     receipt["raw_response"] = receipt_raw
     raw["execution_result"] = receipt
     decision.raw_llm_response = append_decision_stage(
-        raw, DecisionStage.EXCHANGE_CONFIRM, DecisionStageStatus.COMPLETED,
+        raw,
+        DecisionStage.EXCHANGE_CONFIRM,
+        DecisionStageStatus.COMPLETED,
         decision.execution_reason,
         {"exchange_order_id": fill.order_id, "recovered_from_authoritative_order_fact": True},
     )
@@ -4814,7 +4892,8 @@ def _algo_ids_from_order_rows(rows: list[dict[str, Any]]) -> set[str]:
 
 
 def _signed_stop_from_algo(
-    fill: OkxNativeFillGroup, algo: dict[str, Any],
+    fill: OkxNativeFillGroup,
+    algo: dict[str, Any],
 ) -> dict[str, Any] | None:
     lifecycle = build_okx_protection_execution_lifecycle(fill, algo_row=algo)
     if lifecycle and lifecycle.get("stop_loss_slippage_credential_scope"):
@@ -4826,9 +4905,8 @@ def _historical_stop_matches_stored_fill(order: Order | None, fill: OkxNativeFil
     if order is None or not _stored_fill_matches_order_history(order, None, fill):
         return False
     raw = order.okx_raw_fills
-    return (
-        set(fill.trade_ids) == _trade_id_set(raw.get("trade_ids"))
-        and _relative_close_enough(fill.contracts, _safe_float(raw.get("contracts"), 0.0), 0.000001)
+    return set(fill.trade_ids) == _trade_id_set(raw.get("trade_ids")) and _relative_close_enough(
+        fill.contracts, _safe_float(raw.get("contracts"), 0.0), 0.000001
     )
 
 
@@ -4839,9 +4917,7 @@ def _protection_execution_by_order_id(
     algo_rows: list[dict[str, Any]],
 ) -> dict[str, dict[str, Any]]:
     algo_by_order_id = {
-        order_id: row
-        for row in algo_rows
-        for order_id in okx_algo_generated_order_ids(row)
+        order_id: row for row in algo_rows for order_id in okx_algo_generated_order_ids(row)
     }
     algo_by_id = {
         str(row.get("algoId") or row.get("algoClOrdId") or "").strip(): row
@@ -4924,9 +5000,11 @@ def _sample(order: Order, *, kind: str) -> dict[str, Any]:
 def _diagnostic_samples(samples: list[dict[str, Any]]) -> tuple[dict[str, Any], ...]:
     ordered = sorted(
         samples,
-        key=lambda item: not any(
-            marker in str(item.get("kind") or "")
-            for marker in ("unverified", "incomplete", "waiting", "pending", "deferred")
+        key=lambda item: (
+            not any(
+                marker in str(item.get("kind") or "")
+                for marker in ("unverified", "incomplete", "waiting", "pending", "deferred")
+            )
         ),
     )
     return tuple(ordered[:8])
@@ -5207,11 +5285,7 @@ def _database_timeout_stage(exc: BaseException) -> str | None:
             next_exc if isinstance(next_exc, BaseException) and next_exc is not current else None
         )
     message = " | ".join(messages)
-    if (
-        "40p01" in sqlstates
-        or "deadlock detected" in message
-        or "deadlockdetectederror" in message
-    ):
+    if "40p01" in sqlstates or "deadlock detected" in message or "deadlockdetectederror" in message:
         return "database_deadlock"
     if "55p03" in sqlstates or "lock timeout" in message or "lock_not_available" in message:
         return "database_lock_timeout"

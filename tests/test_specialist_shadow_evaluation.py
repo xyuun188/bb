@@ -166,20 +166,50 @@ def _row(
     )
 
 
+def test_shadow_labels_are_lazy_shared_by_candidates_but_not_across_rows(monkeypatch):
+    calls = []
+    calculate = specialist_evaluation.shadow_fee_after_return_labels
+
+    def counted(payload):
+        calls.append(payload["long_return_pct"])
+        return calculate(payload)
+
+    monkeypatch.setattr(specialist_evaluation, "shadow_fee_after_return_labels", counted)
+    accumulator = SpecialistShadowEvaluationAccumulator()
+    accumulator.add_shadow_row(_row(actual_inference=False))
+    assert calls == []
+    for value in (0.42, -0.31):
+        accumulator.add_shadow_row(_row(realized=value))
+    assert calls == [0.42, -0.31]
+    assert len(accumulator.metrics) == 2
+    for metric in accumulator.metrics.values():
+        assert metric["direction_count"] == 2
+        assert metric["direction_hit_count"] == 1
+        assert metric["worst_samples"][0]["actual_best_side"] == "short"
+
+
 @pytest.mark.parametrize(("side", "cashflow"), (("long", -0.01), ("short", 0.01)))
 @pytest.mark.parametrize("crosses_settlement", (False, True))
-def test_specialist_funding_matches_training_settlement_schedule(side, cashflow, crosses_settlement):
+def test_specialist_funding_matches_training_settlement_schedule(
+    side, cashflow, crosses_settlement
+):
     row = _row(predicted_side=side, realized=0.42)
     decision_at = datetime(2026, 11, 10, 7, tzinfo=UTC)
     row.horizon_minutes = 240
-    row.feature_snapshot.update({
-        "feature_timestamp": (decision_at + timedelta(hours=1)).isoformat(),
-        "original_decision_timestamp": decision_at.isoformat(),
-        "funding_rate_observed_at": decision_at.isoformat(),
-        "next_funding_time": (decision_at + timedelta(hours=1 if crosses_settlement else 5)).isoformat(),
-    })
+    row.feature_snapshot.update(
+        {
+            "feature_timestamp": (decision_at + timedelta(hours=1)).isoformat(),
+            "original_decision_timestamp": decision_at.isoformat(),
+            "funding_rate_observed_at": decision_at.isoformat(),
+            "next_funding_time": (
+                decision_at + timedelta(hours=1 if crosses_settlement else 5)
+            ).isoformat(),
+        }
+    )
     result = specialist_evaluation._cost_complete_shadow_return(
-        row, side=side, gross_return_pct=0.42,
+        row,
+        side=side,
+        gross_return_pct=0.42,
     )
     assert result is not None
     net, costs = result
@@ -196,11 +226,13 @@ def test_specialist_funding_matches_training_settlement_schedule(side, cashflow,
 def test_specialist_rejects_incomplete_funding_evidence(invalid):
     row = _row()
     decision_at = datetime(2026, 11, 10, 7, tzinfo=UTC)
-    row.feature_snapshot.update({
-        "timestamp": decision_at.isoformat(),
-        "funding_rate_observed_at": decision_at.isoformat(),
-        "next_funding_time": (decision_at + timedelta(hours=1)).isoformat(),
-    })
+    row.feature_snapshot.update(
+        {
+            "timestamp": decision_at.isoformat(),
+            "funding_rate_observed_at": decision_at.isoformat(),
+            "next_funding_time": (decision_at + timedelta(hours=1)).isoformat(),
+        }
+    )
     if invalid == "unavailable":
         row.feature_snapshot["funding_data_available"] = False
     elif invalid == "future_observation":
@@ -209,9 +241,14 @@ def test_specialist_rejects_incomplete_funding_evidence(invalid):
         ).isoformat()
     else:
         row.feature_snapshot.pop("next_funding_time")
-    assert specialist_evaluation._cost_complete_shadow_return(
-        row, side="long", gross_return_pct=0.42,
-    ) is None
+    assert (
+        specialist_evaluation._cost_complete_shadow_return(
+            row,
+            side="long",
+            gross_return_pct=0.42,
+        )
+        is None
+    )
 
 
 def test_specialist_best_side_recomputes_current_costs_without_mutating_audit_label():
@@ -341,7 +378,10 @@ def test_local_ml_shadow_settles_its_own_decision_time_prediction() -> None:
     entry = local["entry_return_evaluation"]
     assert entry["version"] == ENTRY_COHORT_VERSION
     assert entry["direction_count"] == 1
-    assert entry["avg_shadow_return_after_all_cost_pct"] == local["avg_shadow_return_after_all_cost_pct"]
+    assert (
+        entry["avg_shadow_return_after_all_cost_pct"]
+        == local["avg_shadow_return_after_all_cost_pct"]
+    )
 
 
 def test_local_ml_shadow_does_not_settle_other_model_shadow_sides() -> None:
@@ -366,14 +406,13 @@ def test_local_ml_shadow_does_not_settle_other_model_shadow_sides() -> None:
     report = summarize_specialist_shadow_evaluation([row])
 
     local = next(item for item in report["models"] if item["tool"] == "local_ml")
-    timeseries = next(
-        item for item in report["models"] if item["tool"] == "time_series_prediction"
-    )
+    timeseries = next(item for item in report["models"] if item["tool"] == "time_series_prediction")
     assert local["direction_count"] == 1
     assert timeseries["direction_count"] == 1
-    assert local["avg_shadow_return_after_all_cost_pct"] != timeseries[
-        "avg_shadow_return_after_all_cost_pct"
-    ]
+    assert (
+        local["avg_shadow_return_after_all_cost_pct"]
+        != timeseries["avg_shadow_return_after_all_cost_pct"]
+    )
 
 
 def _local_ml_row(*, index=1, realized=0.42, version="local-ml-v7"):
@@ -384,12 +423,14 @@ def _local_ml_row(*, index=1, realized=0.42, version="local-ml-v7"):
         "model_version": version,
         "prediction_score_policy_version": PREDICTION_SCORE_POLICY_VERSION,
         "primary_horizon_minutes": 10,
-        "predictions": [{
-            "horizon_minutes": 10,
-            "best_side": "long",
-            "long": {"objective_net_return_pct": 0.25},
-            "short": {"objective_net_return_pct": -0.20},
-        }],
+        "predictions": [
+            {
+                "horizon_minutes": 10,
+                "best_side": "long",
+                "long": {"objective_net_return_pct": 0.25},
+                "short": {"objective_net_return_pct": -0.20},
+            }
+        ],
     }
     return row
 
@@ -401,8 +442,11 @@ def test_local_ml_entry_cohort_excludes_hold_predictions_regardless_of_outcome(r
     prediction["long"]["objective_net_return_pct"] = -0.1
     prediction["short"]["objective_net_return_pct"] = -0.2
 
-    local = next(item for item in summarize_specialist_shadow_evaluation([row])["models"]
-                 if item["tool"] == "local_ml")
+    local = next(
+        item
+        for item in summarize_specialist_shadow_evaluation([row])["models"]
+        if item["tool"] == "local_ml"
+    )
 
     assert local["direction_count"] == 1
     assert local["entry_return_evaluation"]["direction_count"] == 0
@@ -423,12 +467,25 @@ def test_local_ml_positive_entry_keeps_losses_and_separates_model_versions():
     assert models["other-version"]["entry_return_evaluation"]["shadow_return_lcb_pct"] > 0.0
 
 
-@pytest.mark.parametrize("invalid", [
-    "missing_other_side", "expected_only", "gross_only", "nan", "infinity",
-    "wrong_best_side", "zero", "unavailable", "no_inference", "no_primary", "other_primary",
-    "incomplete_cost",
-    "legacy_score_policy", "missing_score_policy",
-])
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        "missing_other_side",
+        "expected_only",
+        "gross_only",
+        "nan",
+        "infinity",
+        "wrong_best_side",
+        "zero",
+        "unavailable",
+        "no_inference",
+        "no_primary",
+        "other_primary",
+        "incomplete_cost",
+        "legacy_score_policy",
+        "missing_score_policy",
+    ],
+)
 def test_local_ml_entry_cohort_requires_complete_frozen_primary_prediction(invalid):
     row = _local_ml_row()
     shadow = row.feature_snapshot["local_ml_shadow"]
@@ -436,7 +493,11 @@ def test_local_ml_entry_cohort_requires_complete_frozen_primary_prediction(inval
     if invalid == "missing_other_side":
         prediction.pop("short")
     elif invalid in {"expected_only", "gross_only"}:
-        key = "expected_net_return_pct" if invalid == "expected_only" else "objective_expected_return_pct"
+        key = (
+            "expected_net_return_pct"
+            if invalid == "expected_only"
+            else "objective_expected_return_pct"
+        )
         prediction["long"] = {key: 10.0}
     elif invalid in {"nan", "infinity"}:
         prediction["long"]["objective_net_return_pct"] = float("nan" if invalid == "nan" else "inf")
@@ -470,7 +531,9 @@ def test_local_ml_positive_entry_selects_short_and_uses_long_on_ties():
     prediction["short"]["objective_net_return_pct"] = 0.5
     prediction["best_side"] = "short"
     tie_row = _local_ml_row(index=2)
-    tie_row.feature_snapshot["local_ml_shadow"]["predictions"][0]["short"]["objective_net_return_pct"] = 0.25
+    tie_row.feature_snapshot["local_ml_shadow"]["predictions"][0]["short"][
+        "objective_net_return_pct"
+    ] = 0.25
 
     report = summarize_specialist_shadow_evaluation([short_row, tie_row])
     local = next(item for item in report["models"] if item["tool"] == "local_ml")
@@ -501,12 +564,14 @@ def test_local_ml_other_horizon_cannot_duplicate_primary_entry_evidence():
     primary = _local_ml_row()
     other = _local_ml_row(index=2)
     other.horizon_minutes = 30
-    other.feature_snapshot["local_ml_shadow"]["predictions"].append({
-        "horizon_minutes": 30,
-        "best_side": "long",
-        "long": {"objective_net_return_pct": 0.5},
-        "short": {"objective_net_return_pct": 0.25},
-    })
+    other.feature_snapshot["local_ml_shadow"]["predictions"].append(
+        {
+            "horizon_minutes": 30,
+            "best_side": "long",
+            "long": {"objective_net_return_pct": 0.5},
+            "short": {"objective_net_return_pct": 0.25},
+        }
+    )
     report = summarize_specialist_shadow_evaluation([primary, other])
     local = next(item for item in report["models"] if item["tool"] == "local_ml")
     assert local["direction_count"] == 2
@@ -519,28 +584,35 @@ def test_frozen_local_ml_entry_outcomes_reach_only_the_matching_model_permission
     rows = [_local_ml_row(realized=sign * 0.5)]
     for index in range(2, 12):
         hold = _local_ml_row(index=index, realized=-sign * 5.0)
-        hold.feature_snapshot["local_ml_shadow"]["predictions"][0]["long"]["objective_net_return_pct"] = -0.1
+        hold.feature_snapshot["local_ml_shadow"]["predictions"][0]["long"][
+            "objective_net_return_pct"
+        ] = -0.1
         rows.append(hold)
     specialist = summarize_specialist_shadow_evaluation(rows)
     weights = ContinuousModelWeightPolicy().build(
-        execution_mode="paper", market_regime={}, health_report={},
-        specialist_report=specialist, contribution_performance={},
+        execution_mode="paper",
+        market_regime={},
+        health_report={},
+        specialist_report=specialist,
+        contribution_performance={},
     )
     strategy = {"execution_mode": "paper", "continuous_model_weights": weights}
-    permission = _paper_quant_quality_permissions(strategy, {"model_version": "local-ml-v7"})["local_ml"]
+    permission = _paper_quant_quality_permissions(strategy, {"model_version": "local-ml-v7"})[
+        "local_ml"
+    ]
     assert permission["paper_execution_permission"] is profitable
     assert permission["paper_execution_evidence"]["sample_count"] == 1
-    assert _paper_quant_quality_permissions(strategy, {"model_version": "other-version"})["local_ml"][
-        "paper_execution_permission"
-    ] is False
+    assert (
+        _paper_quant_quality_permissions(strategy, {"model_version": "other-version"})["local_ml"][
+            "paper_execution_permission"
+        ]
+        is False
+    )
 
 
 def test_specialist_shadow_evaluation_reports_timesfm_challenger_metrics() -> None:
     report = summarize_specialist_shadow_evaluation(
-        [
-            _row(index=index, realized=0.20 + index / 100)
-            for index in range(1, 35)
-        ],
+        [_row(index=index, realized=0.20 + index / 100) for index in range(1, 35)],
         authoritative_trade_samples=[
             _authoritative_sample(
                 index,
@@ -594,10 +666,7 @@ def test_shadow_return_lcb_running_moments_match_batch_calculation() -> None:
 
 
 def test_specialist_shadow_report_supports_incremental_row_accumulation() -> None:
-    rows = [
-        _row(index=index, realized=0.2 + index / 100)
-        for index in range(1, 35)
-    ]
+    rows = [_row(index=index, realized=0.2 + index / 100) for index in range(1, 35)]
     authoritative_samples = [
         _authoritative_sample(index, pnl_ratio_pct=-0.01 if index == 17 else 0.25)
         for index in range(1, 35)
@@ -630,8 +699,7 @@ def test_specialist_shadow_evaluation_blocks_undefined_authoritative_profit_fact
     report = summarize_specialist_shadow_evaluation(
         [_row(index=index, realized=0.3) for index in range(1, 35)],
         authoritative_trade_samples=[
-            _authoritative_sample(index, pnl_ratio_pct=0.25)
-            for index in range(1, 35)
+            _authoritative_sample(index, pnl_ratio_pct=0.25) for index in range(1, 35)
         ],
     )
     model = report["models"][0]
@@ -670,9 +738,7 @@ def test_specialist_shadow_evaluation_blocks_false_signal_losses() -> None:
     assert model["blocked_reasons"] == model["promotion_blockers"]
     assert model["blocked_reason_counts"]["authoritative_return_distribution_missing"] == 1
     assert report["summary"]["blocked_count"] == 2
-    assert {
-        item["reason"] for item in report["summary"]["top_blocked_reasons"]
-    } >= {
+    assert {item["reason"] for item in report["summary"]["top_blocked_reasons"]} >= {
         "authoritative_return_distribution_missing",
         "authoritative_fee_after_return_lcb_not_positive",
     }
@@ -763,19 +829,12 @@ def test_specialist_shadow_evaluation_skips_rows_without_shadow_evidence() -> No
 def test_specialist_shadow_evaluation_uses_per_event_execution_cost() -> None:
     report = summarize_specialist_shadow_evaluation([_row(realized=0.10)])
     model = next(
-        row
-        for row in report["models"]
-        if row["model"] == "google/timesfm-2.5-200m-pytorch"
+        row for row in report["models"] if row["model"] == "google/timesfm-2.5-200m-pytorch"
     )
 
     event = model["shadow_events"][0]
     cost = event["execution_cost"]
-    expected = (
-        0.10
-        - cost["fee_pct"]
-        - cost["slippage_pct"]
-        - cost["funding_drag_pct"]
-    )
+    expected = 0.10 - cost["fee_pct"] - cost["slippage_pct"] - cost["funding_drag_pct"]
     assert model["avg_shadow_return_after_all_cost_pct"] == round(expected, 6)
     assert event["gross_return_pct"] == 0.10
     assert cost["production_eligible"] is True
@@ -826,9 +885,7 @@ def test_specialist_report_bounds_event_rows_without_changing_full_window_metric
         [_row(index=index, realized=0.4) for index in range(1, 35)]
     )
     model = next(
-        row
-        for row in report["models"]
-        if row["model"] == "google/timesfm-2.5-200m-pytorch"
+        row for row in report["models"] if row["model"] == "google/timesfm-2.5-200m-pytorch"
     )
 
     assert model["shadow_event_count"] == 34
@@ -846,9 +903,7 @@ def test_authoritative_return_is_not_assigned_to_opposite_prediction() -> None:
         ],
     )
     model = next(
-        row
-        for row in report["models"]
-        if row["model"] == "google/timesfm-2.5-200m-pytorch"
+        row for row in report["models"] if row["model"] == "google/timesfm-2.5-200m-pytorch"
     )
 
     assert model["authoritative_actual_inference_count"] == 34
@@ -983,9 +1038,7 @@ async def test_specialist_report_uses_composite_index_range_for_keyset_pages(
         await close_db()
 
     select_statements = [
-        statement
-        for statement in statements
-        if "FROM shadow_backtests" in statement
+        statement for statement in statements if "FROM shadow_backtests" in statement
     ]
     assert report["completed_count"] == 2
     assert summary_calls == 1

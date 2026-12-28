@@ -472,7 +472,9 @@ def test_position_pnl_cells_open_fee_and_funding_breakdown() -> None:
     assert ".position-pnl-breakdown > div" in style
     assert "position-pnl-popover" in html
     assert "positionPnlPopoverPosition" in script
-    assert "openPositionPnlPopover(Number(pnlButton.dataset.positionIndex || 0), pnlButton)" in script
+    assert (
+        "openPositionPnlPopover(Number(pnlButton.dataset.positionIndex || 0), pnlButton)" in script
+    )
     assert "position-pnl-popover-close" in script
 
 
@@ -481,7 +483,10 @@ def test_position_history_separates_confirmed_close_from_official_settlement() -
 
     assert "function isOfficialClosedPositionSettlement" in script
     assert "function isPendingClosedPositionSettlement" in script
-    assert "['lifecycle_open', 'identity_unresolved', 'evidence_unresolved', 'pending_authority', 'stopped_waiting']" in script
+    assert (
+        "['lifecycle_open', 'identity_unresolved', 'evidence_unresolved', 'pending_authority', 'stopped_waiting']"
+        in script
+    )
     assert "return Boolean(position?.settlement_display_state)" not in script
     assert "function closedPositionEvidenceLabel" in script
     assert "pending_settlement_count" in script
@@ -918,7 +923,10 @@ def test_system_audit_root_cause_radar_is_wired() -> None:
     assert "let systemAuditRefreshInFlight = null" in script
     assert "const warming = String(data?.status || '').toLowerCase() === 'warming'" in script
     assert "Cold starts and explicit refreshes need a short poll interval" in script
-    assert "if (page === 'system-audit') return fetchSystemAudit({ force: options.refresh === true });" in script
+    assert (
+        "if (page === 'system-audit') return fetchSystemAudit({ force: options.refresh === true });"
+        in script
+    )
     assert "if (isPageActive('system-audit'))" in script
     assert "fetchJSON('/api/system-audit/status')" in script
     assert "function renderSystemAudit" in script
@@ -1317,11 +1325,24 @@ def test_training_dashboard_prefers_latest_training_quality_version() -> None:
 def test_fetch_json_throws_errors_so_page_fallbacks_run() -> None:
     script = (PROJECT_ROOT / "web_dashboard/static/js/dashboard.js").read_text(encoding="utf-8")
     fetch_block = script[
-        script.index("async function fetchJSON") : script.index("function cancelInflightJSONRequest")
+        script.index("async function fetchJSON") : script.index(
+            "function cancelInflightJSONRequest"
+        )
     ]
 
-    assert "const data = await res.json().catch(() => ({}));" in fetch_block
+    assert "const data = res.status === 401" in fetch_block
+    assert "res.json().catch(() => ({}))" in fetch_block
     assert "redirectToLogin(message);" in fetch_block
+    pnl_block = script[
+        script.index("async function fetchPnlHistory") : script.index(
+            "async function fetchDailyPnlRecords"
+        )
+    ]
+    assert (
+        "!data.history || typeof data.history !== 'object' || Array.isArray(data.history)"
+        in pnl_block
+    )
+    assert "scheduleDashboardSectionRetry('pnl', fetchPnlHistory);" in pnl_block
     assert "throw new Error(message);" in fetch_block
     assert "throw new Error(apiErrorText(data, res.statusText || '请求失败'));" in fetch_block
     assert "throw e;" in fetch_block
@@ -1335,8 +1356,36 @@ def test_dashboard_summary_poll_recovers_without_browser_reload() -> None:
     assert "controller.abort();" in script
     assert "inflightJSONRequests.delete(requestKey);" in script
     assert "Dashboard summary refresh failed; the next poll will retry automatically." in script
-    assert "document.addEventListener('visibilitychange', recoverDashboardSummaryPolling);" in script
+    assert (
+        "document.addEventListener('visibilitychange', recoverDashboardSummaryPolling);" in script
+    )
     assert "window.addEventListener('online', recoverDashboardSummaryPolling);" in script
+
+
+def test_dashboard_refresh_failures_are_visible_and_retry_without_dropping_stale_data() -> None:
+    script = (PROJECT_ROOT / "web_dashboard/static/js/dashboard.js").read_text(encoding="utf-8")
+    html = (PROJECT_ROOT / "web_dashboard/static/index.html").read_text(encoding="utf-8")
+    summary_block = script[
+        script.index("async function fetchDashboardSummary") : script.index(
+            "function preserveLastGoodAccountBalance"
+        )
+    ]
+
+    assert 'id="dashboard-refresh-status"' in html
+    assert 'aria-live="polite"' in html
+    assert "function renderDashboardRefreshStatus()" in script
+    assert "function dashboardPageRefreshFailures(page, results)" in script
+    assert "部分数据暂时无法刷新" in script
+    assert "已有内容会保留" in script
+    assert "scheduleDashboardSummaryRetry();" in summary_block
+    assert "if (refreshState.warming) return data;" in summary_block
+    assert "if (!refreshState.stale)" in summary_block
+    assert "scheduleDashboardSectionRetry('pnl', fetchPnlHistory);" in script
+    assert "scheduleDashboardSectionRetry('decisions', fetchRecentDecisions);" in script
+    assert "scheduleDashboardSectionRetry('executions', fetchRecentExecutions);" in script
+    assert "if (page === 'dashboard')" in script
+    assert "const deferred = String(data?.status || '').toLowerCase() === 'deferred';" in script
+    assert "|| deferred" in script
 
 
 def test_dashboard_balance_error_keeps_last_successful_numeric_snapshot() -> None:
@@ -1408,9 +1457,17 @@ def test_dashboard_localizes_blockers_and_explains_pending_training_count() -> N
     assert "const rawText = message || code" in reason_block
     assert "const [baseCode, ...detailParts] = code.split(':')" in reason_block
     assert "DASHBOARD_REASON_TEXT[code] || DASHBOARD_REASON_TEXT[baseCode]" in reason_block
-    assert "execution_position_exceeds_model_request: '成交后实际仓位超出模型请求上限" in reason_block
-    assert "execution_notional_exceeds_authoritative_target: '实际成交名义价值超过风险合同上限" in reason_block
-    assert "execution_stressed_loss_exceeds_risk_budget: '实际成交后的压力损失超过风险预算" in reason_block
+    assert (
+        "execution_position_exceeds_model_request: '成交后实际仓位超出模型请求上限" in reason_block
+    )
+    assert (
+        "execution_notional_exceeds_authoritative_target: '实际成交名义价值超过风险合同上限"
+        in reason_block
+    )
+    assert (
+        "execution_stressed_loss_exceeds_risk_budget: '实际成交后的压力损失超过风险预算"
+        in reason_block
+    )
     assert "blockers.flatMap(item => String(item || '').split(','))" in script
     assert "no_model: '本地 ML 尚未注册当前模型 Artifact'" in reason_block
     assert (
@@ -1652,7 +1709,7 @@ def test_ml_signal_dashboard_renders_controlled_degraded_as_observing() -> None:
     assert "const readinessDisplayState = controlledReadinessDegrade" in overview_block
     assert ": dashboardReasonText(readinessState);" in overview_block
     assert (
-            "const readinessTone = allowLivePositionInfluence ? 'good' : (paperModelEligible ? 'warn' : 'bad');"
+        "const readinessTone = allowLivePositionInfluence ? 'good' : (paperModelEligible ? 'warn' : 'bad');"
         in overview_block
     )
     assert "readinessState === 'degraded' ? 'bad' : 'warn'" not in overview_block
@@ -1752,7 +1809,7 @@ async def test_open_position_market_snapshot_returns_positions_and_tickers(
                 "side": "long",
                 "current_price": 2500.0,
                 "is_open": True,
-            }
+            },
         ]
 
     monkeypatch.setattr(dashboard, "_data_service", None)
@@ -2246,7 +2303,9 @@ def test_dashboard_status_uses_backend_market_expert_count() -> None:
     assert "stats?.expected_expert_count" in status_block
     assert "state.lastStats?.expected_expert_count" in status_block
     assert "DEFAULT_MARKET_EXPERT_COUNT" in status_block
-    assert "Array.isArray(state.aiExpertModels) ? state.aiExpertModels.length : 0" not in status_block
+    assert (
+        "Array.isArray(state.aiExpertModels) ? state.aiExpertModels.length : 0" not in status_block
+    )
     assert "市场专家 / 执行账户" in script
     assert "statusLabelEl.textContent" in status_block
 
@@ -2269,7 +2328,7 @@ def test_analysis_weighted_score_explains_neutral_zero() -> None:
     assert "${formatted}（中性观望）" in score_block
     assert "不代表专家未调用" in score_block
     assert 'title="${escHtml(analysisWeightedScoreTitle(r))}"' in script
-    assert '综合方向分：${escHtml(analysisWeightedScoreDisplay(record))}' in script
+    assert "综合方向分：${escHtml(analysisWeightedScoreDisplay(record))}" in script
     assert "return expertCount > 0;" in score_block
     assert "return expertCount > 0 || expectedCount > 0;" not in score_block
 

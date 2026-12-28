@@ -105,6 +105,12 @@ class StrategySignalRootCauseAuditService:
         lifecycle_ready_counts: Counter[str] = Counter()
         for row in entries:
             raw = _safe_dict(getattr(row, "raw_llm_response", None))
+            execution_conflict = _execution_evidence_conflict(row, raw)
+            if execution_conflict is not None:
+                lifecycle = entry_contract_lifecycle(raw)
+                blocker_counts[execution_conflict] += 1
+                lifecycle_blocker_counts[(lifecycle, execution_conflict)] += 1
+                continue
             observation_only_reason = _observation_only_guard_blocker(row, raw)
             if observation_only_reason is not None:
                 observation_only_counts[observation_only_reason] += 1
@@ -293,6 +299,62 @@ def _distribution(values: list[float]) -> dict[str, Any]:
         "max": round(ordered[-1], 8),
         "avg": round(sum(ordered) / len(ordered), 8),
     }
+
+
+def _execution_evidence_conflict(row: Any, raw: dict[str, Any]) -> str | None:
+    """Do not classify an unsubmitted refusal when persisted execution evidence disagrees."""
+
+    if getattr(row, "was_executed", None) is not False:
+        return None
+    execution = _safe_dict(raw.get("execution_result"))
+    machine = _safe_dict(raw.get("decision_state_machine"))
+    stages = [stage for stage in machine.get("stages") or [] if isinstance(stage, dict)]
+    submitted = any(
+        stage.get("stage") in {"exchange_submit", "exchange_confirm", "local_sync"}
+        for stage in stages
+    )
+    order_id = str(execution.get("order_id") or "").strip().lower()
+    exchange_order_id = str(execution.get("exchange_order_id") or "").strip()
+    filled = _maybe_float(execution.get("filled"))
+    quantity = _maybe_float(execution.get("quantity"))
+    exchange_confirmed = execution.get("exchange_confirmed") is True
+    execution_status = str(execution.get("status") or "").strip().lower()
+    failed_statuses = {"rejected", "failed", "error", "canceled", "cancelled", "expired"}
+    nonzero_fill = (filled is not None and filled > 0.0) or (
+        quantity is not None and quantity > 0.0
+    )
+    local_rejection_placeholder = (
+        order_id == "rejected"
+        and not exchange_order_id
+        and execution_status in failed_statuses
+        and not exchange_confirmed
+        and not nonzero_fill
+    )
+    if (
+        submitted
+        or (order_id and not local_rejection_placeholder)
+        or exchange_order_id
+        or exchange_confirmed
+        or nonzero_fill
+        or (execution_status and execution_status not in failed_statuses)
+    ):
+        return "execution_result_conflicts_with_refusal"
+    return None
+
+
+def _append_execution_conflict_blocker(
+    row: Any,
+    raw: dict[str, Any],
+    blockers: Counter[str],
+    lifecycle_blockers: Counter[tuple[str, str]],
+    lifecycle: str = "unproven_refusal",
+) -> bool:
+    conflict = _execution_evidence_conflict(row, raw)
+    if conflict is None:
+        return False
+    blockers[conflict] += 1
+    lifecycle_blockers[(lifecycle, conflict)] += 1
+    return True
 
 
 def _observation_only_guard_blocker(row: Any, raw: dict[str, Any]) -> str | None:

@@ -112,7 +112,7 @@ SYSTEM_AUDIT_LATEST_FILE = "system_audit_latest.json"
 # Persisted snapshots are an optimization only.  Bump this whenever the
 # audit classification or safety contract changes so an older snapshot cannot
 # replay obsolete blockers after deployment.
-SYSTEM_AUDIT_SCHEMA_VERSION = "2026-12-26.runtime-training-health.v4"
+SYSTEM_AUDIT_SCHEMA_VERSION = "2026-12-26.runtime-training-health.v5"
 POSITION_PRICE_SPLIT_WARN_PCT = 0.03
 POSITION_PNL_SPLIT_WARN_USDT = 0.5
 OKX_RECONCILIATION_CACHE_TTL_SECONDS = 120
@@ -673,6 +673,11 @@ def _okx_runtime_entry_gate_summary(runtime_status: dict[str, Any]) -> dict[str,
     reason = "OKX 运行态同步正常，允许新开仓。"
     blocker: str | None = None
     status = sync_status
+    degraded_with_fresh_success = (
+        sync_status == "degraded"
+        and sync.get("fresh_success_available") is True
+        and sync.get("last_failure_covered_by_fresh_success") is True
+    )
     if not running:
         entry_blocked = True
         status = "runtime_inactive"
@@ -683,14 +688,21 @@ def _okx_runtime_entry_gate_summary(runtime_status: dict[str, Any]) -> dict[str,
         status = "runtime_heartbeat_stale"
         blocker = "trading_runtime_heartbeat_stale"
         reason = "交易运行时心跳已过期；暂停新开仓，直到观察到新的 OKX 同步心跳。"
-    elif sync_status in {"warning", "stale"}:
+    elif sync_status != "ok" and not degraded_with_fresh_success:
         entry_blocked = True
         blocker = "okx_authoritative_sync_unhealthy"
-        reason = (
-            "OKX 运行态同步已过期；暂停新开仓。"
-            if sync_status == "stale"
-            else "OKX 运行态同步异常；暂停新开仓。"
-        )
+        if sync_status == "stale":
+            status = "stale"
+            reason = "OKX 运行态同步已过期；暂停新开仓。"
+        elif sync_status == "warning":
+            status = "warning"
+            reason = "OKX 运行态同步异常；暂停新开仓。"
+        elif sync_status == "degraded":
+            status = "degraded"
+            reason = "OKX 运行态同步处于降级状态，最近失败尚未被有效的成功同步覆盖；暂停新开仓。"
+        else:
+            status = "sync_status_unavailable"
+            reason = f"OKX 运行态同步状态不可用（{sync_status}）；暂停新开仓。"
         if last_error:
             reason = f"{reason} 最近错误：{last_error}"
     elif requires_attention > 0:

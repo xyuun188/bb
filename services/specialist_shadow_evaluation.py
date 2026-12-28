@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Iterable, Sequence
 from datetime import UTC, datetime, timedelta
+from functools import cached_property
 from math import sqrt
 from types import SimpleNamespace
 from typing import Any
@@ -120,9 +121,7 @@ def _local_ml_shadow_candidate(
         ),
     )
     actual_inference = bool(
-        shadow.get("available") is True
-        and side in {"long", "short"}
-        and expected is not None
+        shadow.get("available") is True and side in {"long", "short"} and expected is not None
     )
     return {
         "tool": "local_ml",
@@ -163,10 +162,12 @@ def _local_ml_positive_entry(row: Any, shadow: dict[str, Any]) -> bool:
     }
     if any(value is None for value in scores.values()):
         return False
-    selected = positive_objective_entry_rows({
-        side: [{"decision_group": "frozen_prediction", "score": score}]
-        for side, score in scores.items()
-    })
+    selected = positive_objective_entry_rows(
+        {
+            side: [{"decision_group": "frozen_prediction", "score": score}]
+            for side, score in scores.items()
+        }
+    )
     side = _safe_str(prediction.get("best_side")).lower()
     return bool(selected.get(side))
 
@@ -184,7 +185,9 @@ def _cost_complete_shadow_return(
         0.0,
     )
     funding = funding_cost_estimate(
-        features, side=side, horizon_minutes=horizon_minutes,
+        features,
+        side=side,
+        horizon_minutes=horizon_minutes,
     )
     if (
         not execution_cost.production_eligible
@@ -226,20 +229,14 @@ def _market_regime_from_features(features: dict[str, Any]) -> str:
             return value.strip().lower()[:80]
         if isinstance(value, dict):
             label = _safe_str(
-                value.get("regime")
-                or value.get("mode")
-                or value.get("label")
-                or value.get("state")
+                value.get("regime") or value.get("mode") or value.get("label") or value.get("state")
             ).lower()
             if label:
                 return label[:80]
     nested = features.get("market_regime_context")
     if isinstance(nested, dict):
         label = _safe_str(
-            nested.get("regime")
-            or nested.get("mode")
-            or nested.get("label")
-            or nested.get("state")
+            nested.get("regime") or nested.get("mode") or nested.get("label") or nested.get("state")
         ).lower()
         if label:
             return label[:80]
@@ -271,14 +268,28 @@ def _authoritative_market_regime(sample: Any) -> str:
     return _market_regime_from_features(raw if isinstance(raw, dict) else {})
 
 
+class _ShadowLabels:
+    """One lazy fee-after calculation per row, never shared between decision horizons."""
+
+    def __init__(self, row: Any) -> None:
+        self.row = row
+
+    @cached_property
+    def fee_after(self) -> dict[str, Any]:
+        return shadow_fee_after_return_labels(_shadow_quality_payload(self.row))
+
+    @cached_property
+    def best_side(self) -> str:
+        return _best_side_from_labels(self.fee_after)
+
+
 def _actual_best_side(row: Any) -> str:
-    fee_after = shadow_fee_after_return_labels(_shadow_quality_payload(row))
-    long_return = _safe_float(
-        fee_after.get("long_net_return_after_all_cost_pct"), None
-    )
-    short_return = _safe_float(
-        fee_after.get("short_net_return_after_all_cost_pct"), None
-    )
+    return _ShadowLabels(row).best_side
+
+
+def _best_side_from_labels(fee_after: dict[str, Any]) -> str:
+    long_return = _safe_float(fee_after.get("long_net_return_after_all_cost_pct"), None)
+    short_return = _safe_float(fee_after.get("short_net_return_after_all_cost_pct"), None)
     if long_return is None or short_return is None:
         return ""
     if max(long_return, short_return) <= 0.0:
@@ -297,9 +308,7 @@ def _shadow_quality_payload(row: Any) -> dict[str, Any]:
 
 def _tool_direction(tool: dict[str, Any]) -> str:
     side = _safe_str(
-        tool.get("timesfm_shadow_side")
-        or tool.get("best_side")
-        or tool.get("side")
+        tool.get("timesfm_shadow_side") or tool.get("best_side") or tool.get("side")
     ).lower()
     if side in {"long", "short"}:
         return side
@@ -377,7 +386,10 @@ def _baseline_only_shadow(tool: dict[str, Any]) -> bool:
 
 
 def _tool_model_name(tool_name: str, tool: dict[str, Any]) -> str:
-    if tool_name == "time_series_prediction" and tool.get("timesfm_shadow_expected_return_pct") is not None:
+    if (
+        tool_name == "time_series_prediction"
+        and tool.get("timesfm_shadow_expected_return_pct") is not None
+    ):
         return "timesfm_shadow_challenger"
     professional = tool.get("professional_model_shadow")
     if isinstance(professional, dict):
@@ -415,8 +427,7 @@ def _timeseries_shadow_candidates(tool: dict[str, Any]) -> list[dict[str, Any]]:
                 "fallback_reason": (
                     ""
                     if _result_actual_inference(result)
-                    else _safe_str(result.get("reason"))
-                    or f"{model_key}_inference_unavailable"
+                    else _safe_str(result.get("reason")) or f"{model_key}_inference_unavailable"
                 ),
             }
         )
@@ -450,8 +461,7 @@ def _sentiment_shadow_candidates(tool: dict[str, Any]) -> list[dict[str, Any]]:
     predictions = professional.get("predictions")
     predictions = predictions if isinstance(predictions, dict) else {}
     model_by_slot = {
-        "sentiment_primary": _safe_str(professional.get("primary_model"))
-        or "ProsusAI/finbert",
+        "sentiment_primary": _safe_str(professional.get("primary_model")) or "ProsusAI/finbert",
         "sentiment_challenger": _safe_str(professional.get("challenger_model"))
         or "yiyanghkust/finbert-tone",
     }
@@ -567,6 +577,7 @@ def _compact_worst_sample(
     symbol: str,
     predicted_side: str,
     actual_side: str,
+    fee_after: dict[str, Any],
     actual_return: float,
     expected_return: float | None,
     sequence_length: int,
@@ -580,13 +591,11 @@ def _compact_worst_sample(
         "predicted_side": predicted_side,
         "actual_best_side": actual_side,
         "actual_return_pct": round(float(actual_return), 6),
-        "expected_return_pct": None if expected_return is None else round(float(expected_return), 6),
-        "long_net_return_after_all_cost_pct": shadow_fee_after_return_labels(
-            _shadow_quality_payload(row)
-        ).get("long_net_return_after_all_cost_pct"),
-        "short_net_return_after_all_cost_pct": shadow_fee_after_return_labels(
-            _shadow_quality_payload(row)
-        ).get("short_net_return_after_all_cost_pct"),
+        "expected_return_pct": None
+        if expected_return is None
+        else round(float(expected_return), 6),
+        "long_net_return_after_all_cost_pct": fee_after.get("long_net_return_after_all_cost_pct"),
+        "short_net_return_after_all_cost_pct": fee_after.get("short_net_return_after_all_cost_pct"),
         "created_at": _iso_row_datetime(row, "created_at"),
         "due_at": _iso_row_datetime(row, "due_at"),
         "sequence_length": sequence_length,
@@ -677,15 +686,15 @@ def _walk_forward_report(events: list[dict[str, Any]]) -> dict[str, Any]:
                 ),
             }
         )
-    positive_folds = sum(
-        1
-        for fold in folds
-        if float(fold.get("return_lcb_pct") or 0.0) > 0.0
-    )
+    positive_folds = sum(1 for fold in folds if float(fold.get("return_lcb_pct") or 0.0) > 0.0)
     sufficient = bool(canonical)
     stable = bool(sufficient and positive_folds == fold_count)
     return {
-        "status": "stable" if stable else "unstable" if sufficient else "insufficient_authoritative_evidence",
+        "status": "stable"
+        if stable
+        else "unstable"
+        if sufficient
+        else "insufficient_authoritative_evidence",
         "fold_count": fold_count,
         "positive_fold_count": positive_folds,
         "sample_count": len(canonical),
@@ -717,7 +726,11 @@ def _regime_stability_report(events: list[dict[str, Any]]) -> dict[str, Any]:
     eligible = rows
     stable = bool(eligible and all(float(row["return_lcb_pct"]) > 0.0 for row in eligible))
     return {
-        "status": "stable" if stable else "unstable" if eligible else "insufficient_regime_evidence",
+        "status": "stable"
+        if stable
+        else "unstable"
+        if eligible
+        else "insufficient_regime_evidence",
         "eligible_regime_count": len(eligible),
         "missing_canonical_return_count": missing_canonical_count,
         "regimes": rows,
@@ -729,13 +742,17 @@ def _rolling_distribution_report(events: list[dict[str, Any]]) -> dict[str, Any]
     canonical = [item for item in ordered if _canonical_net_return(item) is not None]
     missing_canonical_count = len(ordered) - len(canonical)
     windows = []
-    dynamic_window_sizes = sorted(
-        {
-            max(int(sqrt(len(canonical))), 1),
-            max(len(canonical) // 2, 1),
-            len(canonical),
-        }
-    ) if canonical else []
+    dynamic_window_sizes = (
+        sorted(
+            {
+                max(int(sqrt(len(canonical))), 1),
+                max(len(canonical) // 2, 1),
+                len(canonical),
+            }
+        )
+        if canonical
+        else []
+    )
     for window_size in dynamic_window_sizes:
         if len(canonical) < window_size:
             continue
@@ -750,7 +767,9 @@ def _rolling_distribution_report(events: list[dict[str, Any]]) -> dict[str, Any]
                 "return_lcb_pct": round(return_lcb, 6) if return_lcb is not None else None,
             }
         )
-    stable = bool(windows and all(float(window["return_lcb_pct"] or 0.0) > 0.0 for window in windows))
+    stable = bool(
+        windows and all(float(window["return_lcb_pct"] or 0.0) > 0.0 for window in windows)
+    )
     return {
         "status": "stable" if stable else "unstable" if canonical else "insufficient_evidence",
         "sample_count": len(canonical),
@@ -799,16 +818,12 @@ def _finalize_metric(metric: dict[str, Any]) -> dict[str, Any]:
     hit_rate = float(metric.get("direction_hit_count") or 0) / max(direction_count, 1)
     avg_realized = realized_sum / max(direction_count, 1)
     avg_expected = expected_sum / max(expected_count, 1)
-    avg_signal_score = float(metric.get("signal_score_sum") or 0.0) / max(
-        signal_score_count, 1
-    )
+    avg_signal_score = float(metric.get("signal_score_sum") or 0.0) / max(signal_score_count, 1)
     avg_authoritative = authoritative_sum / max(authoritative_count, 1)
     gross_profit = float(metric.get("realized_gross_profit_pct") or 0.0)
     gross_loss = float(metric.get("realized_gross_loss_pct") or 0.0)
     profit_factor = gross_profit / gross_loss if gross_loss > 0 else None
-    authoritative_gross_profit = float(
-        metric.get("authoritative_gross_profit_pct") or 0.0
-    )
+    authoritative_gross_profit = float(metric.get("authoritative_gross_profit_pct") or 0.0)
     authoritative_gross_loss = float(metric.get("authoritative_gross_loss_pct") or 0.0)
     authoritative_profit_factor = (
         authoritative_gross_profit / authoritative_gross_loss
@@ -889,9 +904,7 @@ def _finalize_metric(metric: dict[str, Any]) -> dict[str, Any]:
         ),
         "authoritative_avg_return_after_all_cost_pct": round(avg_authoritative, 6),
         "authoritative_return_lcb_pct": (
-            round(authoritative_return_lcb, 6)
-            if authoritative_return_lcb is not None
-            else None
+            round(authoritative_return_lcb, 6) if authoritative_return_lcb is not None else None
         ),
         "shadow_return_lcb_pct": (
             round(shadow_return_lcb, 6) if shadow_return_lcb is not None else None
@@ -904,12 +917,8 @@ def _finalize_metric(metric: dict[str, Any]) -> dict[str, Any]:
         "authoritative_gross_profit_return_pct": round(authoritative_gross_profit, 6),
         "authoritative_gross_loss_return_pct": round(authoritative_gross_loss, 6),
         "authoritative_worst_return_after_all_cost_pct": authoritative_worst,
-        "authoritative_best_return_after_all_cost_pct": metric.get(
-            "authoritative_best_return_pct"
-        ),
-        "authoritative_tail_loss_count": int(
-            metric.get("authoritative_tail_loss_count") or 0
-        ),
+        "authoritative_best_return_after_all_cost_pct": metric.get("authoritative_best_return_pct"),
+        "authoritative_tail_loss_count": int(metric.get("authoritative_tail_loss_count") or 0),
         "authoritative_evidence": list(metric.get("authoritative_evidence") or []),
         "authoritative_events": authoritative_events,
         "walk_forward": walk_forward,
@@ -958,7 +967,7 @@ def _record_shadow_candidate(
     tool_name: str,
     model_name: str,
     candidate: dict[str, Any],
-    actual_side: str,
+    labels: _ShadowLabels,
     symbol: str,
     accumulator: SpecialistShadowEvaluationAccumulator,
 ) -> bool:
@@ -1004,6 +1013,7 @@ def _record_shadow_candidate(
         accumulator.skipped_reasons["shadow_execution_cost_incomplete"] += 1
         return False
     actual_return, execution_cost = cost_complete_return
+    actual_side = labels.best_side
     metric["direction_count"] += 1
     metric["realized_return_sum_pct"] += actual_return
     if actual_return > 0:
@@ -1029,6 +1039,7 @@ def _record_shadow_candidate(
             symbol=symbol,
             predicted_side=predicted_side,
             actual_side=actual_side,
+            fee_after=labels.fee_after,
             actual_return=actual_return,
             expected_return=_safe_float(candidate.get("expected_return_pct"), None),
             sequence_length=0,
@@ -1076,14 +1087,14 @@ class SpecialistShadowEvaluationAccumulator:
             self.skipped_reasons["missing_realized_returns"] += 1
             return
         self.completed_count += 1
+        labels = _ShadowLabels(row)
         local_ml = _local_ml_shadow(row)
         if local_ml:
-            self._add_local_ml_row(row, local_ml)
+            self._add_local_ml_row(row, local_ml, labels)
         local_shadow = _local_shadow(row)
         if not local_shadow:
             self.skipped_reasons["missing_local_ai_tools_shadow"] += 1
             return
-        actual_side = _actual_best_side(row)
         symbol = _safe_str(_row_get(row, "symbol")) or _safe_str(_features(row).get("symbol"))
         has_eligible_specialist = False
         for tool_name in ("profit_prediction", "time_series_prediction", "sentiment_analysis"):
@@ -1147,6 +1158,7 @@ class SpecialistShadowEvaluationAccumulator:
                         self.skipped_reasons["shadow_execution_cost_incomplete"] += 1
                         continue
                     actual_return, execution_cost = cost_complete_return
+                    actual_side = labels.best_side
                     metric["direction_count"] += 1
                     metric["realized_return_sum_pct"] += actual_return
                     if actual_return > 0:
@@ -1172,6 +1184,7 @@ class SpecialistShadowEvaluationAccumulator:
                             symbol=symbol,
                             predicted_side=predicted_side,
                             actual_side=actual_side,
+                            fee_after=labels.fee_after,
                             actual_return=actual_return,
                             expected_return=_safe_float(
                                 candidate.get("expected_return_pct"),
@@ -1209,7 +1222,7 @@ class SpecialistShadowEvaluationAccumulator:
         if has_eligible_specialist:
             self.eligible_count += 1
 
-    def _add_local_ml_row(self, row: Any, tool: dict[str, Any]) -> None:
+    def _add_local_ml_row(self, row: Any, tool: dict[str, Any], labels: _ShadowLabels) -> None:
         """Settle local ML's decision-time side against the matching horizon."""
 
         candidate = _local_ml_shadow_candidate(row, tool)
@@ -1221,7 +1234,6 @@ class SpecialistShadowEvaluationAccumulator:
             ("local_ml", model_name),
             _empty_metric("local_ml", model_name),
         )
-        actual_side = _actual_best_side(row)
         symbol = _safe_str(_row_get(row, "symbol")) or _safe_str(_features(row).get("symbol"))
         settled = _record_shadow_candidate(
             metric,
@@ -1229,7 +1241,7 @@ class SpecialistShadowEvaluationAccumulator:
             tool_name="local_ml",
             model_name=model_name,
             candidate=candidate,
-            actual_side=actual_side,
+            labels=labels,
             symbol=symbol,
             accumulator=self,
         )
@@ -1241,7 +1253,7 @@ class SpecialistShadowEvaluationAccumulator:
                 tool_name="local_ml",
                 model_name=model_name,
                 candidate=candidate,
-                actual_side=actual_side,
+                labels=labels,
                 symbol=symbol,
                 accumulator=self,
             )
@@ -1290,9 +1302,7 @@ def summarize_specialist_shadow_evaluation(
         if actual_position_side not in {"long", "short"}:
             authoritative_skipped_reasons["missing_authoritative_position_side"] += 1
             continue
-        authoritative_return = _safe_float(
-            _row_get(sample, PROFIT_TRAINING_TARGET), None
-        )
+        authoritative_return = _safe_float(_row_get(sample, PROFIT_TRAINING_TARGET), None)
         if authoritative_return is None:
             authoritative_skipped_reasons["missing_authoritative_after_cost_return"] += 1
             continue
@@ -1334,9 +1344,10 @@ def summarize_specialist_shadow_evaluation(
                     _record_fallback(metric, candidate, source="authoritative")
                     evidence["label_usable"] = False
                     evidence["label_reason"] = "specialist_inference_unavailable"
-                    evidence["fallback_reason"] = _safe_str(
-                        candidate.get("fallback_reason")
-                    ) or "specialist_inference_unavailable"
+                    evidence["fallback_reason"] = (
+                        _safe_str(candidate.get("fallback_reason"))
+                        or "specialist_inference_unavailable"
+                    )
                     metric["authoritative_evidence"].append(evidence)
                     continue
                 metric["authoritative_actual_inference_count"] += 1
@@ -1352,9 +1363,7 @@ def summarize_specialist_shadow_evaluation(
                 if float(authoritative_return) > 0:
                     metric["authoritative_gross_profit_pct"] += float(authoritative_return)
                 elif float(authoritative_return) < 0:
-                    metric["authoritative_gross_loss_pct"] += abs(
-                        float(authoritative_return)
-                    )
+                    metric["authoritative_gross_loss_pct"] += abs(float(authoritative_return))
                 _update_return_extrema(
                     metric,
                     float(authoritative_return),
@@ -1389,7 +1398,9 @@ def summarize_specialist_shadow_evaluation(
     )
     top_blockers = Counter()
     for row in model_rows:
-        top_blockers.update(_safe_str(reason) for reason in _safe_list(row.get("promotion_blockers")))
+        top_blockers.update(
+            _safe_str(reason) for reason in _safe_list(row.get("promotion_blockers"))
+        )
     return {
         "ok": True,
         "generated_at": datetime.now(UTC).isoformat(),
@@ -1446,9 +1457,7 @@ class SpecialistShadowEvaluationService:
         epoch_start = load_training_epoch_start()
         since = max(datetime.now(UTC) - timedelta(hours=capped_hours), epoch_start)
         since_naive = since.replace(tzinfo=None)
-        selected_mode = (
-            "live" if str(mode or "").lower() == "live" else "paper" if mode else None
-        )
+        selected_mode = "live" if str(mode or "").lower() == "live" else "paper" if mode else None
         filters = [
             ShadowBacktest.created_at >= since_naive,
             ShadowBacktest.status == "completed",

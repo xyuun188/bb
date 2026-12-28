@@ -49,6 +49,7 @@ async def _load_evaluation_trade_samples(
         since=_evaluation_since(hours=hours, now=now),
         compact=True,
         include_decision_evidence=True,
+        include_specialist_evidence=True,
     )
 
 
@@ -84,7 +85,9 @@ async def _main() -> None:
     generated_at = str(report.get("generated_at") or datetime.now(UTC).isoformat())
     output_dir = _report_output_dir(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
-    report_path = output_dir / f"specialist_shadow_evaluation_{_safe_report_name(generated_at)}.json"
+    report_path = (
+        output_dir / f"specialist_shadow_evaluation_{_safe_report_name(generated_at)}.json"
+    )
     latest_path = output_dir / "specialist_shadow_evaluation_latest.json"
     indent = None if int(args.json_indent or 0) <= 0 else int(args.json_indent)
     payload = json.dumps(report, ensure_ascii=False, indent=indent)
@@ -103,7 +106,9 @@ async def _main() -> None:
         "blocked_count": (report.get("summary") or {}).get("blocked_count"),
         "top_blocked_reasons": (report.get("summary") or {}).get("top_blocked_reasons") or [],
     }
-    safe_print(json.dumps(report if args.print_json else summary, ensure_ascii=False, indent=indent))
+    safe_print(
+        json.dumps(report if args.print_json else summary, ensure_ascii=False, indent=indent)
+    )
 
 
 if __name__ == "__main__":

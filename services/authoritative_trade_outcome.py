@@ -81,9 +81,9 @@ _COMPACT_OUTCOME_REFRESH_BATCH_ROWS = 120
 _COMPACT_OUTCOME_MAX_SHADOW_ROWS = 2000
 _COMPACT_OUTCOME_REFRESH_FAILURE_BACKOFF_SECONDS = 120.0
 _DECISION_PROJECTION_QUERY_BATCH_SIZE = 50
-# These are the only decision-learning branches consumed while rebuilding the
-# authoritative outcome contract.  Projecting them at the JSON path level keeps
-# compact reads bounded without dropping the lineage and execution contract.
+# Only these decision branches are consumed while rebuilding the authoritative
+# outcome contract or evaluating linked specialist inference. Projecting them at
+# JSON path level avoids loading the original model transcript on a busy DB.
 _COMPACT_DECISION_LEARNING_KEYS = (
     "normal_paper_trade",
     "paper_exploration",
@@ -94,55 +94,92 @@ _COMPACT_DECISION_LEARNING_KEYS = (
     "model_shadow_decision",
     "profit_risk_sizing",
 )
+_SPECIALIST_TOOLS = ("time_series_prediction", "sentiment_analysis")
+_SPECIALIST_FIELDS = {
+    "model",
+    "side",
+    "best_side",
+    "direction",
+    "expected_return_pct",
+    "expected_move_pct",
+    "timesfm_shadow_side",
+    "timesfm_shadow_expected_return_pct",
+    "timesfm_shadow_expected_move_pct",
+    "specialist_inference_active",
+    "actual_inference",
+    "primary_model",
+    "challenger_model",
+    "sequence_length",
+    "label",
+    "score",
+    "available",
+    "reason",
+    "fallback_reason",
+}
+_SPECIALIST_BRANCHES = {
+    "professional_model_shadow",
+    "primary_shadow_result",
+    "challenger_shadow_result",
+    "shadow_result",
+    "predictions",
+    "sentiment_primary",
+    "sentiment_challenger",
+}
+
+
 # Only these top-level feature facts are consumed by the canonical training
 # projection.  Selecting them as JSON paths avoids detoasting the full
 # feature_snapshot column for every authoritative lifecycle.
-_COMPACT_TRAINING_FEATURE_KEYS = tuple(dict.fromkeys((
-    *FROZEN_TRAINING_FEATURE_KEYS,
-    "adx_14",
-    "atr_14",
-    "atr_pct",
-    "bb_pct",
-    "bb_width",
-    "change_24h_pct",
-    "close",
-    "current_price",
-    "decision_confidence",
-    "funding_interval_hours",
-    "funding_interval_minutes",
-    "funding_rate",
-    "horizon_minutes",
-    "macd",
-    "macd_diff",
-    "macd_signal",
-    "news_article_count",
-    "news_sentiment_avg",
-    "open_interest_value",
-    "orderbook_ask_depth",
-    "orderbook_bid_depth",
-    "orderbook_imbalance",
-    "price_vs_sma20",
-    "price_vs_sma50",
-    "returns_1",
-    "returns_5",
-    "returns_20",
-    "rsi_14",
-    "rsi_7",
-    "round_trip_fee_pct",
-    "social_mention_count",
-    "social_sentiment_avg",
-    "spread_pct",
-    "stoch_k",
-    "symbol",
-    "volume_24h",
-    "volume_ratio",
-    "volatility_20",
-    "historical_market_path_only",
-    "historical_shadow_rebuild_version",
-    "training_market_fact_contract",
-    "training_label_contract",
-    "local_ai_tools_shadow",
-)))
+_COMPACT_TRAINING_FEATURE_KEYS = tuple(
+    dict.fromkeys(
+        (
+            *FROZEN_TRAINING_FEATURE_KEYS,
+            "adx_14",
+            "atr_14",
+            "atr_pct",
+            "bb_pct",
+            "bb_width",
+            "change_24h_pct",
+            "close",
+            "current_price",
+            "decision_confidence",
+            "funding_interval_hours",
+            "funding_interval_minutes",
+            "funding_rate",
+            "horizon_minutes",
+            "macd",
+            "macd_diff",
+            "macd_signal",
+            "news_article_count",
+            "news_sentiment_avg",
+            "open_interest_value",
+            "orderbook_ask_depth",
+            "orderbook_bid_depth",
+            "orderbook_imbalance",
+            "price_vs_sma20",
+            "price_vs_sma50",
+            "returns_1",
+            "returns_5",
+            "returns_20",
+            "rsi_14",
+            "rsi_7",
+            "round_trip_fee_pct",
+            "social_mention_count",
+            "social_sentiment_avg",
+            "spread_pct",
+            "stoch_k",
+            "symbol",
+            "volume_24h",
+            "volume_ratio",
+            "volatility_20",
+            "historical_market_path_only",
+            "historical_shadow_rebuild_version",
+            "training_market_fact_contract",
+            "training_label_contract",
+            "local_ai_tools_shadow",
+        )
+    )
+)
 _compact_outcome_cache: tuple[float, list[dict[str, Any]]] | None = None
 _compact_outcome_refresh_task: asyncio.Task[list[dict[str, Any]]] | None = None
 _compact_outcome_refresh_failed_until = 0.0
@@ -198,21 +235,51 @@ def _safe_dict(value: Any) -> dict[str, Any]:
     return dict(value) if isinstance(value, dict) else {}
 
 
+def _specialist_fields(value: Any) -> dict[str, Any]:
+    """Keep only inference inputs consumed by the shadow evaluator, never prompts or text."""
+    result = {}
+    for key, item in _safe_dict(value).items():
+        if key in _SPECIALIST_FIELDS and isinstance(item, (str, int, float, bool)):
+            result[key] = item[:160] if isinstance(item, str) else item
+        elif key in _SPECIALIST_BRANCHES and (nested := _specialist_fields(item)):
+            result[key] = nested
+    return result
+
+
 def _decision_learning_projection(
     row: Any,
     *,
     include_full_snapshot: bool,
 ) -> dict[str, Any]:
-    """Build the bounded decision payload used by outcome reconstruction."""
-
+    """Preserve the decision snapshot and fill only missing linked inference evidence."""
     mapping = row._mapping if hasattr(row, "_mapping") else {}
-    if include_full_snapshot:
-        return _safe_dict(mapping.get("decision_learning_snapshot"))
-    return {
-        key: value
-        for key in _COMPACT_DECISION_LEARNING_KEYS
-        if isinstance((value := mapping.get(f"learning_{key}")), dict)
-    }
+    if not include_full_snapshot:
+        return {
+            key: value
+            for key in _COMPACT_DECISION_LEARNING_KEYS
+            if isinstance((value := mapping.get(f"learning_{key}")), dict)
+        }
+    learning = _safe_dict(mapping.get("decision_learning_snapshot"))
+    return learning
+
+
+def _evaluation_evidence(row: Any) -> dict[str, Any]:
+    """Attach inference after settlement fingerprinting, only for the linked decision."""
+    mapping = row._mapping
+    learning = _safe_dict(mapping.get("decision_learning_snapshot"))
+    direct = _safe_dict(learning.get("local_ai_tools"))
+    nested = _safe_dict(_safe_dict(learning.get("unified")).get("local_ai_tools"))
+    tools = {}
+    for key in _SPECIALIST_TOOLS:
+        evidence = (
+            _specialist_fields(mapping.get(f"runtime_{key}"))
+            or _specialist_fields(mapping.get(f"unified_{key}"))
+            or _specialist_fields(direct.get(key))
+            or _specialist_fields(nested.get(key))
+        )
+        if evidence:
+            tools[key] = evidence
+    return tools
 
 
 def _decision_feature_projection(row: Any) -> dict[str, Any]:
@@ -651,29 +718,37 @@ async def load_authoritative_stop_outcomes(
         return []
     async with get_read_session_ctx() as session:
         histories = await load_okx_position_history_records(
-            session, mode=mode, since=since, limit=limit,
+            session,
+            mode=mode,
+            since=since,
+            limit=limit,
         )
         settled_histories = [
-            history for history in histories
+            history
+            for history in histories
             if history.updated_at_okx is not None and isinstance(history.close_order_ids, list)
         ]
-        close_order_ids = sorted({
-            str(order_id).strip()
-            for history in settled_histories
-            for order_id in history.close_order_ids
-            if order_id is not None and str(order_id).strip()
-        })
+        close_order_ids = sorted(
+            {
+                str(order_id).strip()
+                for history in settled_histories
+                for order_id in history.close_order_ids
+                if order_id is not None and str(order_id).strip()
+            }
+        )
         orders: list[Order] = []
         scope = Order.okx_raw_fills["protection_execution"][
             "stop_loss_slippage_credential_scope"
         ].as_string()
         for offset in range(0, len(close_order_ids), 500):
-            result = await session.execute(select(Order).where(
-                Order.execution_mode == mode,
-                Order.status == "filled",
-                Order.exchange_order_id.in_(close_order_ids[offset : offset + 500]),
-                scope == credential_scope,
-            ))
+            result = await session.execute(
+                select(Order).where(
+                    Order.execution_mode == mode,
+                    Order.status == "filled",
+                    Order.exchange_order_id.in_(close_order_ids[offset : offset + 500]),
+                    scope == credential_scope,
+                )
+            )
             orders.extend(result.scalars().all())
         orders_by_id = authoritative_orders_by_exchange_id(orders)
         return [
@@ -699,6 +774,7 @@ async def load_authoritative_trade_outcomes(
     compact: bool = False,
     include_training_features: bool = False,
     include_decision_evidence: bool = False,
+    include_specialist_evidence: bool = False,
     session_factory: Callable[[], AbstractAsyncContextManager[Any]] = get_read_session_ctx,
     _force_compact_refresh: bool = False,
 ) -> list[dict[str, Any]]:
@@ -709,6 +785,9 @@ async def load_authoritative_trade_outcomes(
     """
 
     global _compact_outcome_cache, _compact_outcome_refresh_task
+    if include_specialist_evidence and not (compact and include_decision_evidence):
+        raise ValueError("specialist evidence requires compact decision evidence")
+    specialist_by_decision = {}
     cache_enabled = bool(
         compact
         and until is None
@@ -725,9 +804,8 @@ async def load_authoritative_trade_outcomes(
         # shared full cache has been populated.
         if _compact_outcome_cache is None:
             if (
-                (_compact_outcome_refresh_task is None or _compact_outcome_refresh_task.done())
-                and time.monotonic() >= _compact_outcome_refresh_failed_until
-            ):
+                _compact_outcome_refresh_task is None or _compact_outcome_refresh_task.done()
+            ) and time.monotonic() >= _compact_outcome_refresh_failed_until:
                 _compact_outcome_refresh_task = asyncio.create_task(
                     load_authoritative_trade_outcomes(
                         compact=True,
@@ -770,9 +848,8 @@ async def load_authoritative_trade_outcomes(
             )
         if not _force_compact_refresh:
             if (
-                (_compact_outcome_refresh_task is None or _compact_outcome_refresh_task.done())
-                and time.monotonic() >= _compact_outcome_refresh_failed_until
-            ):
+                _compact_outcome_refresh_task is None or _compact_outcome_refresh_task.done()
+            ) and time.monotonic() >= _compact_outcome_refresh_failed_until:
                 _compact_outcome_refresh_task = asyncio.create_task(
                     load_authoritative_trade_outcomes(
                         compact=True,
@@ -811,9 +888,7 @@ async def load_authoritative_trade_outcomes(
         since_utc = _as_utc(requested_since)
         if since_utc is not None:
             histories = [
-                history
-                for history in histories
-                if _history_matches_since(history, since_utc)
+                history for history in histories if _history_matches_since(history, since_utc)
             ]
         if requested_result_limit is not None:
             histories = histories[:requested_limit]
@@ -869,17 +944,21 @@ async def load_authoritative_trade_outcomes(
         }
         positions = (
             list(
-                (await session.execute(
-                    select(Position)
-                    .where(Position.id.in_(position_ids))
-                    .options(load_only(
-                        Position.id,
-                        Position.model_name,
-                        Position.stop_loss_price,
-                        Position.take_profit_price,
-                        raiseload=True,
-                    ))
-                ))
+                (
+                    await session.execute(
+                        select(Position)
+                        .where(Position.id.in_(position_ids))
+                        .options(
+                            load_only(
+                                Position.id,
+                                Position.model_name,
+                                Position.stop_loss_price,
+                                Position.take_profit_price,
+                                raiseload=True,
+                            )
+                        )
+                    )
+                )
                 .scalars()
                 .all()
             )
@@ -907,6 +986,18 @@ async def load_authoritative_trade_outcomes(
                 AIDecision.take_profit_pct,
             ]
             include_decision_payload = bool(include_decision_evidence)
+            if include_specialist_evidence:
+                for key in _SPECIALIST_TOOLS:
+                    decision_columns.extend(
+                        (
+                            AIDecision.raw_llm_response[("local_ai_tools", key)].label(
+                                f"runtime_{key}"
+                            ),
+                            AIDecision.raw_llm_response[("unified", "local_ai_tools", key)].label(
+                                f"unified_{key}"
+                            ),
+                        )
+                    )
             if include_decision_payload:
                 decision_columns.append(AIDecision.decision_learning_snapshot)
             else:
@@ -924,9 +1015,9 @@ async def load_authoritative_trade_outcomes(
                     for key in _COMPACT_TRAINING_FEATURE_KEYS
                 )
                 decision_columns.extend(
-                    AIDecision.feature_snapshot.op("->")(key).is_not(None).label(
-                        f"feature_present_{key}"
-                    )
+                    AIDecision.feature_snapshot.op("->")(key)
+                    .is_not(None)
+                    .label(f"feature_present_{key}")
                     for key in FROZEN_TRAINING_FEATURE_KEYS
                 )
             # PostgreSQL can spend minutes detoasting a single large IN query
@@ -935,7 +1026,9 @@ async def load_authoritative_trade_outcomes(
             # authoritative outcome refresh.
             ordered_decision_ids = sorted(decision_ids)
             decision_rows: list[Any] = []
-            for offset in range(0, len(ordered_decision_ids), _DECISION_PROJECTION_QUERY_BATCH_SIZE):
+            for offset in range(
+                0, len(ordered_decision_ids), _DECISION_PROJECTION_QUERY_BATCH_SIZE
+            ):
                 decision_batch = ordered_decision_ids[
                     offset : offset + _DECISION_PROJECTION_QUERY_BATCH_SIZE
                 ]
@@ -946,6 +1039,10 @@ async def load_authoritative_trade_outcomes(
                         )
                     ).all()
                 )
+            if include_specialist_evidence:
+                specialist_by_decision = {
+                    row.id: _evaluation_evidence(row) for row in decision_rows
+                }
             decisions = [
                 SimpleNamespace(
                     id=row.id,
@@ -984,16 +1081,18 @@ async def load_authoritative_trade_outcomes(
                     await session.execute(
                         select(TradeReflection)
                         .where(TradeReflection.position_id.in_(position_ids))
-                        .options(load_only(
-                            TradeReflection.id,
-                            TradeReflection.position_id,
-                            TradeReflection.source,
-                            TradeReflection.outcome,
-                            TradeReflection.mistake_summary,
-                            TradeReflection.improvement_summary,
-                            TradeReflection.created_at,
-                            raiseload=True,
-                        ))
+                        .options(
+                            load_only(
+                                TradeReflection.id,
+                                TradeReflection.position_id,
+                                TradeReflection.source,
+                                TradeReflection.outcome,
+                                TradeReflection.mistake_summary,
+                                TradeReflection.improvement_summary,
+                                TradeReflection.created_at,
+                                raiseload=True,
+                            )
+                        )
                     )
                 )
                 .scalars()
@@ -1004,20 +1103,24 @@ async def load_authoritative_trade_outcomes(
         )
         shadow_stmt = select(ShadowBacktest).where(ShadowBacktest.decision_id.in_(decision_ids))
         if compact:
-            shadow_stmt = shadow_stmt.options(
-                load_only(
-                    ShadowBacktest.id,
-                    ShadowBacktest.decision_id,
-                    ShadowBacktest.status,
-                    ShadowBacktest.horizon_minutes,
-                    ShadowBacktest.long_return_pct,
-                    ShadowBacktest.short_return_pct,
-                    ShadowBacktest.best_action,
+            shadow_stmt = (
+                shadow_stmt.options(
+                    load_only(
+                        ShadowBacktest.id,
+                        ShadowBacktest.decision_id,
+                        ShadowBacktest.status,
+                        ShadowBacktest.horizon_minutes,
+                        ShadowBacktest.long_return_pct,
+                        ShadowBacktest.short_return_pct,
+                        ShadowBacktest.best_action,
+                    )
                 )
-            ).order_by(ShadowBacktest.created_at.desc()).limit(
-                min(
-                    _COMPACT_OUTCOME_MAX_SHADOW_ROWS,
-                    max(len(decision_ids) * 4, 100),
+                .order_by(ShadowBacktest.created_at.desc())
+                .limit(
+                    min(
+                        _COMPACT_OUTCOME_MAX_SHADOW_ROWS,
+                        max(len(decision_ids) * 4, 100),
+                    )
                 )
             )
         shadows = list((await session.execute(shadow_stmt)).scalars().all()) if decision_ids else []
@@ -1095,6 +1198,13 @@ async def load_authoritative_trade_outcomes(
             reflection=reflection,
             shadow_rows=shadows_by_decision_id.get(int(sample.get("decision_id") or 0), []),
         )
+        if include_specialist_evidence:
+            raw = _safe_dict(outcome.get("raw_llm_response"))
+            raw.pop("unified", None)
+            raw.pop("local_ai_tools", None)
+            if tools := specialist_by_decision.get(outcome.get("decision_id")):
+                raw["local_ai_tools"] = tools
+            outcome["raw_llm_response"] = raw
         if compact and not include_decision_evidence:
             outcome.pop("raw_llm_response", None)
         results.append(outcome)
@@ -1106,9 +1216,7 @@ async def load_authoritative_trade_outcomes(
             else []
         )
         cached_results = (
-            _merge_compact_outcomes(previous_outcomes, results)
-            if previous_outcomes
-            else results
+            _merge_compact_outcomes(previous_outcomes, results) if previous_outcomes else results
         )
         _compact_outcome_cache = (time.monotonic(), cached_results)
         return _filter_compact_outcomes(

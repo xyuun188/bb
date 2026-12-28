@@ -113,27 +113,29 @@ class TradeExecutionContractService:
 
         capped_hours = max(1, min(int(hours or 24), 168))
         capped_limit = max(1, min(int(limit or 500), 5000))
-        requested_since = _as_utc(since) or datetime.now(UTC) - timedelta(
-            hours=capped_hours
-        )
+        requested_since = _as_utc(since) or datetime.now(UTC) - timedelta(hours=capped_hours)
         epoch_start = load_training_epoch_start()
         since_utc = max(requested_since, epoch_start)
         since_naive = since_utc.replace(tzinfo=None)
         session_factory = self._session_context_factory or get_read_session_ctx
         async with session_factory() as session:
             candidate_direction_rows = (
-                await session.execute(
-                    select(AIDecision.action, func.count().label("count"))
-                    .where(
-                        AIDecision.created_at >= since_naive,
-                        AIDecision.decision_learning_snapshot_version >= 1,
-                        AIDecision.is_paper.is_(True),
-                        AIDecision.analysis_type == "market",
-                        AIDecision.action.in_(ENTRY_ACTIONS),
+                (
+                    await session.execute(
+                        select(AIDecision.action, func.count().label("count"))
+                        .where(
+                            AIDecision.created_at >= since_naive,
+                            AIDecision.decision_learning_snapshot_version >= 1,
+                            AIDecision.is_paper.is_(True),
+                            AIDecision.analysis_type == "market",
+                            AIDecision.action.in_(ENTRY_ACTIONS),
+                        )
+                        .group_by(AIDecision.action)
                     )
-                    .group_by(AIDecision.action)
                 )
-            ).mappings().all()
+                .mappings()
+                .all()
+            )
             candidate_direction_counts = {
                 str(row["action"]): int(row["count"] or 0)
                 for row in candidate_direction_rows
@@ -190,9 +192,7 @@ class TradeExecutionContractService:
                                 AIDecision.symbol,
                                 AIDecision.action,
                                 AIDecision.was_executed,
-                                AIDecision.decision_learning_snapshot.label(
-                                    "raw_llm_response"
-                                ),
+                                AIDecision.decision_learning_snapshot.label("raw_llm_response"),
                                 case(
                                     (
                                         AIDecision.action.in_(ENTRY_ACTIONS),
@@ -228,9 +228,7 @@ class TradeExecutionContractService:
                         .where(Order.created_at >= since_naive)
                         .where(
                             or_(
-                                Order.decision_id.in_(decision_ids)
-                                if decision_ids
-                                else False,
+                                Order.decision_id.in_(decision_ids) if decision_ids else False,
                                 Order.exchange_order_id.in_(sorted(decision_exchange_order_ids))
                                 if decision_exchange_order_ids
                                 else False,
@@ -315,9 +313,7 @@ class TradeExecutionContractService:
             authoritative_histories=histories,
         )
         summary = report["summary"]
-        summary["candidate_entry_decision_count"] = sum(
-            candidate_direction_counts.values()
-        )
+        summary["candidate_entry_decision_count"] = sum(candidate_direction_counts.values())
         summary["entry_direction_counts"] = candidate_direction_counts
         dominant_side = "neutral"
         dominant_share = 0.0
@@ -417,9 +413,7 @@ def summarize_trade_execution_contract(
             row["historical_settlement_observation_only"] = bool(
                 historical_observation_reasons and not effective_reasons
             )
-            row["historical_settlement_observation_reasons"] = (
-                historical_observation_reasons
-            )
+            row["historical_settlement_observation_reasons"] = historical_observation_reasons
             row["effective_reasons"] = effective_reasons
             if row["historical_settlement_observation_only"]:
                 row["contract_status"] = "historical_settlement_observation_only"
@@ -482,33 +476,20 @@ def summarize_trade_execution_contract(
         list(authoritative_histories)
         if authoritative_histories is not None
         else [
-            position
-            for position in positions or []
-            if _row_get(position, "closed_at") is not None
+            position for position in positions or [] if _row_get(position, "closed_at") is not None
         ]
     )
     authoritative_pnl = authoritative_histories is not None
     realized_values = [
         _safe_float(_row_get(row, "realized_pnl"), 0.0)
         for row in pnl_rows
-        if (
-            _is_closed_history_row(row)
-            if authoritative_pnl
-            else True
-        )
+        if (_is_closed_history_row(row) if authoritative_pnl else True)
     ]
     realized_by_side: dict[str, list[float]] = {"long": [], "short": []}
     for row in pnl_rows:
-        side = str(
-            _row_get(row, "side") or _row_get(row, "pos_side") or ""
-        ).lower()
-        if (
-            side in realized_by_side
-            and (
-                _is_closed_history_row(row)
-                if authoritative_pnl
-                else True
-            )
+        side = str(_row_get(row, "side") or _row_get(row, "pos_side") or "").lower()
+        if side in realized_by_side and (
+            _is_closed_history_row(row) if authoritative_pnl else True
         ):
             realized_by_side[side].append(_safe_float(_row_get(row, "realized_pnl"), 0.0))
     summary = {
@@ -640,20 +621,14 @@ def _authoritative_fill_sync_pending_deadline(
         return None
     filled_orders = [order for order in orders if _is_authoritative_filled_order(order)]
     if not filled_orders or any(
-        not str(_row_get(order, "exchange_order_id") or "").strip()
-        for order in filled_orders
+        not str(_row_get(order, "exchange_order_id") or "").strip() for order in filled_orders
     ):
         return None
     observed_at = max(
         (
             timestamp
             for order in filled_orders
-            if (
-                timestamp := _as_utc(
-                    _row_get(order, "filled_at")
-                    or _row_get(order, "created_at")
-                )
-            )
+            if (timestamp := _as_utc(_row_get(order, "filled_at") or _row_get(order, "created_at")))
             is not None
         ),
         default=None,
@@ -702,9 +677,7 @@ def _entry_contract_row(
         "symbol": _row_get(decision, "symbol"),
         "action": _action(decision),
         "executed": executed,
-        "filled_order_count": sum(
-            _is_authoritative_filled_order(order) for order in orders
-        ),
+        "filled_order_count": sum(_is_authoritative_filled_order(order) for order in orders),
         **contract,
         "reasons": reasons,
     }
@@ -743,9 +716,7 @@ def _historical_settlement_observation_reasons(
     )
     if filled_notional <= 0.0 or fill_fact_reasons or not fill_source:
         return []
-    filled_orders = [
-        order for order in orders if _is_authoritative_filled_order(order)
-    ]
+    filled_orders = [order for order in orders if _is_authoritative_filled_order(order)]
     if not filled_orders:
         return []
     decision_symbol = normalize_trading_symbol(_row_get(decision, "symbol"))
@@ -755,12 +726,7 @@ def _historical_settlement_observation_reasons(
         order_id = str(_row_get(order, "exchange_order_id") or "").strip()
         order_mode = str(_row_get(order, "execution_mode") or "").strip().lower()
         order_symbol = normalize_trading_symbol(_row_get(order, "symbol"))
-        if (
-            not order_id
-            or not order_mode
-            or not order_symbol
-            or order_symbol != decision_symbol
-        ):
+        if not order_id or not order_mode or not order_symbol or order_symbol != decision_symbol:
             return []
         linked_to_closed_history = False
         for history in authoritative_histories:
@@ -884,8 +850,7 @@ def _okx_filled_order_notional_usdt(
         execution_sources.add(execution_source)
         if (
             fact.get("contract_size_verified") is not True
-            or str(fact.get("contract_size_source") or "").strip()
-            != "okx_public_instruments"
+            or str(fact.get("contract_size_source") or "").strip() != "okx_public_instruments"
         ):
             reasons.append("filled_order_contract_size_not_okx_public_instruments")
             continue
@@ -896,14 +861,11 @@ def _okx_filled_order_notional_usdt(
             abs_tol=1e-12,
         ):
             reasons.append("filled_order_contract_size_differs_from_pre_order_spec")
-        if (
-            stored_contracts <= 0
-            or not isclose(
-                stored_contracts,
-                contracts,
-                rel_tol=1e-9,
-                abs_tol=1e-12,
-            )
+        if stored_contracts <= 0 or not isclose(
+            stored_contracts,
+            contracts,
+            rel_tol=1e-9,
+            abs_tol=1e-12,
         ):
             reasons.append("filled_order_contract_count_mismatch")
         if (
@@ -934,7 +896,9 @@ def _okx_filled_order_notional_usdt(
             "okx_execution_result_contracts_x_pre_order_public_contract_spec_x_fill_price"
         )
     elif total > 0:
-        notional_source = "okx_official_execution_contracts_x_pre_order_public_contract_spec_x_fill_price"
+        notional_source = (
+            "okx_official_execution_contracts_x_pre_order_public_contract_spec_x_fill_price"
+        )
     return total, list(dict.fromkeys(reasons)), notional_source
 
 
@@ -972,15 +936,9 @@ def entry_contract_lifecycle(raw: dict[str, Any]) -> str:
     opportunity = _safe_dict(raw.get("opportunity_score"))
     if normal_paper or sizing.get("contract_lifecycle") == "normal_paper_trade":
         return "normal_paper_trade"
-    if (
-        training
-        or sizing.get("contract_lifecycle") == "paper_training"
-    ):
+    if training or sizing.get("contract_lifecycle") == "paper_training":
         return "paper_training"
-    if (
-        exploration
-        or sizing.get("contract_lifecycle") == "paper_exploration"
-    ):
+    if exploration or sizing.get("contract_lifecycle") == "paper_exploration":
         return "paper_exploration"
     if (
         any(
@@ -1016,9 +974,7 @@ def entry_opportunity_evidence_score(raw: dict[str, Any]) -> float | None:
         if _paper_canary_observation_reasons(canary):
             return None
         return _finite_value(
-            _safe_dict(canary.get("selected_observation")).get(
-                "objective_expected_return_pct"
-            )
+            _safe_dict(canary.get("selected_observation")).get("objective_expected_return_pct")
         )
     if entry_contract_lifecycle(raw) == "paper_exploration":
         return _finite_value(
@@ -1026,9 +982,7 @@ def entry_opportunity_evidence_score(raw: dict[str, Any]) -> float | None:
         )
     if entry_contract_lifecycle(raw) == "normal_paper_trade":
         return _finite_value(
-            _safe_dict(raw.get("normal_paper_trade")).get(
-                "expected_net_return_pct"
-            )
+            _safe_dict(raw.get("normal_paper_trade")).get("expected_net_return_pct")
         )
     return _finite_value(_safe_dict(raw.get("opportunity_score")).get("score"))
 
@@ -1154,10 +1108,7 @@ def validate_paper_canary_entry_contract(
         reasons.append("paper_canary_sizing_scope_invalid")
     if sizing.get("production_permission") is not False:
         reasons.append("paper_canary_sizing_production_permission_invalid")
-    if (
-        sizing.get("production_eligible") is not True
-        and not bounded_fill_drift_accepted
-    ):
+    if sizing.get("production_eligible") is not True and not bounded_fill_drift_accepted:
         reasons.append("paper_canary_risk_contract_ineligible")
     sizing_provenance = _safe_dict(sizing.get("policy_provenance"))
     if (
@@ -1194,10 +1145,7 @@ def validate_paper_canary_entry_contract(
         or portfolio_budget <= 0
         or risk_budget > portfolio_budget + 1e-8
         or planned_loss <= 0
-        or (
-            planned_loss > risk_budget + 1e-8
-            and not bounded_fill_drift_accepted
-        )
+        or (planned_loss > risk_budget + 1e-8 and not bounded_fill_drift_accepted)
     ):
         reasons.append("paper_canary_risk_budget_invalid")
     if stress_fraction <= 0 or not persisted_product_isclose(
@@ -1207,14 +1155,11 @@ def validate_paper_canary_entry_contract(
     ):
         reasons.append("paper_canary_stressed_loss_algebra_mismatch")
     if final_notional <= 0 or (
-        final_notional > target_notional + 1e-8
-        and not bounded_fill_drift_accepted
+        final_notional > target_notional + 1e-8 and not bounded_fill_drift_accepted
     ):
         reasons.append("paper_canary_notional_invalid")
     effective_position_size = (
-        final_margin / available_margin
-        if final_margin > 0 and available_margin > 0
-        else 0.0
+        final_margin / available_margin if final_margin > 0 and available_margin > 0 else 0.0
     )
     if (
         final_margin <= 0
@@ -1253,9 +1198,7 @@ def validate_paper_canary_entry_contract(
         normal_trade = canary.get("trade_kind") == "normal_strategy_trade"
         expected_score = _finite_value(
             observation.get(
-                "observed_net_return_pct"
-                if normal_trade
-                else "objective_expected_return_pct"
+                "observed_net_return_pct" if normal_trade else "objective_expected_return_pct"
             )
         )
         if (
@@ -1276,11 +1219,15 @@ def validate_paper_canary_entry_contract(
             reasons.append("paper_canary_opportunity_annotation_invalid")
 
     filled_notional = max(_safe_float(filled_notional_usdt), 0.0)
-    if executed and filled_notional > 0 and not isclose(
-        final_notional,
-        filled_notional,
-        rel_tol=1e-9,
-        abs_tol=1e-8,
+    if (
+        executed
+        and filled_notional > 0
+        and not isclose(
+            final_notional,
+            filled_notional,
+            rel_tol=1e-9,
+            abs_tol=1e-8,
+        )
     ):
         reasons.append("filled_order_notional_differs_from_risk_contract")
     if executed and filled_order_present is not True:
@@ -1295,9 +1242,7 @@ def validate_paper_canary_entry_contract(
         "production_permission": False,
         "observation_only": canary.get("trade_kind") != "normal_strategy_trade",
         "normal_strategy_trade": canary.get("trade_kind") == "normal_strategy_trade",
-        "training_after_settlement": bool(
-            canary.get("continuous_training_after_settlement")
-        ),
+        "training_after_settlement": bool(canary.get("continuous_training_after_settlement")),
         "artifact_version": canary.get("artifact_version"),
         "selected_side": canary.get("selected_side"),
         "opportunity_score": _finite_value(
@@ -1307,9 +1252,7 @@ def validate_paper_canary_entry_contract(
                 else "objective_expected_return_pct"
             )
         ),
-        "observed_net_return_pct": _finite_value(
-            observation.get("observed_net_return_pct")
-        ),
+        "observed_net_return_pct": _finite_value(observation.get("observed_net_return_pct")),
         "risk_budget_usdt": risk_budget,
         "planned_stressed_loss_usdt": planned_loss,
         "final_notional_usdt": final_notional,
@@ -1362,9 +1305,7 @@ def _bounded_confirmed_fill_drift(
     if not pre_submit or not confirmed_fill:
         return rejected
 
-    fill_reasons = {
-        str(reason) for reason in _safe_list(confirmed_fill.get("reasons")) if reason
-    }
+    fill_reasons = {str(reason) for reason in _safe_list(confirmed_fill.get("reasons")) if reason}
     allowed_reasons = {
         "execution_notional_exceeds_authoritative_target",
         "execution_position_exceeds_model_request",
@@ -1383,15 +1324,10 @@ def _bounded_confirmed_fill_drift(
     final_notional = _safe_float(sizing.get("final_notional_usdt"))
     risk_budget = _safe_float(sizing.get("risk_budget_usdt"))
     planned_loss = _safe_float(sizing.get("planned_stressed_loss_usdt"))
-    declared_reserve_fraction = _safe_float(
-        sizing.get("estimated_fill_drift_reserve_fraction")
-    )
-
+    declared_reserve_fraction = _safe_float(sizing.get("estimated_fill_drift_reserve_fraction"))
 
     declared_fill_ceiling = _safe_float(sizing.get("fill_notional_ceiling_usdt"))
-    observation_cost_pct = _safe_float(
-        observation.get("current_execution_cost_pct")
-    )
+    observation_cost_pct = _safe_float(observation.get("current_execution_cost_pct"))
     opportunity_cost_pct = _safe_float(
         _safe_dict(opportunity.get("execution_cost")).get("total_pct")
     )
@@ -1411,9 +1347,7 @@ def _bounded_confirmed_fill_drift(
         and declared_reserve_fraction + 1e-8 >= observed_reserve_fraction
     )
     reserve_fraction = (
-        declared_reserve_fraction
-        if explicit_reserve_contract
-        else observed_reserve_fraction
+        declared_reserve_fraction if explicit_reserve_contract else observed_reserve_fraction
     )
     fill_ceiling = (
         declared_fill_ceiling
@@ -1452,9 +1386,7 @@ def _bounded_confirmed_fill_drift(
         "risk_excess_fraction": risk_excess,
         "fill_notional_ceiling_usdt": fill_ceiling,
         "explicit_reserve_contract": explicit_reserve_contract,
-        "pre_submit_notional_usdt": _safe_float(
-            pre_submit.get("final_notional_usdt")
-        ),
+        "pre_submit_notional_usdt": _safe_float(pre_submit.get("final_notional_usdt")),
         "settled_notional_usdt": settled_notional,
         "source": (
             "persisted_canary_fill_reserve_and_okx_reconciliations"
@@ -1485,9 +1417,7 @@ def _authoritative_minimum_fill_settlement(
         NORMAL_PAPER_TRADE_MIN_FILL_DRIFT_RESERVE_FRACTION,
     )
     notional_excess_fraction = (
-        max(filled_notional / final_notional - 1.0, 0.0)
-        if final_notional > 0.0
-        else 0.0
+        max(filled_notional / final_notional - 1.0, 0.0) if final_notional > 0.0 else 0.0
     )
     filled_stressed_loss = filled_notional * stress_fraction
     accepted = bool(
@@ -1528,13 +1458,20 @@ def _confirmed_partial_fill_settlement(
     filled_order_present: bool | None,
     authoritative_fill_complete: bool,
 ) -> bool:
-    history = [row for row in _safe_list(sizing.get("execution_reconciliations")) if isinstance(row, dict)]
+    history = [
+        row for row in _safe_list(sizing.get("execution_reconciliations")) if isinstance(row, dict)
+    ]
     confirmed = history[-1] if history else {}
     only_minimum_failure = {"execution_notional_below_exchange_minimum"}
     recorded_reasons = set(_safe_list(confirmed.get("reasons")))
     sizing_reasons = set(filter(None, str(sizing.get("reason") or "").split(",")))
     provenance_reasons = set(
-        filter(None, str(_safe_dict(sizing.get("policy_provenance")).get("fallback_reason") or "").split(","))
+        filter(
+            None,
+            str(_safe_dict(sizing.get("policy_provenance")).get("fallback_reason") or "").split(
+                ","
+            ),
+        )
     )
     return bool(
         executed
@@ -1544,12 +1481,20 @@ def _confirmed_partial_fill_settlement(
         and recorded_reasons <= only_minimum_failure
         and (
             sizing.get("production_eligible") is True
-            or (sizing_reasons == only_minimum_failure and provenance_reasons == only_minimum_failure)
+            or (
+                sizing_reasons == only_minimum_failure
+                and provenance_reasons == only_minimum_failure
+            )
         )
         and isclose(
-            filled_notional, _safe_float(sizing.get("final_notional_usdt")), rel_tol=1e-7, abs_tol=1e-8
+            filled_notional,
+            _safe_float(sizing.get("final_notional_usdt")),
+            rel_tol=1e-7,
+            abs_tol=1e-8,
         )
-        and confirmed_fill_has_valid_submission(sizing, _safe_dict(confirmed.get("facts")), filled_notional)
+        and confirmed_fill_has_valid_submission(
+            sizing, _safe_dict(confirmed.get("facts")), filled_notional
+        )
     )
 
 
@@ -1577,8 +1522,7 @@ def validate_normal_paper_entry_contract(
     )
     normal_trade = normalized_normal_trade or source_normal_trade
     training_entry = (
-        str(normal_trade.get("selection_reason") or "").strip()
-        == "paper_training_entry"
+        str(normal_trade.get("selection_reason") or "").strip() == "paper_training_entry"
     )
     # v23 and later used the normal risk budget. Validate their settled fills
     # against the caps in effect at submission.
@@ -1613,10 +1557,7 @@ def validate_normal_paper_entry_contract(
     # and sizing contract.  The old unconditional training bypass was the
     # path that allowed a negative-net sample to become a real minimum order.
     training_settlement = bool(
-        training_entry
-        and executed
-        and filled_order_present is True
-        and authoritative_fill_complete
+        training_entry and executed and filled_order_present is True and authoritative_fill_complete
     )
     reasons = (
         historical_normalized_contract_reasons(source_normal_trade)
@@ -1637,9 +1578,7 @@ def validate_normal_paper_entry_contract(
     minimum_notional = _safe_float(sizing.get("minimum_order_notional_usdt"), 0.0)
     equity = _safe_float(sizing.get("account_equity_usdt"), 0.0)
     leverage = _safe_float(sizing.get("final_leverage"), 0.0)
-    single_cap = _safe_float(
-        normal_trade.get("single_trade_risk_fraction_cap"), 0.0
-    )
+    single_cap = _safe_float(normal_trade.get("single_trade_risk_fraction_cap"), 0.0)
     # Historical settlement must validate the cap that was actually persisted
     # with the filled order.  The normalized projection intentionally carries
     # current semantics for analysis/training, but replacing the source cap
@@ -1664,15 +1603,13 @@ def validate_normal_paper_entry_contract(
         },
         opportunity=opportunity,
         sizing=sizing,
-        minimum_reserve_fraction=(
-            NORMAL_PAPER_TRADE_MIN_FILL_DRIFT_RESERVE_FRACTION
-        ),
+        minimum_reserve_fraction=(NORMAL_PAPER_TRADE_MIN_FILL_DRIFT_RESERVE_FRACTION),
     )
-    bounded_fill_drift_accepted = bool(
-        executed and bounded_fill_drift.get("accepted") is True
-    )
+    bounded_fill_drift_accepted = bool(executed and bounded_fill_drift.get("accepted") is True)
     confirmed_drift_settlement = bool(
-        executed and filled_order_present is True and authoritative_fill_complete
+        executed
+        and filled_order_present is True
+        and authoritative_fill_complete
         and bounded_fill_drift_accepted
     )
     minimum_fill_settlement = _authoritative_minimum_fill_settlement(
@@ -1682,15 +1619,12 @@ def validate_normal_paper_entry_contract(
         filled_order_present=filled_order_present,
         authoritative_fill_complete=authoritative_fill_complete,
     )
-    minimum_fill_settlement_accepted = bool(
-        minimum_fill_settlement.get("accepted") is True
-    )
+    minimum_fill_settlement_accepted = bool(minimum_fill_settlement.get("accepted") is True)
     historical_sizing_settlement = bool(
         allow_historical_settlement
         and executed
         and filled_order_present is True
-        and sizing.get("contract_version")
-        in HISTORICAL_NORMAL_PAPER_TRADE_SIZING_VERSIONS
+        and sizing.get("contract_version") in HISTORICAL_NORMAL_PAPER_TRADE_SIZING_VERSIONS
     )
     if (
         sizing.get("contract_version") != NORMAL_PAPER_TRADE_SIZING_VERSION
@@ -1714,11 +1648,7 @@ def validate_normal_paper_entry_contract(
         not historical_normal_trade
         and not training_settlement
         and not confirmed_observation_settlement
-        and not (
-            allow_historical_settlement
-            and executed
-            and filled_order_present is True
-        )
+        and not (allow_historical_settlement and executed and filled_order_present is True)
         and _safe_float(sizing.get("expected_net_return_pct"), 0.0) <= 0.0
     ):
         reasons.append("normal_paper_size_aware_expected_net_not_positive")
@@ -1730,15 +1660,7 @@ def validate_normal_paper_entry_contract(
         and sizing_return_lcb is None
     ):
         reasons.append("normal_paper_size_aware_downside_return_missing")
-    if (
-        not executed
-        # A bounded training entry samples at a positive fee-after mean; its
-        # conservative bound is expected to be negative and only sizes the
-        # stop and stress budget.  Ordinary entries still require it positive.
-        and not training_entry
-        and sizing_return_lcb is not None
-        and sizing_return_lcb <= 0.0
-    ):
+    if not executed and sizing_return_lcb is not None and sizing_return_lcb <= 0.0:
         reasons.append("normal_paper_size_aware_return_lcb_not_positive")
     if training_entry and not executed:
         distribution = _safe_dict(opportunity.get("return_distribution_contract"))
@@ -1750,32 +1672,32 @@ def validate_normal_paper_entry_contract(
             for value in (quoted_lcb, sizing_return_lcb, contract_objective)
         ):
             reasons.append("paper_training_risk_adjusted_return_mismatch")
-        # The three quotes must still agree and be present.  The sign of the
-        # conservative bound is audited for a bounded training entry rather
-        # than required to be positive: the bound already sizes the stressed
-        # loss and the stop, and demanding it positive means demanding an
-        # ~84% win probability, which starves the training channel.
-        if objective is None:
-            reasons.append("paper_training_risk_adjusted_return_mismatch")
+        if any(
+            value is not None and value <= 0.0
+            for value in (objective, quoted_lcb, contract_objective)
+        ):
+            reasons.append("paper_training_risk_adjusted_return_not_positive")
     if training_entry and not historical_normal_trade:
         if (not executed or not historical_sizing_settlement) and (
-            sizing_return_lcb is not None
-            and stress + 1e-8 < -sizing_return_lcb / 100.0
+            sizing_return_lcb is not None and stress + 1e-8 < -sizing_return_lcb / 100.0
         ):
             reasons.append("paper_training_downside_stress_understated")
         if executed and not historical_sizing_settlement and sizing_return_lcb is None:
             reasons.append("normal_paper_size_aware_downside_return_missing")
-        if not executed and not paper_training_order_economics(
-            final_notional,
-            _safe_float(sizing.get("expected_net_return_pct")),
-            stress,
-            # The review floor scales with the bounded training budget.
-            minimum_profit_usdt=(
-                PAPER_TRAINING_BOUNDED_MIN_EXPECTED_PROFIT_USDT
-                if historical_sizing_settlement is False
-                else None
-            ),
-        )["passed"]:
+        if (
+            not executed
+            and not paper_training_order_economics(
+                final_notional,
+                _safe_float(sizing.get("expected_net_return_pct")),
+                stress,
+                # The review floor scales with the bounded training budget.
+                minimum_profit_usdt=(
+                    PAPER_TRAINING_BOUNDED_MIN_EXPECTED_PROFIT_USDT
+                    if historical_sizing_settlement is False
+                    else None
+                ),
+            )["passed"]
+        ):
             reasons.append("paper_training_order_value_below_minimum")
     if not (
         _provenance_complete(sizing.get("policy_provenance"))
@@ -1785,10 +1707,7 @@ def validate_normal_paper_entry_contract(
         )
     ):
         reasons.append("normal_paper_sizing_provenance_incomplete")
-    if not str(
-        _safe_dict(sizing.get("policy_provenance")).get("contract_fingerprint")
-        or ""
-    ):
+    if not str(_safe_dict(sizing.get("policy_provenance")).get("contract_fingerprint") or ""):
         reasons.append("normal_paper_sizing_fingerprint_missing")
     if equity <= 0.0 or risk_budget <= 0.0:
         reasons.append("normal_paper_account_risk_budget_incomplete")
@@ -1798,10 +1717,7 @@ def validate_normal_paper_entry_contract(
         and not training_settlement
     ):
         reasons.append("normal_paper_planned_loss_invalid")
-    if (
-        settlement_single_cap <= 0.0
-        or risk_budget > equity * settlement_single_cap + 1e-8
-    ):
+    if settlement_single_cap <= 0.0 or risk_budget > equity * settlement_single_cap + 1e-8:
         reasons.append("normal_paper_single_trade_risk_cap_exceeded")
     if historical_shared_risk_training and not isclose(
         settlement_single_cap,
@@ -1821,9 +1737,7 @@ def validate_normal_paper_entry_contract(
             sizing.get("current_training_portfolio_stressed_loss_usdt"),
             float("nan"),
         )
-        expected_portfolio_budget = (
-            equity * HISTORICAL_PAPER_TRAINING_PORTFOLIO_RISK_FRACTION
-        )
+        expected_portfolio_budget = equity * HISTORICAL_PAPER_TRAINING_PORTFOLIO_RISK_FRACTION
         if (
             sizing.get("portfolio_risk_limit_applied") is not True
             or not isclose(
@@ -1850,14 +1764,12 @@ def validate_normal_paper_entry_contract(
             reasons.append("normal_paper_training_portfolio_budget_invalid")
         if (
             current_portfolio_risk + planned_loss > portfolio_budget + 1e-8
-            or risk_budget
-            > portfolio_budget - current_portfolio_risk + 1e-8
+            or risk_budget > portfolio_budget - current_portfolio_risk + 1e-8
         ):
             reasons.append("normal_paper_training_portfolio_risk_cap_exceeded")
-    elif (
-        (not historical_normal_trade or historical_shared_risk_training)
-        and sizing.get("portfolio_risk_limit_applied") is not False
-    ):
+    elif (not historical_normal_trade or historical_shared_risk_training) and sizing.get(
+        "portfolio_risk_limit_applied"
+    ) is not False:
         reasons.append("normal_paper_unexpected_portfolio_risk_limit")
     if stress <= 0.0 or not persisted_product_isclose(
         planned_loss,
@@ -1868,18 +1780,11 @@ def validate_normal_paper_entry_contract(
     if (
         final_notional <= 0.0
         or target_notional <= 0.0
-        or (
-            final_notional > target_notional + 1e-8
-            and not bounded_fill_drift_accepted
-        )
+        or (final_notional > target_notional + 1e-8 and not bounded_fill_drift_accepted)
     ):
         reasons.append("normal_paper_notional_invalid")
-    if (
-        fill_ceiling <= 0.0
-        or (
-            final_notional > fill_ceiling + 1e-8
-            and not bounded_fill_drift_accepted
-        )
+    if fill_ceiling <= 0.0 or (
+        final_notional > fill_ceiling + 1e-8 and not bounded_fill_drift_accepted
     ):
         reasons.append("normal_paper_fill_ceiling_invalid")
     if minimum_notional <= 0.0 or (
@@ -1919,22 +1824,18 @@ def validate_normal_paper_entry_contract(
     if execution_cost.get("order_size_complete") is not True:
         reasons.append("normal_paper_order_size_cost_incomplete")
     if (
-        _safe_float(execution_cost.get("order_notional_usdt"), 0.0) + 1e-8
-        < final_notional
+        _safe_float(execution_cost.get("order_notional_usdt"), 0.0) + 1e-8 < final_notional
         and not bounded_fill_drift_accepted
     ):
         reasons.append("normal_paper_execution_cost_notional_too_small")
-    if pre_order.get("production_eligible") is not True or not str(
-        pre_order.get("input_fingerprint") or ""
-    ).strip():
+    if (
+        pre_order.get("production_eligible") is not True
+        or not str(pre_order.get("input_fingerprint") or "").strip()
+    ):
         reasons.append("normal_paper_pre_order_facts_incomplete")
     if sizing_pass.get("order_size_complete") is not True:
         reasons.append("normal_paper_size_aware_cost_incomplete")
-    if (
-        executed
-        and filled_notional > fill_ceiling + 1e-8
-        and not bounded_fill_drift_accepted
-    ):
+    if executed and filled_notional > fill_ceiling + 1e-8 and not bounded_fill_drift_accepted:
         reasons.append("normal_paper_filled_notional_exceeds_risk_budget")
     if executed and filled_order_present is False:
         reasons.append("executed_entry_without_filled_order")
@@ -1950,27 +1851,17 @@ def validate_normal_paper_entry_contract(
             "entry_type": normal_trade.get("entry_type"),
             "selection_reason": normal_trade.get("selection_reason"),
             "decision_authority": normal_trade.get("decision_authority"),
-            "quant_evidence_families": list(
-                normal_trade.get("quant_evidence_families") or []
-            ),
-            "expected_net_return_pct": _finite_value(
-                normal_trade.get("expected_net_return_pct")
-            ),
-            "objective_net_return_pct": _finite_value(
-                normal_trade.get("objective_net_return_pct")
-            ),
+            "quant_evidence_families": list(normal_trade.get("quant_evidence_families") or []),
+            "expected_net_return_pct": _finite_value(normal_trade.get("expected_net_return_pct")),
+            "objective_net_return_pct": _finite_value(normal_trade.get("objective_net_return_pct")),
             "planned_stressed_loss_usdt": planned_loss,
             "final_notional_usdt": final_notional,
             "minimum_order_notional_usdt": minimum_notional,
             "filled_notional_usdt": filled_notional,
-        "bounded_fill_drift_accepted": bounded_fill_drift_accepted,
+            "bounded_fill_drift_accepted": bounded_fill_drift_accepted,
             "fill_drift_evidence": bounded_fill_drift,
-            "historical_minimum_fill_settlement_accepted": (
-                minimum_fill_settlement_accepted
-            ),
-            "historical_minimum_fill_settlement_evidence": (
-                minimum_fill_settlement
-            ),
+            "historical_minimum_fill_settlement_accepted": (minimum_fill_settlement_accepted),
+            "historical_minimum_fill_settlement_evidence": (minimum_fill_settlement),
             "confirmed_partial_fill_settlement_accepted": confirmed_partial_fill,
         },
         reasons,
@@ -2010,10 +1901,7 @@ def validate_paper_training_entry_contract(
         reasons.append("paper_training_sizing_scope_invalid")
     if sizing.get("production_permission") is not False:
         reasons.append("paper_training_sizing_production_permission_invalid")
-    if (
-        sizing.get("production_eligible") is not True
-        and not bounded_fill_drift_accepted
-    ):
+    if sizing.get("production_eligible") is not True and not bounded_fill_drift_accepted:
         reasons.append("paper_training_sizing_ineligible")
     sizing_provenance = _safe_dict(sizing.get("policy_provenance"))
     if not (
@@ -2051,44 +1939,33 @@ def validate_paper_training_entry_contract(
     if (
         final_notional <= 0
         or target_notional <= 0
-        or (
-            final_notional > target_notional + 1e-8
-            and not bounded_fill_drift_accepted
-        )
+        or (final_notional > target_notional + 1e-8 and not bounded_fill_drift_accepted)
     ):
         reasons.append("paper_training_notional_invalid")
     if final_leverage < 1:
         reasons.append("paper_training_leverage_invalid")
-    if equity <= 0 or risk_budget > (
-        equity * PAPER_TRAINING_MAX_SINGLE_TRADE_RISK_FRACTION + 1e-8
-    ):
+    if equity <= 0 or risk_budget > (equity * PAPER_TRAINING_MAX_SINGLE_TRADE_RISK_FRACTION + 1e-8):
         reasons.append("paper_training_single_trade_risk_cap_exceeded")
-    if portfolio_budget > (
-        equity * PAPER_TRAINING_MAX_PORTFOLIO_RISK_FRACTION + 1e-8
-    ):
+    if portfolio_budget > (equity * PAPER_TRAINING_MAX_PORTFOLIO_RISK_FRACTION + 1e-8):
         reasons.append("paper_training_portfolio_risk_cap_exceeded")
     if execution_cost.get("production_eligible") is not True:
         reasons.append("paper_training_execution_cost_incomplete")
     if execution_cost.get("order_size_complete") is not True:
         reasons.append("paper_training_order_size_cost_incomplete")
     if (
-        _safe_float(execution_cost.get("order_notional_usdt")) + 1e-8
-        < final_notional
+        _safe_float(execution_cost.get("order_notional_usdt")) + 1e-8 < final_notional
         and not bounded_fill_drift_accepted
     ):
         reasons.append("paper_training_execution_cost_notional_too_small")
-    if pre_order.get("production_eligible") is not True or not str(
-        pre_order.get("input_fingerprint") or ""
-    ).strip():
+    if (
+        pre_order.get("production_eligible") is not True
+        or not str(pre_order.get("input_fingerprint") or "").strip()
+    ):
         reasons.append("paper_training_pre_order_facts_incomplete")
     if sizing_pass.get("order_size_complete") is not True:
         reasons.append("paper_training_size_aware_cost_incomplete")
     filled_notional = max(_safe_float(filled_notional_usdt), 0.0)
-    if (
-        executed
-        and filled_notional > target_notional + 1e-8
-        and not bounded_fill_drift_accepted
-    ):
+    if executed and filled_notional > target_notional + 1e-8 and not bounded_fill_drift_accepted:
         reasons.append("paper_training_filled_notional_exceeds_target")
     if executed and filled_order_present is False:
         reasons.append("executed_entry_without_filled_order")
@@ -2102,9 +1979,7 @@ def validate_paper_training_entry_contract(
             "production_permission": training.get("production_permission"),
             "trade_is_normal": training.get("trade_is_normal"),
             "loss_tolerant_for_training": training.get("loss_tolerant_for_training"),
-            "expected_net_return_pct": _safe_float(
-                training.get("expected_net_return_pct")
-            ),
+            "expected_net_return_pct": _safe_float(training.get("expected_net_return_pct")),
             "return_lcb_pct": _safe_float(training.get("return_lcb_pct")),
             "planned_stressed_loss_usdt": planned_loss,
             "final_notional_usdt": final_notional,
@@ -2198,9 +2073,10 @@ def validate_paper_exploration_entry_contract(
         reasons.append("paper_exploration_order_size_cost_incomplete")
     if _safe_float(execution_cost.get("order_notional_usdt"), 0.0) + 1e-8 < final_notional:
         reasons.append("paper_exploration_execution_cost_notional_too_small")
-    if pre_order.get("production_eligible") is not True or not str(
-        pre_order.get("input_fingerprint") or ""
-    ).strip():
+    if (
+        pre_order.get("production_eligible") is not True
+        or not str(pre_order.get("input_fingerprint") or "").strip()
+    ):
         reasons.append("paper_exploration_pre_order_facts_incomplete")
     if sizing_pass.get("order_size_complete") is not True:
         reasons.append("paper_exploration_size_aware_cost_incomplete")
@@ -2252,13 +2128,9 @@ def _paper_canary_observation_reasons(canary: dict[str, Any]) -> list[str]:
         reasons.append("paper_canary_artifact_lifecycle_invalid")
     normal_trade = canary.get("trade_kind") == "normal_strategy_trade"
     if normal_trade:
-        if canary.get("purpose") != (
-            "execute_normal_paper_strategy_and_learn_after_settlement"
-        ):
+        if canary.get("purpose") != ("execute_normal_paper_strategy_and_learn_after_settlement"):
             reasons.append("paper_normal_trade_purpose_invalid")
-        if canary.get("position_exit_policy") != (
-            "dynamic_strategy_risk_and_position_review"
-        ):
+        if canary.get("position_exit_policy") != ("dynamic_strategy_risk_and_position_review"):
             reasons.append("paper_normal_position_exit_policy_invalid")
 
     observation = _safe_dict(canary.get("selected_observation"))
@@ -2284,12 +2156,7 @@ def _paper_canary_observation_reasons(canary: dict[str, Any]) -> list[str]:
         reasons.append("paper_normal_expected_net_return_not_positive")
     direction_gap = _finite_value(canary.get("direction_score_gap"))
     confidence = _finite_value(canary.get("confidence"))
-    if (
-        direction_gap is None
-        or direction_gap < 0
-        or confidence is None
-        or not 0 <= confidence <= 1
-    ):
+    if direction_gap is None or direction_gap < 0 or confidence is None or not 0 <= confidence <= 1:
         reasons.append("paper_canary_direction_evidence_incomplete")
     provenance = _safe_dict(canary.get("policy_provenance"))
     if (
@@ -2336,9 +2203,7 @@ def build_live_rules_canary_entry_contract(
         _safe_dict(sizing.get("selected_contract_spec")),
         sizing.get("target_price"),
     )
-    exchange_min_notional = _safe_float(
-        exchange_minimum.get("minimum_notional_usdt")
-    )
+    exchange_min_notional = _safe_float(exchange_minimum.get("minimum_notional_usdt"))
 
     if not gate_validation.valid:
         reasons.append(gate_validation.reason)
@@ -2587,11 +2452,15 @@ def validate_production_entry_contract(
     if final_notional <= 0 or final_notional > target_notional + 1e-8:
         reasons.append("dynamic_notional_target_invalid")
     filled_notional = max(_safe_float(filled_notional_usdt), 0.0)
-    if executed and filled_notional > 0 and not isclose(
-        final_notional,
-        filled_notional,
-        rel_tol=1e-9,
-        abs_tol=1e-8,
+    if (
+        executed
+        and filled_notional > 0
+        and not isclose(
+            final_notional,
+            filled_notional,
+            rel_tol=1e-9,
+            abs_tol=1e-8,
+        )
     ):
         reasons.append("filled_order_notional_differs_from_risk_contract")
     if executed and filled_order_present is not True:
@@ -2630,9 +2499,7 @@ def _exit_contract_row(
             "symbol": _row_get(decision, "symbol"),
             "action": _action(decision),
             "executed": executed,
-            "filled_order_count": sum(
-                _is_authoritative_filled_order(order) for order in orders
-            ),
+            "filled_order_count": sum(_is_authoritative_filled_order(order) for order in orders),
             "contract_complete": not reasons,
             **protection_contract,
             "reasons": reasons,
@@ -2653,9 +2520,7 @@ def _exit_contract_row(
             "symbol": _row_get(decision, "symbol"),
             "action": _action(decision),
             "executed": executed,
-            "filled_order_count": sum(
-                _is_authoritative_filled_order(order) for order in orders
-            ),
+            "filled_order_count": sum(_is_authoritative_filled_order(order) for order in orders),
             "contract_complete": not reasons,
             **external_reconcile_contract,
             "reasons": reasons,
@@ -2683,9 +2548,7 @@ def _exit_contract_row(
         "contract_complete": not reasons,
         "close_fraction": _safe_float(policy.get("close_fraction")),
         "hard_risk": bool(policy.get("hard_risk")),
-        "fee_after_unrealized_pnl_usdt": _safe_float(
-            policy.get("fee_after_unrealized_pnl_usdt")
-        ),
+        "fee_after_unrealized_pnl_usdt": _safe_float(policy.get("fee_after_unrealized_pnl_usdt")),
         "reasons": reasons,
     }
     return row, reasons
@@ -2758,9 +2621,7 @@ def _system_protection_exit_contract(
         "protection_execution_version": lifecycle.get("version"),
         "protection_algo_id": lifecycle.get("algo_id"),
         "protection_actual_side": lifecycle.get("actual_side"),
-        "protection_trigger_to_first_fill_ms": lifecycle.get(
-            "trigger_to_first_fill_ms"
-        ),
+        "protection_trigger_to_first_fill_ms": lifecycle.get("trigger_to_first_fill_ms"),
         "reasons": reasons,
     }
 
@@ -2792,10 +2653,7 @@ def _external_okx_reconcile_exit_contract(
             and exchange_order_id
             and fact_order_id == exchange_order_id
             and str(fact.get("inst_id") or "").strip()
-            and any(
-                str(trade_id or "").strip()
-                for trade_id in _safe_list(fact.get("trade_ids"))
-            )
+            and any(str(trade_id or "").strip() for trade_id in _safe_list(fact.get("trade_ids")))
             and _safe_float(fact.get("contracts"), 0.0) > 0
             and fact.get("contract_size_verified") is True
             and fact.get("contract_size_source") == "okx_public_instruments"
@@ -2829,7 +2687,9 @@ def _external_okx_reconcile_exit_contract(
         "authoritative_close_order_id": (
             str(_row_get(authoritative, "exchange_order_id") or "")
             if authoritative is not None
-            else close_fill_fact.get("order_id") if close_fill_fact else None
+            else close_fill_fact.get("order_id")
+            if close_fill_fact
+            else None
         ),
         "authoritative_close_trade_ids": (
             list(close_fill_fact.get("trade_ids") or []) if close_fill_fact else []
@@ -2850,12 +2710,11 @@ def _external_close_fill_fact(close_fill: dict[str, Any]) -> dict[str, Any] | No
         or info.get("ordId")
         or ""
     ).strip()
-    inst_id = str(
-        close_fill.get("inst_id")
-        or close_fill.get("instId")
-        or info.get("instId")
-        or ""
-    ).strip().upper()
+    inst_id = (
+        str(close_fill.get("inst_id") or close_fill.get("instId") or info.get("instId") or "")
+        .strip()
+        .upper()
+    )
     contracts = _safe_float(
         close_fill.get("contracts")
         or close_fill.get("fillSz")

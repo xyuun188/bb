@@ -118,18 +118,20 @@ def test_required_model_audit_rejects_cache_after_artifact_or_permission_change(
         lambda: (
             checked_at,
             {
-                "cards": [{
-                    "key": "model_training",
-                    "status": "ok",
-                    "details": {
-                        "local_ml_profit_quality": {
-                            "artifact_version": "previous-artifact",
-                            "artifact_lifecycle": "active",
-                            "available": True,
-                            "live_ml_ready": True,
+                "cards": [
+                    {
+                        "key": "model_training",
+                        "status": "ok",
+                        "details": {
+                            "local_ml_profit_quality": {
+                                "artifact_version": "previous-artifact",
+                                "artifact_lifecycle": "active",
+                                "available": True,
+                                "live_ml_ready": True,
+                            },
                         },
-                    },
-                }],
+                    }
+                ],
             },
         ),
     )
@@ -291,9 +293,7 @@ def test_artifact_wait_is_observing_only_when_runtime_contract_is_explicit() -> 
         "status": "critical",
         "details": {
             "consumed_after_resume": True,
-            "effective_blockers": [
-                {"code": "phase3_quant_api_child_endpoints_unavailable"}
-            ],
+            "effective_blockers": [{"code": "phase3_quant_api_child_endpoints_unavailable"}],
             "inputs": {
                 "platform_runtime": {
                     "local_ai_tools": {
@@ -319,9 +319,9 @@ def test_artifact_wait_is_observing_only_when_runtime_contract_is_explicit() -> 
     assert state == "observing"
     assert "模型产物" in label
 
-    card["details"]["inputs"]["platform_runtime"]["local_ai_tools"][
-        "transport_status"
-    ] = "unavailable"
+    card["details"]["inputs"]["platform_runtime"]["local_ai_tools"]["transport_status"] = (
+        "unavailable"
+    )
     state, _label = system_audit._issue_ledger_state(card, cards_by_key={card["key"]: card})
     assert state == "unresolved"
 
@@ -1548,9 +1548,7 @@ async def test_phase3_paper_resume_preflight_force_live_ignores_fresh_timer_repo
     assert FakePhase3PaperResumePreflightService.calls == 1
     assert card["status"] == "ok"
     assert card["details"]["report_source"] == "live_probe"
-    assert card["details"]["report_refresh_reason"] == (
-        "explicit_fresh_system_audit"
-    )
+    assert card["details"]["report_refresh_reason"] == ("explicit_fresh_system_audit")
     assert card["details"]["consumed_after_resume"] is True
     assert card["details"]["effective_blockers"] == []
 
@@ -1631,16 +1629,15 @@ async def test_phase3_paper_resume_preflight_refreshes_persisted_okx_blocker_aft
     assert FakePhase3PaperResumePreflightService.calls == 1
     assert card["status"] == "ok"
     assert card["details"]["report_source"] == "live_probe"
-    assert card["details"]["report_refresh_reason"] == (
-        "okx_reconciliation_newer_than_preflight"
-    )
+    assert card["details"]["report_refresh_reason"] == ("okx_reconciliation_newer_than_preflight")
     assert card["details"]["effective_blockers"] == []
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("live_blocked", [False, True])
 async def test_phase3_preflight_rechecks_model_blocker_after_new_readiness(
-    monkeypatch: pytest.MonkeyPatch, live_blocked: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    live_blocked: bool,
 ) -> None:
     checked_at = datetime.now(UTC) - timedelta(minutes=2)
     blocker = {"code": "phase3_model_server_runtime_not_ready"}
@@ -1665,10 +1662,13 @@ async def test_phase3_preflight_rechecks_model_blocker_after_new_readiness(
             }
 
     monkeypatch.setattr(
-        system_audit, "_read_latest_phase3_report", lambda _path: persisted,
+        system_audit,
+        "_read_latest_phase3_report",
+        lambda _path: persisted,
     )
     monkeypatch.setattr(
-        system_audit, "_load_phase3_model_server_readiness_latest_report",
+        system_audit,
+        "_load_phase3_model_server_readiness_latest_report",
         lambda: {
             "checked_at": (checked_at + timedelta(seconds=30)).isoformat(),
             "status": "ready",
@@ -1690,10 +1690,14 @@ async def test_phase3_preflight_rechecks_model_blocker_after_new_readiness(
     [(60, (False, None)), (301, (True, "model_blocker_snapshot_older_than_live_probe_window"))],
 )
 def test_phase3_preflight_model_blocker_cache_has_short_retry_window(
-    monkeypatch: pytest.MonkeyPatch, age_seconds: int, expected: tuple,
+    monkeypatch: pytest.MonkeyPatch,
+    age_seconds: int,
+    expected: tuple,
 ) -> None:
     monkeypatch.setattr(
-        system_audit, "_load_phase3_model_server_readiness_latest_report", lambda: {},
+        system_audit,
+        "_load_phase3_model_server_readiness_latest_report",
+        lambda: {},
     )
     result = system_audit._phase3_preflight_needs_live_refresh(
         {
@@ -3178,9 +3182,7 @@ async def test_production_source_health_card_explains_quality_gate_wait(
     assert card["title"] == "模拟策略质量门禁观察"
     assert "策略评估链路正常" in card["summary"]
     assert "未提交弱候选订单" in card["summary"]
-    assert {item["label"]: item["value"] for item in card["evidence"]}[
-        "正收益/风险门槛拦截"
-    ] == 38
+    assert {item["label"]: item["value"] for item in card["evidence"]}["正收益/风险门槛拦截"] == 38
 
 
 def test_production_source_normal_paper_wait_is_observing_but_failure_is_unresolved() -> None:
@@ -5346,6 +5348,7 @@ async def test_okx_trade_fact_integrity_keeps_clean_runtime_ok_when_audit_pull_t
         "collect_position_fact_link_scan_report",
         fake_collect_position_fact_link_scan_report,
     )
+
     async def fake_okx_authoritative_sync_summary() -> dict[str, Any]:
         return {
             "status": "warning",
@@ -5510,6 +5513,71 @@ async def test_okx_trade_fact_integrity_surfaces_runtime_entry_gate_blocker(
         item["label"] == "Entry blocked" and item["value"] is True for item in card["evidence"]
     )
     assert any("只允许平仓" in action for action in card["next_actions"])
+
+
+@pytest.mark.parametrize(
+    ("sync_status", "sync_evidence", "expected_blocked"),
+    [
+        ("ok", {}, False),
+        ("pending", {}, True),
+        ("error", {}, True),
+        ("unknown", {}, True),
+        ("warning", {}, True),
+        ("stale", {}, True),
+        ("degraded", {}, True),
+        (
+            "degraded",
+            {
+                "fresh_success_available": True,
+                "last_failure_covered_by_fresh_success": True,
+            },
+            False,
+        ),
+        (
+            "degraded",
+            {
+                "fresh_success_available": True,
+                "last_failure_covered_by_fresh_success": False,
+            },
+            True,
+        ),
+        (
+            "degraded",
+            {
+                "fresh_success_available": False,
+                "last_failure_covered_by_fresh_success": True,
+            },
+            True,
+        ),
+    ],
+)
+def test_okx_runtime_entry_gate_matches_trading_service_sync_blocker(
+    sync_status: str,
+    sync_evidence: dict[str, Any],
+    expected_blocked: bool,
+) -> None:
+    from services.trading_service import TradingService
+
+    sync = {
+        "status": sync_status,
+        "last_requires_attention_count": 0,
+        "source": "okx_private_api_current_positions",
+        **sync_evidence,
+    }
+    runtime = {
+        "available": True,
+        "running": True,
+        "heartbeat_age_seconds": 1.0,
+        "decision_interval": 30,
+        "okx_authoritative_sync": sync,
+    }
+    gate = system_audit._okx_runtime_entry_gate_summary(runtime)
+    service_reason = TradingService._okx_authoritative_sync_entry_block_reason(
+        SimpleNamespace(_okx_authoritative_sync_status_payload=lambda _now=None: sync)
+    )
+
+    assert gate["entry_blocked"] is expected_blocked
+    assert (service_reason is not None) is expected_blocked
 
 
 def test_okx_runtime_entry_gate_blocks_inactive_runtime() -> None:
@@ -6003,7 +6071,9 @@ def test_latest_audit_snapshot_serializes_nested_datetimes(
 def test_optional_cloud_model_failure_is_not_local_ml_critical(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(system_audit.settings, "high_risk_review_model", "deepseek-v4.1-flash-expires")
+    monkeypatch.setattr(
+        system_audit.settings, "high_risk_review_model", "deepseek-v4.1-flash-expires"
+    )
     monkeypatch.setattr(
         system_audit.settings,
         "high_risk_review_api_base",

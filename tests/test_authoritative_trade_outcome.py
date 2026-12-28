@@ -9,6 +9,7 @@ import pytest
 import services.authoritative_trade_outcome as authoritative_trade_outcome
 from config.settings import settings
 from db.session import close_db, get_session_ctx, init_db
+from models.decision import AIDecision
 from models.trade import OkxPositionHistory, Order
 from services.authoritative_trade_outcome import (
     AUTHORITATIVE_TRADE_LABEL_VERSION,
@@ -30,7 +31,9 @@ from tests.feature_availability_fixtures import seal_synthetic_feature_availabil
 async def test_stop_loader_uses_own_window_and_exact_close_link(tmp_path, monkeypatch) -> None:
     await close_db()
     monkeypatch.setattr(
-        settings, "database_url", f"sqlite+aiosqlite:///{(tmp_path / 'stop-facts.db').as_posix()}",
+        settings,
+        "database_url",
+        f"sqlite+aiosqlite:///{(tmp_path / 'stop-facts.db').as_posix()}",
     )
     await init_db()
     now = datetime.now(UTC)
@@ -39,11 +42,21 @@ async def test_stop_loader_uses_own_window_and_exact_close_link(tmp_path, monkey
         closed_at = now - timedelta(hours=age)
         opened_at = closed_at - timedelta(hours=1)
         return OkxPositionHistory(
-            mode="paper", row_identity=key, pos_id=key, pos_side="long", side="long",
-            inst_id="BTC-USDT-SWAP", symbol="BTC/USDT", close_order_ids=ids,
-            opened_at=opened_at, updated_at_okx=closed_at,
+            mode="paper",
+            row_identity=key,
+            pos_id=key,
+            pos_side="long",
+            side="long",
+            inst_id="BTC-USDT-SWAP",
+            symbol="BTC/USDT",
+            close_order_ids=ids,
+            opened_at=opened_at,
+            updated_at_okx=closed_at,
             raw_row={
-                "instId": "BTC-USDT-SWAP", "posId": key, "posSide": "long", "type": "2",
+                "instId": "BTC-USDT-SWAP",
+                "posId": key,
+                "posSide": "long",
+                "type": "2",
                 "cTime": str(int(opened_at.timestamp() * 1000)),
                 "uTime": str(int(closed_at.timestamp() * 1000)),
             },
@@ -51,14 +64,24 @@ async def test_stop_loader_uses_own_window_and_exact_close_link(tmp_path, monkey
 
     def stop(key, *, mode="paper", scope="current", side="long"):
         return Order(
-            model_name="okx", execution_mode=mode, symbol="BTC/USDT", side="sell",
-            order_type="market", quantity=0.01, price=99, status="filled",
-            exchange_order_id=key, okx_raw_fills={
+            model_name="okx",
+            execution_mode=mode,
+            symbol="BTC/USDT",
+            side="sell",
+            order_type="market",
+            quantity=0.01,
+            price=99,
+            status="filled",
+            exchange_order_id=key,
+            okx_raw_fills={
                 "protection_execution": {
-                    "actual_side": "sl", "lifecycle_complete": True,
+                    "actual_side": "sl",
+                    "lifecycle_complete": True,
                     "source_authority": "okx_algo_history_plus_fills_history",
-                    "generated_order_id": key, "inst_id": "BTC-USDT-SWAP",
-                    "position_side": side, "stop_loss_slippage_pct": 0.2,
+                    "generated_order_id": key,
+                    "inst_id": "BTC-USDT-SWAP",
+                    "position_side": side,
+                    "stop_loss_slippage_pct": 0.2,
                     "stop_loss_slippage_source": OKX_STOP_LOSS_SLIPPAGE_SOURCE,
                     "stop_loss_slippage_credential_scope": scope,
                 },
@@ -67,24 +90,43 @@ async def test_stop_loader_uses_own_window_and_exact_close_link(tmp_path, monkey
 
     try:
         async with get_session_ctx() as session:
-            session.add_all([
-                history("latest", 1, []),
-                history("within-window", 48, ["valid", "stale-key", "other-mode", "wrong-side"]),
-                history("expired", 73, ["expired-order"]),
-                stop("valid"), stop("stale-key", scope="rotated"), stop("other-mode", mode="live"),
-                stop("wrong-side", side="short"), stop("expired-order"), stop("unlinked"),
-            ])
+            session.add_all(
+                [
+                    history("latest", 1, []),
+                    history(
+                        "within-window", 48, ["valid", "stale-key", "other-mode", "wrong-side"]
+                    ),
+                    history("expired", 73, ["expired-order"]),
+                    stop("valid"),
+                    stop("stale-key", scope="rotated"),
+                    stop("other-mode", mode="live"),
+                    stop("wrong-side", side="short"),
+                    stop("expired-order"),
+                    stop("unlinked"),
+                ]
+            )
         monkeypatch.setattr(authoritative_trade_outcome, "_COMPACT_OUTCOME_REFRESH_BATCH_ROWS", 1)
         actual = await load_authoritative_stop_outcomes(
-            mode="paper", since=now - timedelta(hours=72), credential_scope="current",
+            mode="paper",
+            since=now - timedelta(hours=72),
+            credential_scope="current",
         )
-        assert actual == [{
-            "source": "okx_position_history", "execution_mode": "paper",
-            "symbol": "BTC/USDT", "inst_id": "BTC-USDT-SWAP", "side": "long",
-            "verified_stop_loss_fills": [{
-                "order_id": "valid", "slippage_pct": 0.2, "credential_scope": "current",
-            }],
-        }]
+        assert actual == [
+            {
+                "source": "okx_position_history",
+                "execution_mode": "paper",
+                "symbol": "BTC/USDT",
+                "inst_id": "BTC-USDT-SWAP",
+                "side": "long",
+                "verified_stop_loss_fills": [
+                    {
+                        "order_id": "valid",
+                        "slippage_pct": 0.2,
+                        "credential_scope": "current",
+                    }
+                ],
+            }
+        ]
     finally:
         await close_db()
 
@@ -97,6 +139,8 @@ def test_compact_decision_projection_keeps_training_facts_without_large_payloads
             "feature_local_ai_tools_shadow": {"status": "shadow"},
             "feature_unused_transcript": "x" * 100_000,
             "learning_normal_paper_trade": {"version": "paper-v1"},
+            "runtime_time_series_prediction": {"model": "ignored"},
+            "runtime_ignored_transcript": {"text": "x" * 100_000},
             "learning_unused_transcript": {"text": "x" * 100_000},
         }
     )
@@ -109,7 +153,118 @@ def test_compact_decision_projection_keeps_training_facts_without_large_payloads
         "training_label_contract": {"version": "label-v1"},
         "local_ai_tools_shadow": {"status": "shadow"},
     }
-    assert learning == {"normal_paper_trade": {"version": "paper-v1"}}
+    assert learning == {
+        "normal_paper_trade": {"version": "paper-v1"},
+    }
+    assert len(authoritative_trade_outcome._canonical_json(learning)) < 2_000
+
+
+@pytest.mark.asyncio
+async def test_evaluation_query_recovers_only_linked_specialists(tmp_path, monkeypatch) -> None:
+    await close_db()
+    monkeypatch.setattr(
+        settings, "database_url", f"sqlite+aiosqlite:///{(tmp_path / 'experts.db').as_posix()}"
+    )
+    await init_db()
+    closed = datetime.now(UTC)
+    opened = closed - timedelta(hours=1)
+    result = {"actual_inference": True, "model": "TS", "side": "short"}
+    try:
+        async with get_session_ctx() as session:
+            decision = AIDecision(
+                model_name="ensemble_trader",
+                symbol="ICP/USDT",
+                action="short",
+                confidence=0.5,
+                raw_llm_response={
+                    "local_ai_tools": {
+                        "time_series_prediction": {
+                            "professional_model_shadow": {
+                                "primary_shadow_result": {**result, "prompt": "private"}
+                            }
+                        },
+                        "other": {"prompt": "private"},
+                    },
+                    "unified": {
+                        "transcript": "private",
+                        "local_ai_tools": {"sentiment_analysis": {"model": "sentiment"}},
+                    },
+                    "normal_paper_trade": {"selection_reason": "paper_training_entry"},
+                },
+            )
+            session.add(decision)
+            await session.flush()
+            linked_id = decision.id
+            session.add_all(
+                [
+                    Order(
+                        model_name="ensemble_trader",
+                        execution_mode="paper",
+                        symbol="ICP/USDT",
+                        side="sell",
+                        order_type="market",
+                        quantity=1,
+                        price=2,
+                        status="filled",
+                        exchange_order_id="linked",
+                        decision_id=decision.id,
+                    ),
+                    OkxPositionHistory(
+                        mode="paper",
+                        row_identity="linked",
+                        pos_id="position",
+                        symbol="ICP/USDT",
+                        inst_id="ICP-USDT-SWAP",
+                        pos_side="short",
+                        side="short",
+                        opened_at=opened,
+                        updated_at_okx=closed,
+                        entry_order_ids=["linked"],
+                        raw_row={
+                            "instId": "ICP-USDT-SWAP",
+                            "posId": "position",
+                            "posSide": "short",
+                            "type": "2",
+                            "cTime": str(int(opened.timestamp() * 1000)),
+                            "uTime": str(int(closed.timestamp() * 1000)),
+                        },
+                    ),
+                ]
+            )
+
+        def sample(history, **kwargs):
+            return _sample(
+                decision_id=linked_id, raw_llm_response=kwargs["decision_raw_by_order_id"]["linked"]
+            )
+
+        monkeypatch.setattr(
+            authoritative_trade_outcome, "build_okx_history_training_sample", sample
+        )
+        ordinary = await load_authoritative_trade_outcomes(
+            mode="paper", compact=True, include_decision_evidence=True
+        )
+        outcomes = await load_authoritative_trade_outcomes(
+            include_specialist_evidence=True,
+            mode="paper",
+            compact=True,
+            include_decision_evidence=True,
+        )
+        assert ordinary[0]["outcome_fingerprint"] == outcomes[0]["outcome_fingerprint"]
+        raw = outcomes[0]["raw_llm_response"]
+        assert raw["normal_paper_trade"]["selection_reason"] == "paper_training_entry"
+        assert raw["local_ai_tools"] == {
+            "time_series_prediction": {
+                "professional_model_shadow": {"primary_shadow_result": result}
+            },
+            "sentiment_analysis": {"model": "sentiment"},
+        }
+        assert "private" not in str(raw)
+        assert (
+            "raw_llm_response"
+            not in (await load_authoritative_trade_outcomes(mode="paper", compact=True))[0]
+        )
+    finally:
+        await close_db()
 
 
 @pytest.mark.asyncio
@@ -136,9 +291,7 @@ async def test_stale_compact_outcomes_return_immediately_and_refresh_once(
         authoritative_trade_outcome,
         "_compact_outcome_cache",
         (
-            time.monotonic()
-            - authoritative_trade_outcome._COMPACT_OUTCOME_CACHE_TTL_SECONDS
-            - 1,
+            time.monotonic() - authoritative_trade_outcome._COMPACT_OUTCOME_CACHE_TTL_SECONDS - 1,
             [{"outcome_id": "cached", "execution_mode": "paper"}],
         ),
     )
@@ -191,9 +344,7 @@ async def test_failed_stale_compact_refresh_uses_backoff_and_keeps_cache(
         authoritative_trade_outcome,
         "_compact_outcome_cache",
         (
-            time.monotonic()
-            - authoritative_trade_outcome._COMPACT_OUTCOME_CACHE_TTL_SECONDS
-            - 1,
+            time.monotonic() - authoritative_trade_outcome._COMPACT_OUTCOME_CACHE_TTL_SECONDS - 1,
             [{"outcome_id": "cached", "execution_mode": "paper"}],
         ),
     )
@@ -245,8 +396,10 @@ async def test_cold_outcome_cache_backoff_does_not_start_database_query(monkeypa
     monkeypatch.setattr(
         authoritative_trade_outcome, "_compact_outcome_refresh_failed_until", time.monotonic() + 60
     )
+
     def fail_create(_coroutine):
         raise AssertionError("cold cache backoff must not start another refresh")
+
     monkeypatch.setattr(authoritative_trade_outcome.asyncio, "create_task", fail_create)
     assert await load_authoritative_trade_outcomes(mode="paper", compact=True) == []
 
@@ -264,16 +417,19 @@ def test_compact_decision_projection_keeps_contract_without_full_snapshot() -> N
     }
     compact_row = SimpleNamespace(
         _mapping={
-            **{f"learning_{key}": learning.get(key) for key in (
-                "normal_paper_trade",
-                "paper_exploration",
-                "paper_training",
-                "paper_bootstrap_canary",
-                "production_trade_gate",
-                "live_rules_canary_signal",
-                "model_shadow_decision",
-                "profit_risk_sizing",
-            )},
+            **{
+                f"learning_{key}": learning.get(key)
+                for key in (
+                    "normal_paper_trade",
+                    "paper_exploration",
+                    "paper_training",
+                    "paper_bootstrap_canary",
+                    "production_trade_gate",
+                    "live_rules_canary_signal",
+                    "model_shadow_decision",
+                    "profit_risk_sizing",
+                )
+            },
         }
     )
     full_row = SimpleNamespace(_mapping={"decision_learning_snapshot": learning})
@@ -350,7 +506,8 @@ def _sample(**overrides):
     }
     features = {"current_price": 2.167}
     seal_synthetic_feature_availability(
-        features, decision_at=datetime(2026, 7, 14, 0, 0, 10, tzinfo=UTC),
+        features,
+        decision_at=datetime(2026, 7, 14, 0, 0, 10, tzinfo=UTC),
     )
     sample["features"] = features
     sample.update(overrides)
@@ -386,9 +543,7 @@ def test_real_outcome_has_stable_identity_and_shadow_is_counterfactual_only() ->
     second = build_authoritative_trade_outcome(
         _sample(), reflection=_reflection(), shadow_rows=[shadow]
     )
-    without_reflection = build_authoritative_trade_outcome(
-        _sample(), shadow_rows=[shadow]
-    )
+    without_reflection = build_authoritative_trade_outcome(_sample(), shadow_rows=[shadow])
 
     assert first["outcome_version"] == AUTHORITATIVE_TRADE_OUTCOME_VERSION
     assert first["outcome_id"] == second["outcome_id"]
@@ -409,9 +564,7 @@ def test_outcome_attribution_preserves_unknowns_and_measures_tail_execution() ->
     assert attribution["direction_error"]["contribution_usdt"] is None
     assert attribution["unknown_components_are_zero"] is False
     assert attribution["position_size_excess"]["contribution_usdt"] == -14.0
-    assert attribution["execution_slippage"]["contribution_usdt"] == pytest.approx(
-        -44.270858925
-    )
+    assert attribution["execution_slippage"]["contribution_usdt"] == pytest.approx(-44.270858925)
 
 
 def test_missing_optional_reflection_does_not_block_authoritative_label() -> None:
@@ -447,12 +600,10 @@ def test_demo_and_live_share_one_fee_after_label_schema() -> None:
     assert live["execution_mode"] == "live"
     assert paper_label["version"] == AUTHORITATIVE_TRADE_LABEL_VERSION
     assert set(paper_label) == set(live_label)
-    assert paper_label["net_return_after_all_cost_pct"] == live_label[
-        "net_return_after_all_cost_pct"
-    ]
-    assert paper_label["realized_net_pnl_usdt"] == live_label[
-        "realized_net_pnl_usdt"
-    ]
+    assert (
+        paper_label["net_return_after_all_cost_pct"] == live_label["net_return_after_all_cost_pct"]
+    )
+    assert paper_label["realized_net_pnl_usdt"] == live_label["realized_net_pnl_usdt"]
 
 
 def test_complete_outcome_is_the_training_manifest_identity() -> None:
@@ -556,9 +707,7 @@ async def test_authoritative_loader_deduplicates_legacy_and_canonical_history_ro
                     ),
                     OkxPositionHistory(
                         **common,
-                        row_identity=(
-                            "paper|ICP-USDT-SWAP|dedupe-pos|short|1782579311213"
-                        ),
+                        row_identity=("paper|ICP-USDT-SWAP|dedupe-pos|short|1782579311213"),
                     ),
                 ]
             )
@@ -653,10 +802,17 @@ async def test_position_history_loader_filters_evaluation_window_in_sql(
         }
         async with get_session_ctx() as session:
             through = await load_okx_position_history_records(
-                session, mode="paper", since=cutoff, until=cutoff + timedelta(hours=2), limit=1,
+                session,
+                mode="paper",
+                since=cutoff,
+                until=cutoff + timedelta(hours=2),
+                limit=1,
             )
             empty = await load_okx_position_history_records(
-                session, mode="paper", since=cutoff, until=cutoff + timedelta(hours=1),
+                session,
+                mode="paper",
+                since=cutoff,
+                until=cutoff + timedelta(hours=1),
             )
         assert [record.pos_id for record in through] == ["recent-update"]
         assert empty == []

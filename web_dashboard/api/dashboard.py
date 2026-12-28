@@ -17,7 +17,7 @@ from types import SimpleNamespace
 from typing import Any, overload
 
 import structlog
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 
 from config.settings import (
     ENSEMBLE_TRADER_NAME,
@@ -260,13 +260,13 @@ _dashboard_closed_ledger_refresh_tasks: dict[tuple[Any, ...], asyncio.Task[Any]]
 _DASHBOARD_ML_STATUS_CACHE_TTL_SECONDS = 20.0
 _DASHBOARD_SUMMARY_CACHE_TTL_SECONDS = 5.0
 _DASHBOARD_SUMMARY_REFRESH_WAIT_SECONDS = 3.0
+_DASHBOARD_SUMMARY_STALE_CACHE_TTL_SECONDS = _DASHBOARD_OPEN_POSITION_SNAPSHOT_STALE_TTL_SECONDS
 _DECISION_REASON_RECOVERY = DecisionReasonRecoveryPolicy()
 _model_observability_refresh_task: asyncio.Task[Any] | None = None
-_dashboard_model_observability_section_refresh_tasks: dict[
-    tuple[Any, ...], asyncio.Task[Any]
-] = {}
+_dashboard_model_observability_section_refresh_tasks: dict[tuple[Any, ...], asyncio.Task[Any]] = {}
 _dashboard_expert_memory_refresh_tasks: dict[tuple[Any, ...], asyncio.Task[Any]] = {}
 _dashboard_summary_refresh_tasks: dict[tuple[Any, ...], asyncio.Task[Any]] = {}
+_dashboard_summary_stale_cache: dict[tuple[Any, ...], tuple[datetime, Any]] = {}
 _dashboard_model_contribution_stats_refresh_tasks: dict[tuple[Any, ...], asyncio.Task[Any]] = {}
 
 
@@ -724,10 +724,15 @@ def _clear_dashboard_heavy_cache(*names: str) -> None:
         wanted.add("pending-closed-position-ledger")
     if not wanted:
         _dashboard_heavy_cache.clear()
+        _dashboard_summary_stale_cache.clear()
         return
     for key in list(_dashboard_heavy_cache):
         if key and key[0] in wanted:
             _dashboard_heavy_cache.pop(key, None)
+    if "dashboard-summary" in wanted:
+        for key in list(_dashboard_summary_stale_cache):
+            if key and key[0] == "dashboard-summary":
+                _dashboard_summary_stale_cache.pop(key, None)
     for key, task in list(_dashboard_closed_ledger_refresh_tasks.items()):
         if key and key[0] in wanted:
             if not task.done():
@@ -1379,8 +1384,7 @@ def _analysis_pre_expert_skip(raw: dict[str, Any]) -> dict[str, Any]:
     position_fast_scan = _safe_dict(raw.get("position_fast_scan"))
     if (
         position_fast_scan.get("skipped_llm")
-        or str(position_fast_scan.get("phase") or "").strip().lower()
-        == "position_fast_scan"
+        or str(position_fast_scan.get("phase") or "").strip().lower() == "position_fast_scan"
     ):
         return {
             "skipped": True,
@@ -1452,9 +1456,7 @@ def _analysis_missing_expert_status(
 
     slot = _safe_dict(quality_slots.get(expert_name))
     slot_status = str(slot.get("status") or "").lower()
-    timing_status = str(
-        _safe_dict(timings_by_name.get(expert_name)).get("status") or ""
-    ).lower()
+    timing_status = str(_safe_dict(timings_by_name.get(expert_name)).get("status") or "").lower()
     failure_reason = str(failures_by_name.get(expert_name) or "").lower()
     attempted = expert_name in attempted_names or slot.get("attempted") is True
     if pre_expert_skip.get("skipped"):
@@ -1462,10 +1464,15 @@ def _analysis_missing_expert_status(
     if slot_status in {"circuit_breaker_deferred", "analysis_budget_deferred"} or (
         timing_status in {"circuit_breaker_deferred", "analysis_budget_deferred"}
     ):
-        return timing_status if timing_status in {
-            "circuit_breaker_deferred",
-            "analysis_budget_deferred",
-        } else slot_status
+        return (
+            timing_status
+            if timing_status
+            in {
+                "circuit_breaker_deferred",
+                "analysis_budget_deferred",
+            }
+            else slot_status
+        )
     if ensemble_timed_out:
         return "ensemble_timeout"
     if slot_status == "timeout" or timing_status in {"timeout", "timeout_fallback"}:
@@ -2470,17 +2477,19 @@ async def _execution_open_position_metrics(mode: str) -> tuple[list[Any], dict[s
         "open_count": len(fallback_margin_by_key) if exchange_temporarily_unavailable else 0,
         "unrealized_pnl": (
             float(sum(fallback_unrealized_by_key.values()))
-            if exchange_temporarily_unavailable else 0.0
+            if exchange_temporarily_unavailable
+            else 0.0
         ),
         "used_margin": (
-            float(sum(fallback_margin_by_key.values()))
-            if exchange_temporarily_unavailable else 0.0
+            float(sum(fallback_margin_by_key.values())) if exchange_temporarily_unavailable else 0.0
         ),
     }
 
 
 async def _get_execution_pnl_summary(
-    mode: str, *, balance_snapshot: dict[str, Any] | None = None,
+    mode: str,
+    *,
+    balance_snapshot: dict[str, Any] | None = None,
 ) -> dict:
     """Return official trading PnL and separate account-equity movement."""
     from db.repositories.trade_repo import TradeRepository
@@ -2774,7 +2783,8 @@ def _build_execution_account_status(
     position_cache = _dashboard_okx_position_cache.get(mode)
     position_as_of = position_cache[0] if position_cache else None
     positions_stale = bool(
-        position_as_of and (datetime.now(UTC) - position_as_of).total_seconds()
+        position_as_of
+        and (datetime.now(UTC) - position_as_of).total_seconds()
         > _DASHBOARD_OKX_POSITION_CACHE_TTL_SECONDS
     )
     payload = {
@@ -2837,11 +2847,14 @@ def _build_execution_account_status(
         "today_equity_baseline_source": pnl_summary.get("today_equity_baseline_source"),
         "today_snapshot_date": pnl_summary.get("today_snapshot_date"),
         "phase3_equity_pnl": (
-            _safe_float(pnl_summary.get("phase3_equity_pnl"), None) if okx_balance_available else None
+            _safe_float(pnl_summary.get("phase3_equity_pnl"), None)
+            if okx_balance_available
+            else None
         ),
         "phase3_equity_pnl_pct": (
             _safe_float(pnl_summary.get("phase3_equity_pnl_pct"), None)
-            if okx_balance_available else None
+            if okx_balance_available
+            else None
         ),
         "phase3_equity_baseline": _safe_float(pnl_summary.get("phase3_equity_baseline"), None),
         "phase3_equity_baseline_at": pnl_summary.get("phase3_equity_baseline_at"),
@@ -3073,7 +3086,9 @@ def _humanize_expert_failure(reason: str | None) -> str:
     if "429" in lower or "rate limit" in lower or "too many requests" in lower:
         return "接口限流，本轮没有返回结果。"
     if "shared batch" in lower or "batch connection retry" in lower:
-        return "共享模型批量请求传输失败；这是本轮一次共享请求的故障，不代表各个专家模型分别不可用。"
+        return (
+            "共享模型批量请求传输失败；这是本轮一次共享请求的故障，不代表各个专家模型分别不可用。"
+        )
     if "connect" in lower or "connection" in lower or "network" in lower:
         return "模型接口连接失败，本轮没有返回结果。"
     return "模型调用失败，本轮没有返回结果。"
@@ -4055,9 +4070,9 @@ async def _get_dashboard_open_position_evidence_snapshot(
         cached_at, cached_positions, cached_inventory = cached
         age_seconds = (datetime.now(UTC) - cached_at).total_seconds()
         if age_seconds <= _DASHBOARD_OPEN_POSITION_EVIDENCE_CACHE_TTL_SECONDS:
-            return _merge_dashboard_position_evidence(
-                positions, cached_positions
-            ), copy.deepcopy(cached_inventory)
+            return _merge_dashboard_position_evidence(positions, cached_positions), copy.deepcopy(
+                cached_inventory
+            )
         if age_seconds <= _DASHBOARD_OPEN_POSITION_EVIDENCE_STALE_TTL_SECONDS:
             _start_dashboard_open_position_evidence_refresh(cache_key, positions, mode=mode)
             stale_positions = _merge_dashboard_position_evidence(positions, cached_positions)
@@ -4130,10 +4145,13 @@ async def _fetch_dashboard_okx_positions(selected_mode: str) -> list[dict[str, A
         cached_at, cached_text, cached_executor_identity = cached_error
         if (
             cached_executor_identity is executor_identity
-            and (now - cached_at).total_seconds()
-            <= _DASHBOARD_OKX_POSITION_ERROR_CACHE_TTL_SECONDS
+            and (now - cached_at).total_seconds() <= _DASHBOARD_OKX_POSITION_ERROR_CACHE_TTL_SECONDS
         ):
-            if cached and cached[2] is executor_identity and _usable_dashboard_position_cache(cached[0]):
+            if (
+                cached
+                and cached[2] is executor_identity
+                and _usable_dashboard_position_cache(cached[0])
+            ):
                 return copy.deepcopy(cached[1])
             raise RuntimeError(cached_text)
     if cached:
@@ -4168,7 +4186,11 @@ async def _fetch_dashboard_okx_positions(selected_mode: str) -> list[dict[str, A
             _dashboard_okx_error_text(exc, resource="positions"),
             executor_identity,
         )
-        if cached and cached[2] is executor_identity and _usable_dashboard_position_cache(cached[0]):
+        if (
+            cached
+            and cached[2] is executor_identity
+            and _usable_dashboard_position_cache(cached[0])
+        ):
             return copy.deepcopy(cached[1])
         raise
     try:
@@ -4190,7 +4212,11 @@ async def _fetch_dashboard_okx_positions(selected_mode: str) -> list[dict[str, A
                 and (now - cached_at).total_seconds()
                 <= _DASHBOARD_OKX_POSITION_ERROR_CACHE_TTL_SECONDS
             ):
-                if cached and cached[2] is executor_identity and _usable_dashboard_position_cache(cached[0]):
+                if (
+                    cached
+                    and cached[2] is executor_identity
+                    and _usable_dashboard_position_cache(cached[0])
+                ):
                     return copy.deepcopy(cached[1])
                 raise RuntimeError(cached_text)
 
@@ -4205,7 +4231,11 @@ async def _fetch_dashboard_okx_positions(selected_mode: str) -> list[dict[str, A
                 _dashboard_okx_error_text(exc, resource="持仓"),
                 executor_identity,
             )
-            if cached and cached[2] is executor_identity and _usable_dashboard_position_cache(cached[0]):
+            if (
+                cached
+                and cached[2] is executor_identity
+                and _usable_dashboard_position_cache(cached[0])
+            ):
                 return copy.deepcopy(cached[1])
             raise
 
@@ -4569,9 +4599,7 @@ async def _dashboard_closed_position_ledger_rows(
     stale_reason: str | None = None
     force_sync_rebuild = False
     watermark_advanced = bool(
-        cached is not None
-        and history_watermark is not None
-        and cached[0] < history_watermark
+        cached is not None and history_watermark is not None and cached[0] < history_watermark
     )
     if watermark_advanced and not serve_stale:
         _dashboard_heavy_cache.pop(cache_key, None)
@@ -4627,9 +4655,7 @@ async def _dashboard_closed_position_ledger_rows(
             persisted_at, persisted_payload = persisted
             _dashboard_heavy_cache[cache_key] = (persisted_at, persisted_payload)
             age_seconds = max((datetime.now(UTC) - persisted_at).total_seconds(), 0.0)
-            watermark_advanced = (
-                history_watermark is not None and persisted_at < history_watermark
-            )
+            watermark_advanced = history_watermark is not None and persisted_at < history_watermark
             if watermark_advanced:
                 stale_reason = "okx_history_watermark_advanced"
             elif age_seconds > _DASHBOARD_CLOSED_LEDGER_CACHE_TTL_SECONDS:
@@ -6614,7 +6640,9 @@ def _dashboard_order_exchange_id_index(
 ) -> dict[str, list[tuple[int, Any]]]:
     index: dict[str, list[tuple[int, Any]]] = {}
     for position, order in enumerate(order_rows):
-        for order_id in _dashboard_split_exchange_order_ids(getattr(order, "exchange_order_id", None)):
+        for order_id in _dashboard_split_exchange_order_ids(
+            getattr(order, "exchange_order_id", None)
+        ):
             index.setdefault(order_id, []).append((position, order))
     return index
 
@@ -7780,7 +7808,8 @@ async def _build_open_position_market_snapshot(mode: str | None = None) -> dict[
         ticker_overrides=tickers,
     )
     open_positions = [
-        position for position in open_positions
+        position
+        for position in open_positions
         if _normalize_dashboard_symbol(position.get("symbol")) in open_symbols
     ]
     if open_positions:
@@ -8593,9 +8622,7 @@ async def get_ml_signal_status():
             timeout_seconds=_DASHBOARD_ML_STATUS_TIMEOUT_SECONDS,
             label="dashboard ML status",
         )
-        if not _ml_signal_status_is_cacheable(payload) and isinstance(
-            stale_snapshot, dict
-        ):
+        if not _ml_signal_status_is_cacheable(payload) and isinstance(stale_snapshot, dict):
             stale = dict(stale_snapshot)
             stale.update(
                 {
@@ -8772,7 +8799,10 @@ async def get_local_ai_tools_status():
                     _log_dashboard_fallback("local ai trade cursor fallback", exc)
                     return 0
 
-            completed_shadow_count, completed_trade_count = await _await_dashboard_operation_bounded(
+            (
+                completed_shadow_count,
+                completed_trade_count,
+            ) = await _await_dashboard_operation_bounded(
                 asyncio.gather(
                     _shadow_count_for_dashboard(),
                     _trade_count_for_dashboard(),
@@ -8853,20 +8883,16 @@ async def get_local_ai_tools_status():
             row
             for model_id in LOCAL_AI_TOOL_MODEL_IDS
             for row in [scheduler_models.get(model_id)]
-            if isinstance(row, dict)
-            and (
-                training_timeline(row).get("latest_training_attempt_at")
-            )
+            if isinstance(row, dict) and (training_timeline(row).get("latest_training_attempt_at"))
         ]
         attempt_rows.sort(
-            key=lambda row: str(
-                training_timeline(row).get("latest_training_attempt_at")
-                or ""
-            ),
+            key=lambda row: str(training_timeline(row).get("latest_training_attempt_at") or ""),
             reverse=True,
         )
         latest_attempt_row = attempt_rows[0] if attempt_rows else None
-        latest_result = latest_row.get("last_successful_result") if isinstance(latest_row, dict) else {}
+        latest_result = (
+            latest_row.get("last_successful_result") if isinstance(latest_row, dict) else {}
+        )
         if not isinstance(latest_result, dict) and latest_row:
             result = latest_row.get("last_result")
             latest_result = result if isinstance(result, dict) and result.get("trained") else {}
@@ -8885,10 +8911,14 @@ async def get_local_ai_tools_status():
         challenger_pointer = artifact_pointers.get("challenger")
         challenger_pointer = challenger_pointer if isinstance(challenger_pointer, dict) else {}
         latest_artifact_version = (
-            challenger_pointer.get("version")
-            if challenger_pointer.get("available") is True
-            else None
-        ) or latest_result.get("artifact_version") or None
+            (
+                challenger_pointer.get("version")
+                if challenger_pointer.get("available") is True
+                else None
+            )
+            or latest_result.get("artifact_version")
+            or None
+        )
         status["latest_training"] = {
             "state": latest_row.get("state") if latest_row else None,
             "trained_at": latest_row.get("last_successful_training_at") if latest_row else None,
@@ -8901,8 +8931,7 @@ async def get_local_ai_tools_status():
             "promotion_blocked": bool(
                 latest_result.get("challenger_rejected")
                 or latest_result.get("reason") == "trained_challenger_rejected"
-                or
-                latest_result.get("promotion_ready") is False
+                or latest_result.get("promotion_ready") is False
                 or latest_result.get("live_ml_ready") is False
                 or latest_governance.get("blocked_reason_count")
             ),
@@ -8913,7 +8942,8 @@ async def get_local_ai_tools_status():
             latest_row.get("last_successful_training_at") if latest_row else None
         )
         check_rows = [
-            row for model_id in LOCAL_AI_TOOL_MODEL_IDS
+            row
+            for model_id in LOCAL_AI_TOOL_MODEL_IDS
             for row in [scheduler_models.get(model_id)]
             if isinstance(row, dict) and row.get("last_check_at")
         ]
@@ -8921,8 +8951,10 @@ async def get_local_ai_tools_status():
         if latest_check:
             check_timeline = training_timeline(latest_check)
             for field in (
-                "latest_training_check_at", "latest_training_check_state",
-                "latest_training_check_reason", "latest_training_next_check_at",
+                "latest_training_check_at",
+                "latest_training_check_state",
+                "latest_training_check_reason",
+                "latest_training_next_check_at",
             ):
                 status[field] = check_timeline[field]
         status["latest_training_data_quality_version"] = latest_quality_version
@@ -8931,7 +8963,6 @@ async def get_local_ai_tools_status():
             latest_row.get("last_successful_training_at") if latest_row else None
         )
     return _compact_local_ai_tools_status_for_dashboard(status)
-
 
 
 # The section implementations live in a dedicated reader module.  Keep these
@@ -9059,10 +9090,14 @@ async def _build_model_observability_snapshot(
         task = ensure_refresh_task()
         try:
             value = await asyncio.shield(task)
-            return value if isinstance(value, dict) else {
-                "status": "error",
-                "degraded_reason": f"{name}_invalid",
-            }
+            return (
+                value
+                if isinstance(value, dict)
+                else {
+                    "status": "error",
+                    "degraded_reason": f"{name}_invalid",
+                }
+            )
         except asyncio.CancelledError:
             raise
         except Exception as exc:
@@ -9864,8 +9899,7 @@ async def collect_continuous_observation_metrics() -> dict[str, Any]:
             ("analysis", analysis),
             ("data", data),
         )
-        if isinstance(value, dict)
-        and str(value.get("status") or "").lower() == "deferred"
+        if isinstance(value, dict) and str(value.get("status") or "").lower() == "deferred"
     ]
     if reasons:
         metrics["collection_errors"] = ";".join(reasons)[:300]
@@ -10018,7 +10052,8 @@ async def _build_dashboard_summary() -> dict[str, Any]:
     market_state = await _build_open_position_market_snapshot(selected_mode)
 
     pnl_summary = await _get_execution_pnl_summary(
-        selected_mode, balance_snapshot=okx_account or {},
+        selected_mode,
+        balance_snapshot=okx_account or {},
     )
     execution_account = _build_execution_account_status(
         selected_mode,
@@ -10050,17 +10085,48 @@ async def _build_dashboard_summary() -> dict[str, Any]:
 
 async def _refresh_dashboard_summary_cache(key: tuple[Any, ...]) -> None:
     try:
-        await _dashboard_heavy_cached(
+        cached_entry = _dashboard_heavy_cache.get(key)
+        if cached_entry is not None:
+            cached_at, cached_payload = cached_entry
+            age_seconds = max((datetime.now(UTC) - cached_at).total_seconds(), 0.0)
+            if age_seconds <= _DASHBOARD_SUMMARY_STALE_CACHE_TTL_SECONDS:
+                _dashboard_summary_stale_cache[key] = (
+                    cached_at,
+                    copy.deepcopy(cached_payload),
+                )
+        payload = await _dashboard_heavy_cached(
             key,
             _build_dashboard_summary,
             ttl_seconds=_DASHBOARD_SUMMARY_CACHE_TTL_SECONDS,
         )
+        if isinstance(payload, dict) and payload.get("status") not in {"warming", "deferred"}:
+            _dashboard_summary_stale_cache[key] = (
+                datetime.now(UTC),
+                copy.deepcopy(payload),
+            )
     except asyncio.CancelledError:
         raise
     except Exception as exc:
         _log_dashboard_fallback("dashboard summary background refresh failed", exc)
     finally:
         _dashboard_summary_refresh_tasks.pop(key, None)
+
+
+def _dashboard_summary_from_stale_cache(
+    key: tuple[Any, ...],
+    cached_at: datetime,
+    cached_payload: Any,
+    *,
+    refresh_in_background: bool,
+) -> dict[str, Any]:
+    stale_payload = copy.deepcopy(cached_payload)
+    stale_payload["cache"] = {
+        "hit": True,
+        "stale": True,
+        "refresh_in_background": refresh_in_background,
+        "age_seconds": round(max((datetime.now(UTC) - cached_at).total_seconds(), 0.0), 3),
+    }
+    return stale_payload
 
 
 def _start_dashboard_summary_refresh(key: tuple[Any, ...]) -> asyncio.Task[Any]:
@@ -10112,6 +10178,28 @@ async def get_dashboard_summary(request: Request = None):
         age = max((datetime.now(UTC) - cached_at).total_seconds(), 0.0)
         if age <= _DASHBOARD_SUMMARY_CACHE_TTL_SECONDS:
             return sanitize_payload(cached_payload)
+        if age <= _DASHBOARD_SUMMARY_STALE_CACHE_TTL_SECONDS:
+            _dashboard_summary_stale_cache[key] = (
+                cached_at,
+                copy.deepcopy(cached_payload),
+            )
+        else:
+            _dashboard_summary_stale_cache.pop(key, None)
+        cached_error = _dashboard_heavy_cache.get(key)
+        if (
+            cached_error is not None
+            and cached_error[0] == cached_at
+            and isinstance(cached_error[1], dict)
+            and cached_error[1].get("status") in {"warming", "deferred"}
+        ):
+            cached_payload = copy.deepcopy(cached_error[1])
+            cached_payload["cache"] = {
+                "hit": True,
+                "stale": True,
+                "refresh_in_background": True,
+                "age_seconds": round(age, 3),
+            }
+            return sanitize_payload(cached_payload)
         refresh_task = _start_dashboard_summary_refresh(key)
         refreshed = await _wait_for_dashboard_refresh(
             refresh_task,
@@ -10131,6 +10219,33 @@ async def get_dashboard_summary(request: Request = None):
             "age_seconds": round(age, 3),
         }
         return sanitize_payload(stale_payload)
+    stale_entry = _dashboard_summary_stale_cache.get(key)
+    if stale_entry is not None:
+        stale_at, stale_payload = stale_entry
+        stale_age = max((datetime.now(UTC) - stale_at).total_seconds(), 0.0)
+        if stale_age <= _DASHBOARD_SUMMARY_STALE_CACHE_TTL_SECONDS:
+            existing_refresh = _dashboard_summary_refresh_tasks.get(key)
+            refresh_was_in_progress = existing_refresh is not None and not existing_refresh.done()
+            refresh_task = _start_dashboard_summary_refresh(key)
+            if not refresh_was_in_progress:
+                refreshed = await _wait_for_dashboard_refresh(
+                    refresh_task,
+                    timeout_seconds=_DASHBOARD_SUMMARY_REFRESH_WAIT_SECONDS,
+                )
+                if refreshed:
+                    refreshed_entry = _dashboard_heavy_cache.get(key)
+                    if refreshed_entry is not None and refreshed_entry[0] > stale_at:
+                        return sanitize_payload(refreshed_entry[1])
+            return sanitize_payload(
+                _dashboard_summary_from_stale_cache(
+                    key,
+                    stale_at,
+                    stale_payload,
+                    refresh_in_background=not refresh_task.done(),
+                )
+            )
+        _dashboard_summary_stale_cache.pop(key, None)
+
     refresh_task = _start_dashboard_summary_refresh(key)
     refreshed = await _wait_for_dashboard_refresh(
         refresh_task,
@@ -11210,9 +11325,9 @@ def _opening_funnel_is_analysis_only(
 def _opening_funnel_analysis_type(row: Any, raw: dict[str, Any]) -> str:
     """Normalize new and legacy decision rows to the single funnel protocol."""
 
-    explicit = str(
-        getattr(row, "analysis_type", None) or raw.get("analysis_type") or ""
-    ).strip().lower()
+    explicit = (
+        str(getattr(row, "analysis_type", None) or raw.get("analysis_type") or "").strip().lower()
+    )
     if explicit in {"position", "position_review", "holding", "holdings"}:
         return "position"
     if explicit in {"market", "market_scan", "symbol_scan", "entry_candidate"}:
@@ -11463,9 +11578,7 @@ async def _build_opening_funnel_payload(
             )
             if funnel_reason:
                 entry_funnel_reasons[funnel_reason] += 1
-                hold_reason_buckets[funnel_reason] = (
-                    hold_reason_buckets.get(funnel_reason, 0) + 1
-                )
+                hold_reason_buckets[funnel_reason] = hold_reason_buckets.get(funnel_reason, 0) + 1
                 reason_bucket = {
                     "no_candidate": "waiting_queue",
                     "insufficient_evidence": "evidence_gate",
@@ -11496,8 +11609,7 @@ async def _build_opening_funnel_payload(
                                 "confidence": row.confidence,
                                 "reason_bucket": reason_bucket,
                                 "funnel_reason": funnel_reason,
-                                "reason": _display_execution_reason(row, None)
-                                or funnel_reason,
+                                "reason": _display_execution_reason(row, None) or funnel_reason,
                                 "has_order": False,
                                 "is_hold": True,
                             }
@@ -12058,13 +12170,9 @@ async def _get_analysis_records_uncached(
             }
         )
         attempted_names.update(
-            name
-            for name, slot in quality_slots.items()
-            if slot.get("attempted") is True
+            name for name, slot in quality_slots.items() if slot.get("attempted") is True
         )
-        attempted_experts = [
-            name for name in expected_expert_names if name in attempted_names
-        ]
+        attempted_experts = [name for name in expected_expert_names if name in attempted_names]
         fast_scan_payload = _safe_dict(raw.get("position_fast_scan"))
         ensemble_timed_out = pre_expert_skip.get("kind") == "ensemble_timeout"
         quality_attempted_count_present = "attempted_expert_count" in analysis_quality
@@ -12077,9 +12185,7 @@ async def _get_analysis_records_uncached(
             if pre_expert_skip.get("skipped")
             else max(contract_attempted_count, len(attempted_names))
         )
-        has_explicit_attempt_flags = any(
-            "attempted" in slot for slot in quality_slots.values()
-        )
+        has_explicit_attempt_flags = any("attempted" in slot for slot in quality_slots.values())
         attempt_evidence_status = (
             "complete"
             if pre_expert_skip.get("skipped")
@@ -12119,7 +12225,9 @@ async def _get_analysis_records_uncached(
                         _humanize_expert_failure(
                             str(_safe_dict(quality_slots.get(e["expert_name"])).get("reason") or "")
                         )
-                        if str(_safe_dict(quality_slots.get(e["expert_name"])).get("reason") or "").strip()
+                        if str(
+                            _safe_dict(quality_slots.get(e["expert_name"])).get("reason") or ""
+                        ).strip()
                         else ""
                     )
                     or (
@@ -12177,7 +12285,9 @@ async def _get_analysis_records_uncached(
         receipt_status = _safe_dict(raw.get("execution_result")).get("status")
         if include_detail and receipt_status:
             execution = build_execution_trace(
-                raw, order_status=receipt_status, fallback_reason=display_execution_reason or "",
+                raw,
+                order_status=receipt_status,
+                fallback_reason=display_execution_reason or "",
             )["final_result"]
             execution_outcome_label = EXECUTION_OUTCOME_LABELS.get(execution["status"])
             if execution_outcome_label or (
@@ -13861,9 +13971,7 @@ async def _generate_training_effectiveness_report(*, mode: str) -> None:
                 stage="dashboard",
             )
             preserved["latest_preserved"] = True
-            preserved["latest_preserved_reason"] = (
-                "candidate_report_has_no_authoritative_samples"
-            )
+            preserved["latest_preserved_reason"] = "candidate_report_has_no_authoritative_samples"
             preserved["candidate_report_id"] = report.get("report_id")
             failure_path = generation_failure_report_path(
                 data_dir=settings.data_dir, mode=selected_mode
@@ -14097,8 +14205,7 @@ async def _get_expert_memories_uncached(
             }
         )
     complete_outcome_count = sum(
-        item.get("outcome_complete") is True
-        and item.get("trade_fact_trusted") is True
+        item.get("outcome_complete") is True and item.get("trade_fact_trusted") is True
         for item in outcomes
     )
     shadow_sample_count = sum(len(item.get("counterfactual_evidence") or []) for item in outcomes)
@@ -14487,11 +14594,25 @@ async def get_account_balance():
 
 @router.get("/dashboard/pnl-history")
 async def get_pnl_history(mode: str | None = None):
-    """PnL equity curve history for each model."""
+    """Return authoritative OKX equity history or a retryable database error."""
     selected_mode = (
         "live" if mode == "live" else "paper" if mode == "paper" else mode_manager.mode.value
     )
-    okx_history = await _build_okx_equity_pnl_history(selected_mode)
+    try:
+        okx_history = await _build_okx_equity_pnl_history(selected_mode)
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        _log_dashboard_fallback(
+            "OKX equity history database read failed",
+            exc,
+            mode=selected_mode,
+        )
+        raise HTTPException(
+            status_code=503,
+            detail="权益曲线暂时无法读取，系统会自动重试。",
+            headers={"Retry-After": "5"},
+        ) from exc
     return {"history": _format_okx_equity_pnl_history(okx_history)}
 
 
@@ -14508,9 +14629,7 @@ async def get_daily_pnl_records(mode: str | None = None, days: int = 30):
     cache_key = ("daily-pnl", selected_mode, capped_days)
     cached = _dashboard_heavy_cache.get(cache_key)
     persisted = _load_dashboard_daily_pnl_snapshot(mode=selected_mode, days=capped_days)
-    if persisted is not None and (
-        cached is None or persisted[0] > cached[0]
-    ):
+    if persisted is not None and (cached is None or persisted[0] > cached[0]):
         cached = persisted
         _dashboard_heavy_cache[cache_key] = persisted
 
@@ -14580,7 +14699,10 @@ def _dashboard_daily_pnl_snapshot_obsolete(
 ) -> bool:
     from services.okx_position_history_store import load_okx_position_history_watermark
 
-    if payload.get("end_date") and payload["end_date"] != datetime.now(BEIJING_TZ).date().isoformat():
+    if (
+        payload.get("end_date")
+        and payload["end_date"] != datetime.now(BEIJING_TZ).date().isoformat()
+    ):
         return True
     watermark = load_okx_position_history_watermark(mode)
     return watermark is not None and saved_at < watermark
@@ -15218,9 +15340,7 @@ async def _build_daily_pnl_records(mode: str | None = None, days: int = 30):
         "daily_total_pnl_formula": (
             "daily_settled_profit + daily_settled_loss + current_unsettled_pnl"
         ),
-        "cumulative_total_pnl_formula": (
-            "cumulative_realized_pnl + current_unsettled_pnl"
-        ),
+        "cumulative_total_pnl_formula": ("cumulative_realized_pnl + current_unsettled_pnl"),
         "read_scope": {
             "order_window_start": start_utc.isoformat(),
             "order_scan_limit": _DASHBOARD_DAILY_PNL_MAX_ORDER_ROWS,
@@ -15430,13 +15550,15 @@ async def _build_okx_equity_pnl_history(mode: str) -> dict[str, list[dict]]:
                 .limit(500)
             )
             rows = list(result.scalars().all())
+    except asyncio.CancelledError:
+        raise
     except Exception as exc:
         _log_dashboard_fallback(
             "OKX equity history database fallback",
             exc,
             mode=selected_mode,
         )
-        return {}
+        raise
 
     if not rows:
         return {}

@@ -860,9 +860,7 @@ async def test_continuous_observation_reuses_trade_snapshot(
         trade_calls += 1
         return trade_snapshot
 
-    async def build_model(
-        *, trade_snapshot: dict[str, Any] | None = None
-    ) -> dict[str, Any]:
+    async def build_model(*, trade_snapshot: dict[str, Any] | None = None) -> dict[str, Any]:
         nonlocal captured_trade
         captured_trade = trade_snapshot
         return {"status": "ok", "scheduler": {"status": "ok"}}
@@ -1128,3 +1126,92 @@ async def test_dashboard_summary_stale_cache_returns_on_refresh_timeout(
     refresh_task = dashboard._dashboard_summary_refresh_tasks[key]
     release.set()
     await refresh_task
+
+
+@pytest.mark.asyncio
+async def test_dashboard_summary_cache_clear_removes_stale_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    key = ("dashboard-summary", "paper")
+    monkeypatch.setattr(dashboard, "_dashboard_heavy_cache", {})
+    monkeypatch.setattr(
+        dashboard,
+        "_dashboard_summary_stale_cache",
+        {key: (datetime.now(UTC), {"version": "old"})},
+    )
+
+    dashboard._clear_dashboard_heavy_cache("dashboard-summary")
+
+    assert dashboard._dashboard_summary_stale_cache == {}
+
+
+@pytest.mark.asyncio
+async def test_stale_summary_remains_available_during_singleflight_refresh(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    release = asyncio.Event()
+    key = ("dashboard-summary", dashboard.mode_manager.mode.value)
+
+    async def slow_summary() -> dict[str, Any]:
+        await release.wait()
+        return {"version": "fresh"}
+
+    monkeypatch.setattr(
+        dashboard,
+        "_dashboard_heavy_cache",
+        {
+            key: (
+                datetime.now(UTC)
+                - timedelta(seconds=dashboard._DASHBOARD_SUMMARY_CACHE_TTL_SECONDS + 1),
+                {"version": "stale"},
+            )
+        },
+    )
+    monkeypatch.setattr(dashboard, "_dashboard_heavy_cache_locks", {})
+    monkeypatch.setattr(dashboard, "_dashboard_summary_refresh_tasks", {})
+    monkeypatch.setattr(dashboard, "_DASHBOARD_SUMMARY_REFRESH_WAIT_SECONDS", 0.01)
+    monkeypatch.setattr(dashboard, "_build_dashboard_summary", slow_summary)
+
+    first = await dashboard.get_dashboard_summary(request=object())
+    task = dashboard._dashboard_summary_refresh_tasks[key]
+    second = await dashboard.get_dashboard_summary(request=object())
+
+    assert first["version"] == second["version"] == "stale"
+    assert second["cache"]["refresh_in_background"] is True
+    assert dashboard._dashboard_summary_refresh_tasks[key] is task
+
+    release.set()
+    await task
+    refreshed = await dashboard.get_dashboard_summary(request=object())
+    assert refreshed["version"] == "fresh"
+
+
+@pytest.mark.asyncio
+async def test_failed_summary_refresh_preserves_last_successful_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    key = ("dashboard-summary", dashboard.mode_manager.mode.value)
+
+    async def failed_summary() -> dict[str, Any]:
+        raise TimeoutError("simulated summary timeout")
+
+    cache = {
+        key: (
+            datetime.now(UTC)
+            - timedelta(seconds=dashboard._DASHBOARD_SUMMARY_CACHE_TTL_SECONDS + 1),
+            {"version": "stale"},
+        )
+    }
+    monkeypatch.setattr(dashboard, "_dashboard_heavy_cache", cache)
+    monkeypatch.setattr(dashboard, "_dashboard_heavy_cache_locks", {})
+    monkeypatch.setattr(dashboard, "_dashboard_summary_refresh_tasks", {})
+    monkeypatch.setattr(dashboard, "_dashboard_summary_stale_cache", {})
+    monkeypatch.setattr(dashboard, "_DASHBOARD_SUMMARY_REFRESH_WAIT_SECONDS", 0.1)
+    monkeypatch.setattr(dashboard, "_build_dashboard_summary", failed_summary)
+
+    result = await dashboard.get_dashboard_summary(request=object())
+
+    assert result["version"] == "stale"
+    assert result["cache"]["stale"] is True
+    assert dashboard._dashboard_summary_stale_cache[key][1]["version"] == "stale"
+    assert key not in dashboard._dashboard_summary_refresh_tasks

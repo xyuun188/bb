@@ -456,6 +456,68 @@ def _training_refusal(code, reason):
     )
 
 
+def test_local_rejected_execution_placeholder_stays_a_normal_refusal():
+    decision = _training_refusal(*_TRAINING_REFUSALS[0])
+    decision.raw_llm_response["execution_result"] = {
+        "order_id": "rejected",
+        "status": "rejected",
+        "exchange_confirmed": False,
+        "quantity": 0.0,
+        "price": 0.0,
+        "raw_response": {"error": "blocked before submit"},
+    }
+
+    report = StrategySignalRootCauseAuditService().summarize(
+        decisions=[decision], shadows=[], ml_status={}
+    )
+
+    assert report["status"] == "ok"
+    assert report["training_guard_blocked_count"] == 1
+    assert report["contract_validation_entry_count"] == 0
+    assert report["contract_blocker_counts"] == {}
+
+
+@pytest.mark.parametrize(
+    "refusal_factory",
+    [
+        lambda: _economic_rejection(),
+        lambda: _training_refusal(*_TRAINING_REFUSALS[0]),
+        lambda: _exchange_capacity_refusal(),
+        lambda: _environment_recheck_refusal(),
+        lambda: _observation_only_rejection(),
+    ],
+    ids=["economics", "training", "zero-capacity", "environment", "observation"],
+)
+@pytest.mark.parametrize(
+    "execution_evidence",
+    [
+        {"status": "submitted"},
+        {"order_id": "local-1", "status": "rejected"},
+        {"exchange_order_id": "exchange-1", "status": "rejected"},
+        {"status": "filled", "quantity": 0.0},
+        {"status": "rejected", "filled": 1.0},
+        {"status": "rejected", "exchange_confirmed": True},
+    ],
+    ids=["submitted", "local-id", "exchange-id", "filled-status", "fill-quantity", "confirmed"],
+)
+def test_refusal_classification_never_hides_conflicting_execution_evidence(
+    refusal_factory, execution_evidence
+):
+    decision = refusal_factory()
+    decision.raw_llm_response["execution_result"] = execution_evidence
+    report = StrategySignalRootCauseAuditService().summarize(
+        decisions=[decision], shadows=[], ml_status={}
+    )
+
+    assert report["status"] == "warning"
+    assert report["contract_validation_entry_count"] == 1
+    assert report["contract_blocker_counts"] == {"execution_result_conflicts_with_refusal": 1}
+    assert report["normal_paper_blocked_count"] == 0
+    assert report["training_guard_blocked_count"] == 0
+    assert report["economic_guard_blocked_count"] == 0
+    assert report["observation_only_entry_count"] == 0
+
+
 @pytest.mark.parametrize("code,reason", _TRAINING_REFUSALS)
 def test_training_refusals_are_counted_without_execution_contract_gaps(code, reason):
     decision = _training_refusal(code, reason)

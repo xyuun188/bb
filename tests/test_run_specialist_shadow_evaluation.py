@@ -45,4 +45,5 @@ async def test_evaluation_loader_uses_compact_uncached_decision_evidence(
         "since": now - timedelta(days=7),
         "compact": True,
         "include_decision_evidence": True,
+        "include_specialist_evidence": True,
     }

@@ -22,6 +22,7 @@ from services import okx_order_fact_sync as order_fact_sync_module
 from services.normal_paper_trade import (
     attach_normal_paper_order_identity,
     build_normal_paper_trade_contract,
+    reconcile_normal_paper_trade_contract,
 )
 from services.okx_execution_slippage import (
     OKX_FILL_MARK_SLIPPAGE_VERSION,
@@ -137,78 +138,155 @@ def test_normal_paper_client_identity_recovers_exact_decision_lineage(suffix: st
 def _interrupted_confirmed_entry():
     now = datetime.now(UTC)
     contract = build_normal_paper_trade_contract(
-        symbol="BTC/USDT", side="long", selection_reason="strategy_edge_selected",
+        symbol="BTC/USDT",
+        side="long",
+        selection_reason="strategy_edge_selected",
         direction_support={
-            "eligible": True, "selected_side": "long", "prediction_horizon_minutes": 30.0,
-            "expected_net_return_pct": 0.2, "objective_net_return_pct": 0.1,
-            "loss_probability": 0.4, "quant_evidence_families": ["local_ml"],
+            "eligible": True,
+            "selected_side": "long",
+            "prediction_horizon_minutes": 30.0,
+            "expected_net_return_pct": 0.2,
+            "objective_net_return_pct": 0.1,
+            "loss_probability": 0.4,
+            "quant_evidence_families": ["local_ml"],
             "quant_quality_permissions": paper_quality_permissions(),
             "strong_expert_opposition": False,
         },
     )
     output = DecisionOutput(
-        model_name="ensemble_trader", symbol="BTC/USDT", action=Action.LONG,
-        confidence=0.7, reasoning="test", raw_response={"normal_paper_trade": contract},
+        model_name="ensemble_trader",
+        symbol="BTC/USDT",
+        action=Action.LONG,
+        confidence=0.7,
+        reasoning="test",
+        raw_response={"normal_paper_trade": contract},
     )
     identity = attach_normal_paper_order_identity(output, model_mode="paper", decision_id=88)
     decision = AIDecision(
-        id=88, model_name="ensemble_trader", symbol="BTC/USDT", action="long",
-        confidence=0.7, is_paper=True, was_executed=True,
+        id=88,
+        model_name="ensemble_trader",
+        symbol="BTC/USDT",
+        action="long",
+        confidence=0.7,
+        is_paper=True,
+        was_executed=True,
         execution_reason="本轮执行仍在处理中：开仓执行交接超时。",
         raw_llm_response=output.raw_response,
     )
     row = {
-        "ordId": "okx-entry-88", "tradeId": "trade-88", "instId": "BTC-USDT-SWAP",
-        "clOrdId": identity["client_order_id"], "side": "buy", "posSide": "net",
-        "fillSz": "2", "fillPx": "100", "fee": "-0.01", "fillPnl": "0",
+        "ordId": "okx-entry-88",
+        "tradeId": "trade-88",
+        "instId": "BTC-USDT-SWAP",
+        "clOrdId": identity["client_order_id"],
+        "side": "buy",
+        "posSide": "net",
+        "fillSz": "2",
+        "fillPx": "100",
+        "fee": "-0.01",
+        "fillPnl": "0",
         "ts": str(int(now.timestamp() * 1000)),
     }
     fill = OkxNativeFillGroup(
-        order_id="okx-entry-88", trade_ids=("trade-88",), inst_id="BTC-USDT-SWAP",
-        symbol="BTC/USDT", side="buy", pos_side="net", contracts=2.0,
-        avg_price=100.0, fee_abs=0.01, fill_pnl=0.0,
-        timestamp_ms=now.timestamp() * 1000, timestamp=now, raw_count=1, rows=(row,),
+        order_id="okx-entry-88",
+        trade_ids=("trade-88",),
+        inst_id="BTC-USDT-SWAP",
+        symbol="BTC/USDT",
+        side="buy",
+        pos_side="net",
+        contracts=2.0,
+        avg_price=100.0,
+        fee_abs=0.01,
+        fill_pnl=0.0,
+        timestamp_ms=now.timestamp() * 1000,
+        timestamp=now,
+        raw_count=1,
+        rows=(row,),
     )
     order = Order(
-        id=88, decision_id=88, model_name="ensemble_trader", execution_mode="paper",
-        symbol="BTC/USDT", side="buy", order_type="market", quantity=2.0,
-        price=100.0, status="filled", created_at=now,
+        id=88,
+        decision_id=88,
+        model_name="ensemble_trader",
+        execution_mode="paper",
+        symbol="BTC/USDT",
+        side="buy",
+        order_type="market",
+        quantity=2.0,
+        price=100.0,
+        status="filled",
+        created_at=now,
         okx_raw_fills={"protection_submission": {"state": "confirmed"}},
     )
     OkxOrderFactSyncService._apply_fill_to_order(
-        order, fill, now=now, sync_status=OKX_SYNC_CONFIRMED,
-        contract_size=1.0, contract_size_source="okx_public_instruments",
+        order,
+        fill,
+        now=now,
+        sync_status=OKX_SYNC_CONFIRMED,
+        contract_size=1.0,
+        contract_size_source="okx_public_instruments",
     )
     return decision, order, fill, now
 
 
 @pytest.mark.parametrize("orphan_passive", [False, True])
-def test_matching_confirmed_fill_recovers_interrupted_entry_decision_once(orphan_passive) -> None:
+@pytest.mark.parametrize("partial_cancel", [False, True])
+def test_matching_confirmed_fill_recovers_interrupted_entry_decision_once(
+    orphan_passive, partial_cancel
+) -> None:
     decision, order, fill, now = _interrupted_confirmed_entry()
+    order_rows = {}
     if orphan_passive:
         order.decision_id = None
         order.model_name = "okx_authoritative_sync"
         order.okx_raw_fills["rows"][0]["clOrdId"] += "P"
+    if partial_cancel:
+        client_id = "BBNP88P" if orphan_passive else "BBNP88"
+        order_rows[fill.order_id] = {
+            "ordId": fill.order_id,
+            "clOrdId": client_id,
+            "instId": fill.inst_id,
+            "side": "buy",
+            "state": "canceled",
+            "accFillSz": "2",
+            "sz": "4",
+            "avgPx": "100",
+        }
+        fill = replace(fill, rows=({**fill.rows[0], "clOrdId": client_id},))
+        decision.was_executed = False
+        raw = decision.raw_llm_response
+        raw["execution_result"] = {"status": "cancelled", "exchange_order_id": fill.order_id}
+        raw["normal_paper_trade"] = reconcile_normal_paper_trade_contract(
+            raw["normal_paper_trade"], {"expected_net_return_pct": 0.17, "return_lcb_pct": 0.07}
+        )
     original_contract = decision.raw_llm_response["normal_paper_trade"]
     report = OkxOrderFactSyncService(mode="paper")._apply_local_order_facts(
-        [order], fills=[fill], fills_by_order_id={fill.order_id: fill},
-        order_rows_by_id={}, protection_execution_by_order_id={},
-        contract_sizes={"BTC-USDT-SWAP": 1.0}, decisions_by_id={88: decision},
-        now=now, since=now - timedelta(minutes=1), authoritative_absence_order_ids=set(),
+        [order],
+        fills=[fill],
+        fills_by_order_id={fill.order_id: fill},
+        order_rows_by_id=order_rows,
+        protection_execution_by_order_id={},
+        contract_sizes={"BTC-USDT-SWAP": 1.0},
+        decisions_by_id={88: decision},
+        now=now,
+        since=now - timedelta(minutes=1),
+        authoritative_absence_order_ids=set(),
     )
 
     assert any(row["kind"] == "confirmed_entry_decision_recovered" for row in report[-1])
+    assert decision.was_executed is True
     assert order.decision_id == decision.id
     assert order.model_name == decision.model_name
     receipt = decision.raw_llm_response["execution_result"]
     assert receipt["exchange_confirmed"] is True
     assert receipt["exchange_order_id"] == fill.order_id
+    assert receipt["status"] == ("partial" if partial_cancel else "filled")
     assert receipt["quantity"] == order.quantity
     assert receipt["raw_response"]["protection_submission"]["state"] == "confirmed"
     assert decision.raw_llm_response["normal_paper_trade"] == original_contract
     assert "结果未知" not in decision.execution_reason
     assert "超时" not in decision.execution_reason
-    assert decision.raw_llm_response["decision_state_machine"]["current_stage"] == "exchange_confirm"
+    assert (
+        decision.raw_llm_response["decision_state_machine"]["current_stage"] == "exchange_confirm"
+    )
     assert _recover_confirmed_entry_decision(order, decision, now=now) is False
 
 
@@ -218,16 +296,23 @@ def test_passive_fill_does_not_replace_confirmed_market_fallback_receipt() -> No
     order.decision_id = None
     raw = dict(decision.raw_llm_response)
     raw["execution_result"] = {
-        "exchange_confirmed": True, "status": "filled",
-        "exchange_order_id": "market-fallback-order", "quantity": 5.0,
+        "exchange_confirmed": True,
+        "status": "filled",
+        "exchange_order_id": "market-fallback-order",
+        "quantity": 5.0,
     }
     decision.raw_llm_response = raw
 
     assert _recover_confirmed_entry_decision(order, decision, now=now) is False
     stored_fill = order_fact_sync_module.group_okx_native_fill_rows(order.okx_raw_fills["rows"])[0]
-    assert _decision_for_order_fact(
-        fill=stored_fill, order_row=None, decisions_by_id={88: decision},
-    ) is None
+    assert (
+        _decision_for_order_fact(
+            fill=stored_fill,
+            order_row=None,
+            decisions_by_id={88: decision},
+        )
+        is None
+    )
     assert decision.raw_llm_response["execution_result"]["quantity"] == 5.0
 
 
@@ -237,8 +322,10 @@ def test_confirmed_entry_receipt_still_repairs_stale_execution_state(stale_field
     decision.execution_reason = "OKX confirmed"
     raw = dict(decision.raw_llm_response)
     raw["execution_result"] = {
-        "status": "filled", "exchange_confirmed": True,
-        "exchange_order_id": fill.order_id, "exit_progress": stale_field == "exit_progress",
+        "status": "filled",
+        "exchange_confirmed": True,
+        "exchange_order_id": fill.order_id,
+        "exit_progress": stale_field == "exit_progress",
     }
     raw["decision_state_machine"] = {
         "current_stage": "exchange_submit" if stale_field == "stage" else "exchange_confirm",
@@ -289,27 +376,45 @@ async def test_priority_fill_recovery_does_not_load_unrelated_decision_payloads(
 
     try:
         async with get_session_ctx() as session:
-            session.add_all([
-                decision,
-                order,
-                AIDecision(
-                    id=89, model_name="ensemble_trader", symbol="BTC/USDT",
-                    action="long", confidence=0.7, is_paper=True, was_executed=False,
-                    created_at=now, raw_llm_response={"unrelated_transcript": "untouched"},
-                ),
-                Order(
-                    id=89, decision_id=89, model_name="ensemble_trader", execution_mode="paper",
-                    symbol="BTC/USDT", side="buy", order_type="market", quantity=1.0,
-                    price=100.0, status="filled", created_at=now, filled_at=now,
-                    exchange_order_id="unrelated-order",
-                ),
-            ])
+            session.add_all(
+                [
+                    decision,
+                    order,
+                    AIDecision(
+                        id=89,
+                        model_name="ensemble_trader",
+                        symbol="BTC/USDT",
+                        action="long",
+                        confidence=0.7,
+                        is_paper=True,
+                        was_executed=False,
+                        created_at=now,
+                        raw_llm_response={"unrelated_transcript": "untouched"},
+                    ),
+                    Order(
+                        id=89,
+                        decision_id=89,
+                        model_name="ensemble_trader",
+                        execution_mode="paper",
+                        symbol="BTC/USDT",
+                        side="buy",
+                        order_type="market",
+                        quantity=1.0,
+                        price=100.0,
+                        status="filled",
+                        created_at=now,
+                        filled_at=now,
+                        exchange_order_id="unrelated-order",
+                    ),
+                ]
+            )
         event.listen(AIDecision, "load", record_loaded_decision)
         try:
             report = await OkxOrderFactSyncService(mode="paper")._persist_priority_fill_facts(
                 since=now - timedelta(minutes=1),
                 since_naive=(now - timedelta(minutes=1)).replace(tzinfo=None),
-                target_order_ids={fill.order_id}, fills=[fill],
+                target_order_ids={fill.order_id},
+                fills=[fill],
                 contract_sizes={"BTC-USDT-SWAP": 1.0},
             )
         finally:
@@ -813,7 +918,9 @@ async def test_order_fact_sync_auto_recovers_exact_exit_decision_lineage(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("receipt_side", ["buy", "sell"])
 async def test_order_fact_sync_recovers_unlinked_ioc_partial_without_settling_pnl(
-    tmp_path, monkeypatch, receipt_side,
+    tmp_path,
+    monkeypatch,
+    receipt_side,
 ) -> None:
     await _init_test_db(tmp_path, monkeypatch, "exit-ioc-lineage.db")
     now = datetime.now(UTC)
@@ -837,41 +944,68 @@ async def test_order_fact_sync_recovers_unlinked_ioc_partial_without_settling_pn
     try:
         async with get_session_ctx() as session:
             decision = AIDecision(
-                model_name="ensemble_trader", symbol=fill.symbol, action="close_short",
-                confidence=0.8, is_paper=True, was_executed=False, created_at=now,
+                model_name="ensemble_trader",
+                symbol=fill.symbol,
+                action="close_short",
+                confidence=0.8,
+                is_paper=True,
+                was_executed=False,
+                created_at=now,
                 raw_llm_response={
                     "execution_result": {
-                        "exchange_order_id": order_id, "status": "cancelled",
-                        "quantity": 0, "exchange_confirmed": False,
+                        "exchange_order_id": order_id,
+                        "status": "cancelled",
+                        "quantity": 0,
+                        "exchange_confirmed": False,
                         "raw_response": {
                             "submitted_order_id": order_id,
-                            "order_detail": {"info": {
-                                "ordId": order_id, "instId": fill.inst_id, "side": fill.side,
-                                "state": "canceled", "accFillSz": "0.5",
-                            }},
+                            "order_detail": {
+                                "info": {
+                                    "ordId": order_id,
+                                    "instId": fill.inst_id,
+                                    "side": fill.side,
+                                    "state": "canceled",
+                                    "accFillSz": "0.5",
+                                }
+                            },
                             "request_params": {
-                                "instId": fill.inst_id, "posSide": "short",
-                                "side": receipt_side, "ordType": "ioc",
-                                "reduceOnly": "true", "sz": "117.9",
+                                "instId": fill.inst_id,
+                                "posSide": "short",
+                                "side": receipt_side,
+                                "ordType": "ioc",
+                                "reduceOnly": "true",
+                                "sz": "117.9",
                             },
                         },
                     },
                 },
             )
             order = Order(
-                model_name="okx_authoritative_sync", execution_mode="paper",
-                symbol=fill.symbol, side=fill.side, exchange_order_id=order_id,
-                order_type="limit", status="filled", created_at=now,
+                model_name="okx_authoritative_sync",
+                execution_mode="paper",
+                symbol=fill.symbol,
+                side=fill.side,
+                exchange_order_id=order_id,
+                order_type="limit",
+                status="filled",
+                created_at=now,
             )
             service._apply_fill_to_order(
-                order, fill, now=now, sync_status="okx_only_backfilled",
-                contract_size=0.1, contract_size_source="okx_public_instruments",
+                order,
+                fill,
+                now=now,
+                sync_status="okx_only_backfilled",
+                contract_size=0.1,
+                contract_size_source="okx_public_instruments",
             )
             session.add_all([decision, order])
             await session.flush()
 
             count, errors = await service._recover_exit_decision_lineages(
-                session, orders=(), fills=[fill], samples=[],
+                session,
+                orders=(),
+                fills=[fill],
+                samples=[],
             )
             assert errors == []
             if receipt_side != fill.side:
@@ -895,14 +1029,24 @@ async def test_order_fact_sync_recovers_unlinked_ioc_partial_without_settling_pn
             assert machine["current_status"] == "completed"
             await session.flush()
             assert await service._recover_exit_decision_lineages(
-                session, orders=[order], fills=[fill], samples=[],
+                session,
+                orders=[order],
+                fills=[fill],
+                samples=[],
             ) == (0, [])
             service._recover_local_stored_order_facts(
-                [order], decisions_by_id={decision.id: decision}, now=now, samples=[],
+                [order],
+                decisions_by_id={decision.id: decision},
+                now=now,
+                samples=[],
             )
             service._apply_fill_to_order(
-                order, fill, now=now, sync_status=order.okx_sync_status,
-                contract_size=0.1, contract_size_source="okx_public_instruments",
+                order,
+                fill,
+                now=now,
+                sync_status=order.okx_sync_status,
+                contract_size=0.1,
+                contract_size_source="okx_public_instruments",
             )
             assert order.status == "partial"
             assert order.okx_state == "canceled"
@@ -1548,25 +1692,39 @@ async def test_account_discovery_backfills_other_instrument_and_history_only_fil
     )
     try:
         async with get_session_ctx() as session:
-            session.add(Order(
-                model_name="ensemble_trader", execution_mode="paper", symbol="BTC/USDT",
-                side="buy", order_type="market", quantity=0.02, price=60000,
-                status="filled", exchange_order_id="known-btc", created_at=now, filled_at=now,
-            ))
+            session.add(
+                Order(
+                    model_name="ensemble_trader",
+                    execution_mode="paper",
+                    symbol="BTC/USDT",
+                    side="buy",
+                    order_type="market",
+                    quantity=0.02,
+                    price=60000,
+                    status="filled",
+                    exchange_order_id="known-btc",
+                    created_at=now,
+                    filled_at=now,
+                )
+            )
         service = OkxOrderFactSyncService(
-            mode="paper", timeout_seconds=20, executor_factory=_executor_factory(ccxt),
+            mode="paper",
+            timeout_seconds=20,
+            executor_factory=_executor_factory(ccxt),
         )
         # Keep an unresolved BTC target without triggering the priority-only early return.
-        monkeypatch.setattr(order_fact_sync_module, "_prioritized_exchange_order_ids", lambda *a, **k: [])
+        monkeypatch.setattr(
+            order_fact_sync_module, "_prioritized_exchange_order_ids", lambda *a, **k: []
+        )
         report = await service.sync()
 
         assert report["status"] == "ok"
         assert report["backfilled_count"] == 1
         assert "unseen-act" in targeted_ids
         async with get_session_ctx() as session:
-            order = (await session.execute(
-                select(Order).where(Order.exchange_order_id == "unseen-act")
-            )).scalar_one()
+            order = (
+                await session.execute(select(Order).where(Order.exchange_order_id == "unseen-act"))
+            ).scalar_one()
         assert order.quantity == pytest.approx(4)
         assert order.okx_raw_fills["fills_history_confirmed"] is True
     finally:
@@ -1575,7 +1733,8 @@ async def test_account_discovery_backfills_other_instrument_and_history_only_fil
 
 @pytest.mark.asyncio
 async def test_account_discovery_fill_pull_is_not_filtered_by_local_refresh_symbols(
-    tmp_path, monkeypatch,
+    tmp_path,
+    monkeypatch,
 ) -> None:
     await _init_test_db(tmp_path, monkeypatch, "account-discovery-symbols.db")
     now = datetime.now(UTC)
@@ -1586,20 +1745,34 @@ async def test_account_discovery_fill_pull_is_not_filtered_by_local_refresh_symb
     )
     try:
         async with get_session_ctx() as session:
-            session.add(Order(
-                model_name="ensemble_trader", execution_mode="paper", symbol="BTC/USDT",
-                side="buy", order_type="market", quantity=0.02, price=60000,
-                status="filled", exchange_order_id="known-btc", created_at=now, filled_at=now,
-            ))
-        monkeypatch.setattr(order_fact_sync_module, "_prioritized_exchange_order_ids", lambda *a, **k: [])
+            session.add(
+                Order(
+                    model_name="ensemble_trader",
+                    execution_mode="paper",
+                    symbol="BTC/USDT",
+                    side="buy",
+                    order_type="market",
+                    quantity=0.02,
+                    price=60000,
+                    status="filled",
+                    exchange_order_id="known-btc",
+                    created_at=now,
+                    filled_at=now,
+                )
+            )
+        monkeypatch.setattr(
+            order_fact_sync_module, "_prioritized_exchange_order_ids", lambda *a, **k: []
+        )
         report = await OkxOrderFactSyncService(
-            mode="paper", timeout_seconds=20, executor_factory=_executor_factory(ccxt),
+            mode="paper",
+            timeout_seconds=20,
+            executor_factory=_executor_factory(ccxt),
         ).sync()
         assert report["backfilled_count"] == 1
         async with get_session_ctx() as session:
-            assert (await session.execute(
-                select(Order).where(Order.exchange_order_id == "unseen-act")
-            )).scalar_one().symbol == "ACT/USDT"
+            assert (
+                await session.execute(select(Order).where(Order.exchange_order_id == "unseen-act"))
+            ).scalar_one().symbol == "ACT/USDT"
     finally:
         await close_db()
 
@@ -1618,7 +1791,9 @@ def test_account_fill_recovery_prioritizes_old_gaps_without_requerying_verified_
 @pytest.mark.asyncio
 @pytest.mark.parametrize("known_order_history", [False, True])
 async def test_account_fill_recovery_does_not_starve_missing_orders_with_stored_complete_facts(
-    tmp_path, monkeypatch, known_order_history,
+    tmp_path,
+    monkeypatch,
+    known_order_history,
 ) -> None:
     await _init_test_db(tmp_path, monkeypatch, "account-recovery-budget.db")
     now = datetime.now(UTC)
@@ -1631,24 +1806,46 @@ async def test_account_fill_recovery_does_not_starve_missing_orders_with_stored_
     order_rows.append(_act_order_row(now, order_id=missing_id))
     complete_fills = [
         OkxNativeFillGroup(
-            order_id=order_id, trade_ids=(f"trade-{order_id}-a", f"trade-{order_id}-b"),
+            order_id=order_id,
+            trade_ids=(f"trade-{order_id}-a", f"trade-{order_id}-b"),
             inst_id="BTC-USDT-SWAP",
-            symbol="BTC/USDT", side="buy", pos_side="long", contracts=2, avg_price=60000,
-            fee_abs=0.12, fill_pnl=0, timestamp_ms=now.timestamp() * 1000,
-            timestamp=now, raw_count=2,
+            symbol="BTC/USDT",
+            side="buy",
+            pos_side="long",
+            contracts=2,
+            avg_price=60000,
+            fee_abs=0.12,
+            fill_pnl=0,
+            timestamp_ms=now.timestamp() * 1000,
+            timestamp=now,
+            raw_count=2,
             rows=tuple(
-                {**_fill_row(now, order_id=order_id), "tradeId": f"trade-{order_id}-{part}",
-                 "fillSz": "1", "fee": "-0.06"}
+                {
+                    **_fill_row(now, order_id=order_id),
+                    "tradeId": f"trade-{order_id}-{part}",
+                    "fillSz": "1",
+                    "fee": "-0.06",
+                }
                 for part in ("a", "b")
             ),
         )
         for order_id in known_ids
     ]
     missing_fill = OkxNativeFillGroup(
-        order_id=missing_id, trade_ids=("trade-missing-act",), inst_id="ACT-USDT-SWAP",
-        symbol="ACT/USDT", side="buy", pos_side="long", contracts=4, avg_price=0.00895,
-        fee_abs=0.001, fill_pnl=0, timestamp_ms=now.timestamp() * 1000,
-        timestamp=now, raw_count=1, rows=(_act_fill_row(now, order_id=missing_id),),
+        order_id=missing_id,
+        trade_ids=("trade-missing-act",),
+        inst_id="ACT-USDT-SWAP",
+        symbol="ACT/USDT",
+        side="buy",
+        pos_side="long",
+        contracts=4,
+        avg_price=0.00895,
+        fee_abs=0.001,
+        fill_pnl=0,
+        timestamp_ms=now.timestamp() * 1000,
+        timestamp=now,
+        raw_count=1,
+        rows=(_act_fill_row(now, order_id=missing_id),),
     )
     targeted_ids: list[str] = []
 
@@ -1658,13 +1855,24 @@ async def test_account_fill_recovery_does_not_starve_missing_orders_with_stored_
             targeted_ids.extend(ids)
             return [fill for fill in [*complete_fills, missing_fill] if fill.order_id in ids]
         return [
-            replace(fill, contracts=1, fee_abs=0.06, raw_count=1,
-                    trade_ids=(fill.trade_ids[0],), rows=(fill.rows[0],), pagination_complete=False)
+            replace(
+                fill,
+                contracts=1,
+                fee_abs=0.06,
+                raw_count=1,
+                trade_ids=(fill.trade_ids[0],),
+                rows=(fill.rows[0],),
+                pagination_complete=False,
+            )
             for fill in complete_fills
         ]
 
-    monkeypatch.setattr(order_fact_sync_module.OkxNativeFactsClient, "fetch_fill_groups", fetch_fill_groups)
-    monkeypatch.setattr(order_fact_sync_module, "_prioritized_exchange_order_ids", lambda *a, **k: [])
+    monkeypatch.setattr(
+        order_fact_sync_module.OkxNativeFactsClient, "fetch_fill_groups", fetch_fill_groups
+    )
+    monkeypatch.setattr(
+        order_fact_sync_module, "_prioritized_exchange_order_ids", lambda *a, **k: []
+    )
     ccxt = _FakeCcxt(
         orders=order_rows if known_order_history else [order_rows[-1]],
         instruments=[_act_instrument_row(), _FakeCcxt().instruments[0]],
@@ -1673,17 +1881,31 @@ async def test_account_fill_recovery_does_not_starve_missing_orders_with_stored_
         async with get_session_ctx() as session:
             for fill in complete_fills:
                 order = Order(
-                    model_name="ensemble_trader", execution_mode="paper", symbol="BTC/USDT",
-                    side="buy", order_type="market", quantity=0.02, price=60000,
-                    status="filled", exchange_order_id=fill.order_id, created_at=now, filled_at=now,
+                    model_name="ensemble_trader",
+                    execution_mode="paper",
+                    symbol="BTC/USDT",
+                    side="buy",
+                    order_type="market",
+                    quantity=0.02,
+                    price=60000,
+                    status="filled",
+                    exchange_order_id=fill.order_id,
+                    created_at=now,
+                    filled_at=now,
                 )
                 OkxOrderFactSyncService._apply_fill_to_order(
-                    order, fill, now=now, sync_status=OKX_SYNC_CONFIRMED,
-                    contract_size=0.01, contract_size_source="okx_public_instruments",
+                    order,
+                    fill,
+                    now=now,
+                    sync_status=OKX_SYNC_CONFIRMED,
+                    contract_size=0.01,
+                    contract_size_source="okx_public_instruments",
                 )
                 session.add(order)
         report = await OkxOrderFactSyncService(
-            mode="paper", timeout_seconds=20, executor_factory=_executor_factory(ccxt),
+            mode="paper",
+            timeout_seconds=20,
+            executor_factory=_executor_factory(ccxt),
         ).sync()
 
         assert targeted_ids == [missing_id]
@@ -1704,24 +1926,51 @@ async def test_account_fill_recovery_does_not_starve_missing_orders_with_stored_
 
 @pytest.mark.parametrize(
     "change",
-    ["contracts", "inst_id", "side", "pagination", "price",
-     "observed_contracts", "observed_instrument", "observed_side", "observed_trade_ids"],
+    [
+        "contracts",
+        "inst_id",
+        "side",
+        "pagination",
+        "price",
+        "observed_contracts",
+        "observed_instrument",
+        "observed_side",
+        "observed_trade_ids",
+    ],
 )
 def test_account_fill_recovery_keeps_genuine_stored_fact_discrepancies(change) -> None:
     now = datetime.now(UTC)
     fill = OkxNativeFillGroup(
-        order_id="known", trade_ids=("trade-known",), inst_id="BTC-USDT-SWAP",
-        symbol="BTC/USDT", side="buy", pos_side="long", contracts=2, avg_price=60000,
-        fee_abs=0.12, fill_pnl=0, timestamp_ms=now.timestamp() * 1000,
-        timestamp=now, raw_count=1, rows=(_fill_row(now, order_id="known"),),
+        order_id="known",
+        trade_ids=("trade-known",),
+        inst_id="BTC-USDT-SWAP",
+        symbol="BTC/USDT",
+        side="buy",
+        pos_side="long",
+        contracts=2,
+        avg_price=60000,
+        fee_abs=0.12,
+        fill_pnl=0,
+        timestamp_ms=now.timestamp() * 1000,
+        timestamp=now,
+        raw_count=1,
+        rows=(_fill_row(now, order_id="known"),),
     )
     order = Order(
-        exchange_order_id="known", side="buy", symbol="BTC/USDT", quantity=0.02,
-        price=60000, status="filled",
+        exchange_order_id="known",
+        side="buy",
+        symbol="BTC/USDT",
+        quantity=0.02,
+        price=60000,
+        status="filled",
     )
     OkxOrderFactSyncService._apply_fill_to_order(
-        order, fill, now=now, sync_status=OKX_SYNC_CONFIRMED,
-        contract_size=0.01, contract_size_source="okx_public_instruments",
+        order,
+        fill,
+        now=now,
+        sync_status=OKX_SYNC_CONFIRMED,
+        contract_size=0.01,
+        contract_size_source="okx_public_instruments",
     )
     row = {**_order_row(now, order_id="known"), "accFillSz": "2"}
     partial = replace(fill, contracts=1, pagination_complete=False)
@@ -1750,24 +1999,44 @@ def test_account_fill_recovery_keeps_genuine_stored_fact_discrepancies(change) -
 def test_complete_stored_fact_covers_only_exact_account_rows_without_order_history(change):
     now = datetime.now(UTC)
     fill = OkxNativeFillGroup(
-        order_id="known", trade_ids=("trade-known",), inst_id="BTC-USDT-SWAP",
-        symbol="BTC/USDT", side="buy", pos_side="long", contracts=2, avg_price=60000,
-        fee_abs=0.12, fill_pnl=0, timestamp_ms=now.timestamp() * 1000,
-        timestamp=now, raw_count=1, rows=(_fill_row(now, order_id="known"),),
+        order_id="known",
+        trade_ids=("trade-known",),
+        inst_id="BTC-USDT-SWAP",
+        symbol="BTC/USDT",
+        side="buy",
+        pos_side="long",
+        contracts=2,
+        avg_price=60000,
+        fee_abs=0.12,
+        fill_pnl=0,
+        timestamp_ms=now.timestamp() * 1000,
+        timestamp=now,
+        raw_count=1,
+        rows=(_fill_row(now, order_id="known"),),
     )
     order = Order(
-        exchange_order_id="known", side="buy", symbol="BTC/USDT", quantity=0.02,
-        price=60000, status="filled",
+        exchange_order_id="known",
+        side="buy",
+        symbol="BTC/USDT",
+        quantity=0.02,
+        price=60000,
+        status="filled",
     )
     OkxOrderFactSyncService._apply_fill_to_order(
-        order, fill, now=now, sync_status=OKX_SYNC_CONFIRMED,
-        contract_size=0.01, contract_size_source="okx_public_instruments",
+        order,
+        fill,
+        now=now,
+        sync_status=OKX_SYNC_CONFIRMED,
+        contract_size=0.01,
+        contract_size_source="okx_public_instruments",
     )
     observed = replace(fill, pagination_complete=False)
     if change == "fee":
         observed = replace(observed, rows=({**fill.rows[0], "fee": "-0.13"},))
     elif change == "trade_id":
-        observed = replace(observed, trade_ids=("new-trade",), rows=({**fill.rows[0], "tradeId": "new-trade"},))
+        observed = replace(
+            observed, trade_ids=("new-trade",), rows=({**fill.rows[0], "tradeId": "new-trade"},)
+        )
     elif change == "status":
         order.status = "partial"
     elif change == "pagination":
@@ -1780,41 +2049,75 @@ def test_complete_stored_fact_covers_only_exact_account_rows_without_order_histo
 @pytest.mark.parametrize("order_history", [False, True])
 @pytest.mark.parametrize("changed_fee", [False, True])
 def test_priority_partial_fill_preserves_only_exact_stored_complete_execution(
-    order_history, changed_fee,
+    order_history,
+    changed_fee,
 ) -> None:
     now = datetime.now(UTC)
     rows = tuple(
-        {**_fill_row(now, order_id="known"), "tradeId": f"trade-{index}",
-         "fillSz": "1", "fee": "-0.06"}
+        {
+            **_fill_row(now, order_id="known"),
+            "tradeId": f"trade-{index}",
+            "fillSz": "1",
+            "fee": "-0.06",
+        }
         for index in range(2)
     )
     complete = OkxNativeFillGroup(
-        order_id="known", trade_ids=("trade-0", "trade-1"),
-        inst_id="BTC-USDT-SWAP", symbol="BTC/USDT", side="buy", pos_side="long",
-        contracts=2, avg_price=60000, fee_abs=0.12, fill_pnl=0,
-        timestamp_ms=now.timestamp() * 1000, timestamp=now, raw_count=2, rows=rows,
+        order_id="known",
+        trade_ids=("trade-0", "trade-1"),
+        inst_id="BTC-USDT-SWAP",
+        symbol="BTC/USDT",
+        side="buy",
+        pos_side="long",
+        contracts=2,
+        avg_price=60000,
+        fee_abs=0.12,
+        fill_pnl=0,
+        timestamp_ms=now.timestamp() * 1000,
+        timestamp=now,
+        raw_count=2,
+        rows=rows,
     )
     order = Order(
-        id=7, exchange_order_id="known", side="buy", symbol="BTC/USDT",
-        quantity=0.02, price=60000, status="filled", created_at=now,
+        id=7,
+        exchange_order_id="known",
+        side="buy",
+        symbol="BTC/USDT",
+        quantity=0.02,
+        price=60000,
+        status="filled",
+        created_at=now,
     )
     OkxOrderFactSyncService._apply_fill_to_order(
-        order, complete, now=now, sync_status=OKX_SYNC_CONFIRMED,
-        contract_size=0.01, contract_size_source="okx_public_instruments",
+        order,
+        complete,
+        now=now,
+        sync_status=OKX_SYNC_CONFIRMED,
+        contract_size=0.01,
+        contract_size_source="okx_public_instruments",
     )
     partial = replace(
-        complete, contracts=1, trade_ids=("trade-0",), raw_count=1,
+        complete,
+        contracts=1,
+        trade_ids=("trade-0",),
+        raw_count=1,
         rows=({**rows[0], "fee": "-0.13"} if changed_fee else rows[0],),
         pagination_complete=False,
     )
     result = OkxOrderFactSyncService(mode="paper")._apply_local_order_facts(
-        [order], fills=[partial], fills_by_order_id={"known": partial},
+        [order],
+        fills=[partial],
+        fills_by_order_id={"known": partial},
         order_rows_by_id=(
             {"known": {**_order_row(now, order_id="known"), "accFillSz": "2"}}
-            if order_history else {}
+            if order_history
+            else {}
         ),
-        protection_execution_by_order_id={}, contract_sizes={"BTC-USDT-SWAP": 0.01},
-        now=now, since=now - timedelta(days=1), authoritative_absence_order_ids=set(),
+        protection_execution_by_order_id={},
+        contract_sizes={"BTC-USDT-SWAP": 0.01},
+        now=now,
+        since=now - timedelta(days=1),
+        authoritative_absence_order_ids=set(),
     )
     assert result[1] == (1 if changed_fee else 0)
     assert order.okx_sync_status == OKX_SYNC_CONFIRMED
@@ -1833,53 +2136,93 @@ def test_shared_decision_receipt_id_cannot_pair_this_order_with_another_orders_r
     now = datetime.now(UTC)
     own_id, receipt_id = "okx-close-own", "okx-entry-receipt"
     rows = tuple(
-        {**_fill_row(now, order_id=own_id), "tradeId": f"trade-{index}",
-         "fillSz": "1", "fee": "-0.06"}
+        {
+            **_fill_row(now, order_id=own_id),
+            "tradeId": f"trade-{index}",
+            "fillSz": "1",
+            "fee": "-0.06",
+        }
         for index in range(2)
     )
     complete = OkxNativeFillGroup(
-        order_id=own_id, trade_ids=("trade-0", "trade-1"),
-        inst_id="BTC-USDT-SWAP", symbol="BTC/USDT", side="buy", pos_side="long",
-        contracts=2, avg_price=60000, fee_abs=0.12, fill_pnl=0,
-        timestamp_ms=now.timestamp() * 1000, timestamp=now, raw_count=2, rows=rows,
+        order_id=own_id,
+        trade_ids=("trade-0", "trade-1"),
+        inst_id="BTC-USDT-SWAP",
+        symbol="BTC/USDT",
+        side="buy",
+        pos_side="long",
+        contracts=2,
+        avg_price=60000,
+        fee_abs=0.12,
+        fill_pnl=0,
+        timestamp_ms=now.timestamp() * 1000,
+        timestamp=now,
+        raw_count=2,
+        rows=rows,
     )
     order = Order(
-        id=24080, exchange_order_id=own_id, side="buy", symbol="BTC/USDT",
-        quantity=0.02, price=60000, status="filled", created_at=now,
+        id=24080,
+        exchange_order_id=own_id,
+        side="buy",
+        symbol="BTC/USDT",
+        quantity=0.02,
+        price=60000,
+        status="filled",
+        created_at=now,
         decision_id=973608,
     )
     OkxOrderFactSyncService._apply_fill_to_order(
-        order, complete, now=now, sync_status=OKX_SYNC_CONFIRMED,
-        contract_size=0.01, contract_size_source="okx_public_instruments",
+        order,
+        complete,
+        now=now,
+        sync_status=OKX_SYNC_CONFIRMED,
+        contract_size=0.01,
+        contract_size_source="okx_public_instruments",
     )
     partial = replace(
-        complete, contracts=1, trade_ids=("trade-0",), raw_count=1,
-        rows=(rows[0],), pagination_complete=False,
+        complete,
+        contracts=1,
+        trade_ids=("trade-0",),
+        raw_count=1,
+        rows=(rows[0],),
+        pagination_complete=False,
     )
     decision = AIDecision(
-        id=973608, model_name="ensemble_trader", symbol="BTC/USDT", action="short",
-        confidence=0.5, reasoning="test", is_paper=True,
+        id=973608,
+        model_name="ensemble_trader",
+        symbol="BTC/USDT",
+        action="short",
+        confidence=0.5,
+        reasoning="test",
+        is_paper=True,
         raw_llm_response={
             "decision_state_machine": {
-                "stages": [{
-                    "stage": "exchange_submit", "status": "passed",
-                    "data": {
-                        "has_execution_result": True, "status": "filled",
-                        "exchange_order_id": receipt_id,
-                    },
-                }],
+                "stages": [
+                    {
+                        "stage": "exchange_submit",
+                        "status": "passed",
+                        "data": {
+                            "has_execution_result": True,
+                            "status": "filled",
+                            "exchange_order_id": receipt_id,
+                        },
+                    }
+                ],
             },
         },
     )
 
     result = OkxOrderFactSyncService(mode="paper")._apply_local_order_facts(
-        [order], fills=[partial], fills_by_order_id={own_id: partial},
-        order_rows_by_id={
-            receipt_id: {**_order_row(now, order_id=receipt_id), "accFillSz": "7.3"}
-        },
-        protection_execution_by_order_id={}, contract_sizes={"BTC-USDT-SWAP": 0.01},
+        [order],
+        fills=[partial],
+        fills_by_order_id={own_id: partial},
+        order_rows_by_id={receipt_id: {**_order_row(now, order_id=receipt_id), "accFillSz": "7.3"}},
+        protection_execution_by_order_id={},
+        contract_sizes={"BTC-USDT-SWAP": 0.01},
         decisions_by_id={973608: decision},
-        now=now, since=now - timedelta(days=1), authoritative_absence_order_ids=set(),
+        now=now,
+        since=now - timedelta(days=1),
+        authoritative_absence_order_ids=set(),
     )
 
     assert result[1] == 0
@@ -1902,34 +2245,60 @@ def test_order_fact_report_prioritizes_blocking_samples() -> None:
 def test_fill_refresh_preserves_only_identity_matching_confirmed_protection(change) -> None:
     now = datetime.now(UTC)
     fill = OkxNativeFillGroup(
-        order_id="protection", trade_ids=("trade-1",), inst_id="ACT-USDT-SWAP",
-        symbol="ACT/USDT", side="buy", pos_side="net", contracts=4, avg_price=0.00895,
-        fee_abs=0.001, fill_pnl=0, timestamp_ms=now.timestamp() * 1000,
-        timestamp=now, raw_count=1, rows=(_act_fill_row(now, order_id="protection"),),
+        order_id="protection",
+        trade_ids=("trade-1",),
+        inst_id="ACT-USDT-SWAP",
+        symbol="ACT/USDT",
+        side="buy",
+        pos_side="net",
+        contracts=4,
+        avg_price=0.00895,
+        fee_abs=0.001,
+        fill_pnl=0,
+        timestamp_ms=now.timestamp() * 1000,
+        timestamp=now,
+        raw_count=1,
+        rows=(_act_fill_row(now, order_id="protection"),),
     )
     lifecycle = {
-        "lifecycle_complete": True, "source_authority": "okx_algo_history_plus_fills_history",
-        "generated_order_id": "protection", "inst_id": "ACT-USDT-SWAP",
-        "close_side": "buy", "position_side": "short", "contracts": 4,
-        "algo_id": "algo-1", "reduce_only": True,
+        "lifecycle_complete": True,
+        "source_authority": "okx_algo_history_plus_fills_history",
+        "generated_order_id": "protection",
+        "inst_id": "ACT-USDT-SWAP",
+        "close_side": "buy",
+        "position_side": "short",
+        "contracts": 4,
+        "algo_id": "algo-1",
+        "reduce_only": True,
     }
     if change is not None:
         lifecycle[change] = 5 if change == "contracts" else "wrong-identity"
     order = Order(
-        status="filled", exchange_order_id="protection", quantity=4,
-        okx_raw_fills={"fills_history_confirmed": True, "base_quantity": 4,
-                       "protection_execution": lifecycle},
+        status="filled",
+        exchange_order_id="protection",
+        quantity=4,
+        okx_raw_fills={
+            "fills_history_confirmed": True,
+            "base_quantity": 4,
+            "protection_execution": lifecycle,
+        },
     )
     OkxOrderFactSyncService._apply_fill_to_order(
-        order, fill, now=now, sync_status=OKX_SYNC_CONFIRMED,
-        contract_size=1, contract_size_source="okx_public_instruments",
+        order,
+        fill,
+        now=now,
+        sync_status=OKX_SYNC_CONFIRMED,
+        contract_size=1,
+        contract_size_source="okx_public_instruments",
     )
     assert ("protection_execution" in order.okx_raw_fills) is (change is None)
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("stuck_cursor", [False, True])
-async def test_recent_order_sync_requires_all_fill_pages(tmp_path, monkeypatch, stuck_cursor) -> None:
+async def test_recent_order_sync_requires_all_fill_pages(
+    tmp_path, monkeypatch, stuck_cursor
+) -> None:
     await _init_test_db(tmp_path, monkeypatch, "recent-many-fills.db")
     now = datetime.now(UTC)
     rows = [
@@ -1949,22 +2318,33 @@ async def test_recent_order_sync_requires_all_fill_pages(tmp_path, monkeypatch, 
             start = 0
             if params.get("after") and not stuck_cursor:
                 start = next(
-                    index + 1 for index, row in enumerate(rows)
-                    if row["billId"] == params["after"]
+                    index + 1 for index, row in enumerate(rows) if row["billId"] == params["after"]
                 )
-            return {"data": rows[start:start + 100]}
+            return {"data": rows[start : start + 100]}
 
     ccxt = PagedCcxt()
     try:
         async with get_session_ctx() as session:
-            session.add(Order(
-                model_name="ensemble_trader", execution_mode="paper", symbol="BTC/USDT",
-                side="buy", order_type="market", quantity=2.05, price=60102.0,
-                status="filled", fee=0.0, exchange_order_id="many-fills",
-                created_at=now, filled_at=now,
-            ))
+            session.add(
+                Order(
+                    model_name="ensemble_trader",
+                    execution_mode="paper",
+                    symbol="BTC/USDT",
+                    side="buy",
+                    order_type="market",
+                    quantity=2.05,
+                    price=60102.0,
+                    status="filled",
+                    fee=0.0,
+                    exchange_order_id="many-fills",
+                    created_at=now,
+                    filled_at=now,
+                )
+            )
         report = await OkxOrderFactSyncService(
-            mode="paper", timeout_seconds=5.0, priority_only=True,
+            mode="paper",
+            timeout_seconds=5.0,
+            priority_only=True,
             executor_factory=_executor_factory(ccxt),
         ).sync()
         async with get_session_ctx() as session:
@@ -1985,10 +2365,15 @@ async def test_recent_order_sync_requires_all_fill_pages(tmp_path, monkeypatch, 
 
 def test_stored_first_page_is_not_permanently_authoritative() -> None:
     order = SimpleNamespace(
-        status="filled", exchange_order_id="many-fills", okx_inst_id="BTC-USDT-SWAP",
+        status="filled",
+        exchange_order_id="many-fills",
+        okx_inst_id="BTC-USDT-SWAP",
         okx_raw_fills={
-            "fills_history_confirmed": True, "order_id": "many-fills",
-            "inst_id": "BTC-USDT-SWAP", "contracts": 100.0, "avg_price": 60000.0,
+            "fills_history_confirmed": True,
+            "order_id": "many-fills",
+            "inst_id": "BTC-USDT-SWAP",
+            "contracts": 100.0,
+            "avg_price": 60000.0,
             "trade_ids": [str(index) for index in range(100)],
             "rows": [{"tradeId": str(index)} for index in range(100)],
         },
@@ -2001,7 +2386,8 @@ def test_stored_first_page_is_not_permanently_authoritative() -> None:
 
 @pytest.mark.asyncio
 async def test_account_discovery_persists_signed_stop_fill(
-    tmp_path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     await _init_test_db(tmp_path, monkeypatch, "signed-stop-discovery.db")
     now = datetime.now(UTC)
@@ -2034,17 +2420,20 @@ async def test_account_discovery_persists_signed_stop_fill(
 
     ccxt = StopHistoryCcxt(
         fills=[filled],
-        orders=[{
-            **_order_row(now, order_id=order_id),
-            "side": "sell",
-            "posSide": "long",
-            "accFillSz": "2",
-            "avgPx": "59400",
-        }],
+        orders=[
+            {
+                **_order_row(now, order_id=order_id),
+                "side": "sell",
+                "posSide": "long",
+                "accFillSz": "2",
+                "avgPx": "59400",
+            }
+        ],
     )
     try:
         report = await OkxOrderFactSyncService(
-            mode="paper", executor_factory=_executor_factory(ccxt),
+            mode="paper",
+            executor_factory=_executor_factory(ccxt),
         ).sync()
 
         assert "protection_algo_history" in report["completed_stages"]
@@ -2062,7 +2451,9 @@ async def test_account_discovery_persists_signed_stop_fill(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("matching_scope", [True, False])
 async def test_account_discovery_recovers_signed_stop_outside_recent_fill_pages(
-    tmp_path, monkeypatch: pytest.MonkeyPatch, matching_scope: bool,
+    tmp_path,
+    monkeypatch: pytest.MonkeyPatch,
+    matching_scope: bool,
 ) -> None:
     await _init_test_db(tmp_path, monkeypatch, "historical-signed-stop.db")
     now = datetime.now(UTC)
@@ -2100,28 +2491,47 @@ async def test_account_discovery_recovers_signed_stop_outside_recent_fill_pages(
             return {"data": [algo] if params.get("ordType") == "oco" else []}
 
     service = OkxOrderFactSyncService(
-        mode="paper", limit=1, phase3_order_sync_start=now - timedelta(days=7),
-        executor_factory=_executor_factory(HistoricalStopCcxt(
-            fills=[signed_fill, _fill_row(now, order_id="recent-fill")],
-        )),
+        mode="paper",
+        limit=1,
+        phase3_order_sync_start=now - timedelta(days=7),
+        executor_factory=_executor_factory(
+            HistoricalStopCcxt(
+                fills=[signed_fill, _fill_row(now, order_id="recent-fill")],
+            )
+        ),
     )
     async with get_session_ctx() as session:
         stop = Order(
-            model_name="ensemble_trader", execution_mode="paper", order_type="market",
+            model_name="ensemble_trader",
+            execution_mode="paper",
+            order_type="market",
             created_at=old,
         )
         service._apply_fill_to_order(
-            stop, order_fact_sync_module.group_okx_native_fill_rows([filled])[0],
-            now=old, sync_status=OKX_SYNC_CONFIRMED, contract_size=0.01,
+            stop,
+            order_fact_sync_module.group_okx_native_fill_rows([filled])[0],
+            now=old,
+            sync_status=OKX_SYNC_CONFIRMED,
+            contract_size=0.01,
             contract_size_source="okx_public_instruments",
         )
         session.add(stop)
-        session.add(Order(
-            model_name="ensemble_trader", execution_mode="paper", symbol="BTC/USDT",
-            side="buy", order_type="market", quantity=0.02, price=60000.0,
-            status="filled", fee=0.0, exchange_order_id="recent-fill",
-            created_at=now, filled_at=now,
-        ))
+        session.add(
+            Order(
+                model_name="ensemble_trader",
+                execution_mode="paper",
+                symbol="BTC/USDT",
+                side="buy",
+                order_type="market",
+                quantity=0.02,
+                price=60000.0,
+                status="filled",
+                fee=0.0,
+                exchange_order_id="recent-fill",
+                created_at=now,
+                filled_at=now,
+            )
+        )
 
     try:
         report = await service.sync()
@@ -2524,7 +2934,9 @@ async def test_priority_sync_recovers_confirmed_entry_receipt_without_local_orde
         async with get_session_ctx() as session:
             session.add(decision)
         service = OkxOrderFactSyncService(
-            mode="paper", priority_only=True, executor_factory=_executor_factory(ccxt),
+            mode="paper",
+            priority_only=True,
+            executor_factory=_executor_factory(ccxt),
         )
 
         report = await service.sync()
@@ -2538,7 +2950,9 @@ async def test_priority_sync_recovers_confirmed_entry_receipt_without_local_orde
             assert stored_order.exchange_order_id == fill.order_id
             assert stored_order.decision_id == decision.id
             assert stored_decision.was_executed is True
-            assert stored_decision.raw_llm_response["execution_result"]["exchange_confirmed"] is True
+            assert (
+                stored_decision.raw_llm_response["execution_result"]["exchange_confirmed"] is True
+            )
 
         second = await service.sync()
         assert second["backfilled_count"] == 0
@@ -2563,7 +2977,8 @@ async def test_priority_sync_does_not_promote_unconfirmed_entry_receipt(
     decision.raw_llm_response = {
         **decision.raw_llm_response,
         "execution_result": {
-            "exchange_confirmed": confirmed, "status": status,
+            "exchange_confirmed": confirmed,
+            "status": status,
             "exchange_order_id": fill.order_id,
         },
     }
@@ -2572,7 +2987,9 @@ async def test_priority_sync_does_not_promote_unconfirmed_entry_receipt(
         async with get_session_ctx() as session:
             session.add(decision)
         report = await OkxOrderFactSyncService(
-            mode="paper", priority_only=True, executor_factory=_executor_factory(ccxt),
+            mode="paper",
+            priority_only=True,
+            executor_factory=_executor_factory(ccxt),
         ).sync()
         assert report["completed_stages"] == ["priority_queue_idle"]
         assert ccxt.calls == []
@@ -2727,7 +3144,8 @@ async def test_explicit_recovery_order_uses_historical_fills_for_recent_large_or
 
 @pytest.mark.asyncio
 async def test_recovery_checks_order_state_even_after_confirming_target_fill(
-    tmp_path, monkeypatch,
+    tmp_path,
+    monkeypatch,
 ) -> None:
     await _init_test_db(tmp_path, monkeypatch, "targeted-recovery-terminal-state.db")
     now = datetime.now(UTC)
@@ -2741,15 +3159,21 @@ async def test_recovery_checks_order_state_even_after_confirming_target_fill(
 
     ccxt = TargetOnlyOrderHistory(
         fills=[_act_fill_row(now, order_id=order_id)],
-        orders=[{
-            **_act_order_row(now, order_id=order_id),
-            "state": "canceled", "ordType": "ioc", "sz": "10", "accFillSz": "4",
-        }],
+        orders=[
+            {
+                **_act_order_row(now, order_id=order_id),
+                "state": "canceled",
+                "ordType": "ioc",
+                "sz": "10",
+                "accFillSz": "4",
+            }
+        ],
         instruments=[_act_instrument_row()],
     )
     try:
         await OkxOrderFactSyncService(
-            mode="paper", recovery_order_ids=[order_id],
+            mode="paper",
+            recovery_order_ids=[order_id],
             executor_factory=_executor_factory(ccxt),
         ).sync()
         async with get_session_ctx() as session:
@@ -2923,10 +3347,12 @@ async def test_completed_submit_stage_recovers_only_unconfirmed_execution(
                                 "status": "completed" if already_confirmed else "failed",
                                 "data": {} if already_confirmed else {"error_type": "cancelled"},
                             },
-                        ]
+                        ],
                     },
                     "execution_result": {
-                        "source": "exchange_confirmed" if already_confirmed else "exchange_not_confirmed",
+                        "source": "exchange_confirmed"
+                        if already_confirmed
+                        else "exchange_not_confirmed",
                         "status": "filled" if already_confirmed else "rejected",
                         "exchange_confirmed": already_confirmed,
                         "exchange_order_id": "okx-timeout-fill" if already_confirmed else None,
@@ -2969,7 +3395,8 @@ async def test_completed_submit_stage_recovers_only_unconfirmed_execution(
         assert "fills_account" not in ccxt.calls
         assert report["confirmed_count"] == 1
         assert report["samples"][0]["kind"] == (
-            "local_order_confirmed" if already_confirmed
+            "local_order_confirmed"
+            if already_confirmed
             else "local_order_confirmed_from_completed_submit_stage"
         )
         assert order.status == "filled"
@@ -2986,7 +3413,9 @@ async def test_completed_submit_stage_recovers_only_unconfirmed_execution(
             assert "completed_submit_fill_recovery" not in raw
             return
         assert raw["execution_result"]["exit_progress"] is exit_progress
-        assert raw["execution_result"]["raw_response"]["protection_submission"]["state"] == "confirmed"
+        assert (
+            raw["execution_result"]["raw_response"]["protection_submission"]["state"] == "confirmed"
+        )
         assert raw["trade_recommendation_contract"]["execution"]["exit_progress"] is exit_progress
         assert raw["decision_state_machine"]["current_stage"] == "exchange_confirm"
         assert raw["decision_state_machine"]["current_status"] == "completed"
@@ -3494,19 +3923,37 @@ def test_native_close_sync_does_not_claim_same_exchange_id_twice(case: str) -> N
 
     def make_receipt(order_id: int) -> Order:
         return Order(
-            id=order_id, execution_mode="paper", symbol="ACT/USDT", side="sell",
-            status="partial", quantity=4.0, filled_at=now, okx_inst_id="ACT-USDT-SWAP",
-            okx_sync_status=pending_status, okx_raw_fills={
-                "source": pending_status, "contracts": 4.0, "base_quantity": 4.0,
+            id=order_id,
+            execution_mode="paper",
+            symbol="ACT/USDT",
+            side="sell",
+            status="partial",
+            quantity=4.0,
+            filled_at=now,
+            okx_inst_id="ACT-USDT-SWAP",
+            okx_sync_status=pending_status,
+            okx_raw_fills={
+                "source": pending_status,
+                "contracts": 4.0,
+                "base_quantity": 4.0,
             },
         )
 
     def make_fill(order_id: str) -> OkxNativeFillGroup:
         return OkxNativeFillGroup(
-            order_id=order_id, trade_ids=(f"trade-{order_id}",), inst_id="ACT-USDT-SWAP",
-            symbol="ACT/USDT", side="sell", pos_side="net", contracts=4.0, avg_price=0.01,
-            fee_abs=0.001, fill_pnl=-0.01, timestamp=now,
-            timestamp_ms=now.timestamp() * 1000, raw_count=1,
+            order_id=order_id,
+            trade_ids=(f"trade-{order_id}",),
+            inst_id="ACT-USDT-SWAP",
+            symbol="ACT/USDT",
+            side="sell",
+            pos_side="net",
+            contracts=4.0,
+            avg_price=0.01,
+            fee_abs=0.001,
+            fill_pnl=-0.01,
+            timestamp=now,
+            timestamp_ms=now.timestamp() * 1000,
+            raw_count=1,
         )
 
     receipts = [make_receipt(1)]
@@ -3516,12 +3963,15 @@ def test_native_close_sync_does_not_claim_same_exchange_id_twice(case: str) -> N
     if case == "ambiguous":
         fills.append(make_fill("101"))
 
-    confirmed, _, _, _, samples = OkxOrderFactSyncService(
-        mode="paper"
-    )._apply_local_order_facts(
-        receipts, fills=fills, fills_by_order_id={fill.order_id: fill for fill in fills},
-        order_rows_by_id={}, protection_execution_by_order_id={},
-        contract_sizes={"ACT-USDT-SWAP": 1.0}, now=now, since=now - timedelta(minutes=1),
+    confirmed, _, _, _, samples = OkxOrderFactSyncService(mode="paper")._apply_local_order_facts(
+        receipts,
+        fills=fills,
+        fills_by_order_id={fill.order_id: fill for fill in fills},
+        order_rows_by_id={},
+        protection_execution_by_order_id={},
+        contract_sizes={"ACT-USDT-SWAP": 1.0},
+        now=now,
+        since=now - timedelta(minutes=1),
         authoritative_absence_order_ids=set(),
         occupied_fill_ids={"100"} if case == "owned" else set(),
     )
@@ -4367,15 +4817,23 @@ async def test_complete_embedded_okx_order_detail_is_promoted_from_execution_res
 @pytest.mark.asyncio
 @pytest.mark.parametrize("state, local_status", [("filled", "filled"), ("canceled", "partial")])
 async def test_sync_recovers_detail_without_fills_and_upgrades_idempotently(
-    tmp_path, monkeypatch, state, local_status,
+    tmp_path,
+    monkeypatch,
+    state,
+    local_status,
 ) -> None:
     await _init_test_db(tmp_path, monkeypatch, "detail-upgrade.db")
     now = datetime.now(UTC)
     order_id = "detail-upgrade-1"
     detail = {
         **_act_order_row(now, order_id=order_id),
-        "state": state, "accFillSz": "4", "tradeId": "last-detail-trade",
-        "fee": 0, "pnl": 0, "fillPnl": "999", "uTime": _ms(now),
+        "state": state,
+        "accFillSz": "4",
+        "tradeId": "last-detail-trade",
+        "fee": 0,
+        "pnl": 0,
+        "fillPnl": "999",
+        "uTime": _ms(now),
     }
 
     class DetailCcxt(_FakeCcxt):
@@ -4385,16 +4843,29 @@ async def test_sync_recovers_detail_without_fills_and_upgrades_idempotently(
 
     ccxt = DetailCcxt(instruments=[_act_instrument_row()])
     service = OkxOrderFactSyncService(
-        mode="paper", timeout_seconds=5, executor_factory=_executor_factory(ccxt),
+        mode="paper",
+        timeout_seconds=5,
+        executor_factory=_executor_factory(ccxt),
     )
     try:
         async with get_session_ctx() as session:
-            session.add(Order(
-                model_name="ensemble_trader", execution_mode="paper", symbol="ACT/USDT",
-                side="buy", order_type="market", quantity=9, price=0.00895,
-                status="filled", fee=8, okx_fill_pnl=999, exchange_order_id=order_id,
-                created_at=now, filled_at=now,
-            ))
+            session.add(
+                Order(
+                    model_name="ensemble_trader",
+                    execution_mode="paper",
+                    symbol="ACT/USDT",
+                    side="buy",
+                    order_type="market",
+                    quantity=9,
+                    price=0.00895,
+                    status="filled",
+                    fee=8,
+                    okx_fill_pnl=999,
+                    exchange_order_id=order_id,
+                    created_at=now,
+                    filled_at=now,
+                )
+            )
         report = await service.sync()
         assert report["confirmed_count"] == 1
         async with get_session_ctx() as session:
@@ -4519,3 +4990,24 @@ async def test_terminal_partial_fill_order_detail_is_authoritative(
         assert order.okx_raw_fills["fills_history_confirmed"] is False
     finally:
         await close_db()
+
+
+@pytest.mark.parametrize("conflict", ["quantity", "order", "client", "unconfirmed"])
+def test_partial_recovery_rejects_conflicting_or_absent_facts(conflict):
+    decision, order, fill, now = _interrupted_confirmed_entry()
+    decision.was_executed = False
+    order.status = "partial"
+    order.okx_state = "canceled"
+    raw = decision.raw_llm_response
+    raw["execution_result"] = {"status": "cancelled", "exchange_order_id": fill.order_id}
+    if conflict == "quantity":
+        order.okx_raw_fills["rows"][0]["fillSz"] = "1"
+    elif conflict == "order":
+        raw["execution_result"]["exchange_order_id"] = "other"
+    elif conflict == "client":
+        order.okx_raw_fills["order_rows"] = [{"ordId": fill.order_id, "clOrdId": "BBNP89"}]
+    else:
+        order.okx_raw_fills["rows"] = []
+    assert not _recover_confirmed_entry_decision(order, decision, now=now)
+    assert not decision.was_executed
+    assert raw["execution_result"]["status"] == "cancelled"
