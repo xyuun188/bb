@@ -215,6 +215,7 @@ def _use_bounded_training_entry(
     decision: DecisionOutput,
     *,
     raw_return_pct: float = 0.9,
+    historical: bool = False,
 ) -> dict:
     decision.raw_response["opportunity_score"]["return_distribution_contract"][
         "gross_market_distribution"
@@ -235,7 +236,7 @@ def _use_bounded_training_entry(
                 "historical_quality_gate_is_observation_only",
                 "current_directional_evidence_is_training_eligible",
             ],
-            "authorized": True,
+            "authorized": historical,
             "single_trade_risk_fraction_cap": PAPER_TRAINING_SINGLE_TRADE_RISK_FRACTION,
         }
     )
@@ -251,12 +252,7 @@ async def _balance(_mode: str, _decision: DecisionOutput | None) -> float:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("raw_return_pct", [0.03, 0.09])
-async def test_bounded_training_take_profit_rewards_more_than_one_stop(
-    raw_return_pct: float,
-) -> None:
-    # Live shape: four training shorts opened with a take profit exactly one
-    # stop distance away, so every payoff was capped at 1:1 and the
-    # progressive profit lock had no span between 1R and the target.
+async def test_bounded_training_take_profit_is_diagnostic_only(raw_return_pct: float) -> None:
     decision = _decision()
     decision.take_profit_pct = 0.0
     _use_bounded_training_entry(decision, raw_return_pct=raw_return_pct)
@@ -265,11 +261,16 @@ async def test_bounded_training_take_profit_rewards_more_than_one_stop(
     await policy.apply(decision, "paper", [])
 
     sizing = decision.raw_response["profit_risk_sizing"]
-    assert sizing["production_eligible"] is True
-    stop = decision.stop_loss_pct
-    minimum_target = stop * PAPER_TRAINING_TAKE_PROFIT_STOP_MULTIPLE
-    assert decision.take_profit_pct + 1e-12 >= minimum_target
-    assert sizing["dynamic_take_profit_fraction"] == pytest.approx(decision.take_profit_pct)
+    assert sizing["paper_training_shadow_only"] is True
+    assert sizing["production_eligible"] is False
+    assert sizing["final_notional_usdt"] == 0.0
+    assert decision.position_size_pct == 0.0
+    # The proposed risk geometry remains auditable but cannot alter executable
+    # protection because this candidate has no order authorization.
+    assert sizing["dynamic_take_profit_fraction"] >= (
+        sizing["stressed_loss_fraction"] * PAPER_TRAINING_TAKE_PROFIT_STOP_MULTIPLE
+    )
+    assert decision.take_profit_pct == 0.0
 
 
 @pytest.mark.asyncio
@@ -378,9 +379,7 @@ async def test_verified_stop_slippage_reduces_size_without_widening_stop(
 
 @pytest.mark.asyncio
 async def test_bounded_training_uses_one_fifth_of_the_ordinary_risk_budget() -> None:
-    # A training entry samples a weak edge. It keeps the ordinary stop and
-    # leverage policy but risks a fifth of the budget so one training stop
-    # cannot outweigh the sampled fee-after mean.
+    # Retain the historical training budget only as a comparison baseline.
     ordinary = _decision()
     training = deepcopy(ordinary)
     _use_bounded_training_entry(training)
@@ -404,16 +403,20 @@ async def test_bounded_training_uses_one_fifth_of_the_ordinary_risk_budget() -> 
     assert (
         training_sizing["planned_stressed_loss_usdt"] <= training_sizing["risk_budget_usdt"] + 1e-8
     )
-    # The stop distance and leverage are risk policy, not a function of the
-    # sampling budget.
+    # The stop distance is risk policy, but shadow candidates have no
+    # executable leverage or notional even when diagnostic risk is calculable.
     assert training_sizing["stressed_loss_fraction"] == pytest.approx(
         ordinary_sizing["stressed_loss_fraction"]
     )
-    assert training_sizing["final_leverage"] == ordinary_sizing["final_leverage"]
+    assert training_sizing["paper_training_shadow_only"] is True
+    assert training_sizing["production_eligible"] is False
+    assert training_sizing["final_notional_usdt"] == 0.0
+    assert training_sizing["final_leverage"] == 1.0
+    assert training.position_size_pct == 0.0
 
 
 @pytest.mark.asyncio
-async def test_bounded_training_with_negative_downside_passes_execution_contract() -> None:
+async def test_bounded_training_with_negative_downside_stays_shadow_only() -> None:
     training = _decision()
     _use_bounded_training_entry(training)
     opportunity = training.raw_response["opportunity_score"]
@@ -427,29 +430,33 @@ async def test_bounded_training_with_negative_downside_passes_execution_contract
 
     sizing = training.raw_response["profit_risk_sizing"]
     assert sizing["paper_training_order_economics"]["passed"] is True
-    assert sizing["production_eligible"] is True
+    assert sizing["production_eligible"] is False
+    assert sizing["paper_training_shadow_only"] is True
+    assert sizing["final_notional_usdt"] == 0.0
     assert sizing["return_lcb_pct"] > 0.0
     assert sizing["stressed_loss_fraction"] >= 0.03
     assert training.stop_loss_pct == pytest.approx(0.02)
     assert 0.0 < sizing["planned_stressed_loss_usdt"] <= sizing["risk_budget_usdt"]
-    assert RiskEngine().assess(training, [], 1000.0).approved is True
-    assert (
-        reconcile_profit_risk_sizing(
-            training,
-            final_notional_usdt=sizing["final_notional_usdt"],
-            final_leverage=training.suggested_leverage,
-            source="okx_pre_submit_order_shape",
-        )["eligible"]
-        is True
+    assert RiskEngine().assess(training, [], 1000.0).approved is False
+    result = reconcile_profit_risk_sizing(
+        training,
+        final_notional_usdt=10.0,
+        final_leverage=training.suggested_leverage,
+        source="okx_pre_submit_order_shape",
     )
-    raw = training.raw_response
-    contract, reasons = validate_entry_execution_contract(raw)
-    assert reasons == []
+    assert result["eligible"] is False
+    assert "upstream_sizing_ineligible" in result["reasons"]
+    contract, reasons = validate_entry_execution_contract(training.raw_response)
+    assert "normal_paper_trade_training_shadow_only" in reasons
     assert contract["execution_scope"] == "paper_only"
     assert contract["production_permission"] is False
-    assert _return_entry_contract_result(training, "paper").passed is True
+    assert _return_entry_contract_result(training, "paper").passed is False
     assert _return_entry_contract_result(training, "live").passed is False
 
+    raw = deepcopy(training.raw_response)
+    # Replay the attempted 10 USDT size to isolate each validation error;
+    # the rejected decision itself must retain zero executable notional.
+    raw["profit_risk_sizing"]["final_notional_usdt"] = 10.0
     for change, expected_reason in (
         ({"return_lcb_pct": None}, "normal_paper_size_aware_downside_return_missing"),
         ({"return_lcb_pct": -50.0}, "paper_training_downside_stress_understated"),
@@ -457,7 +464,7 @@ async def test_bounded_training_with_negative_downside_passes_execution_contract
         # the bound must still match the quoted risk-adjusted objective.
         ({"return_lcb_pct": 0.0}, "paper_training_risk_adjusted_return_mismatch"),
         ({"return_lcb_pct": 9.0}, "paper_training_risk_adjusted_return_mismatch"),
-        # 0.001% on a ~75 USDT order is ~0.00075 USDT: below the review floor.
+        # 0.001% on 10 USDT is below the review floor.
         ({"expected_net_return_pct": 0.001}, "paper_training_order_value_below_minimum"),
         ({"risk_budget_usdt": 0.01}, "normal_paper_planned_loss_invalid"),
     ):
@@ -497,71 +504,137 @@ async def test_full_review_roster_routes_training_to_observation_only() -> None:
     fresh_training = _decision()
     _use_bounded_training_entry(fresh_training)
     await policy.apply(fresh_training, "paper", positions[:-1])
-    assert fresh_training.raw_response["profit_risk_sizing"]["production_eligible"] is True
+    assert fresh_training.raw_response["profit_risk_sizing"]["production_eligible"] is False
+    assert fresh_training.raw_response["profit_risk_sizing"]["paper_training_shadow_only"] is True
+    assert fresh_training.position_size_pct == 0.0
 
 
 @pytest.mark.asyncio
-async def test_training_tiny_order_is_blocked_but_confirmed_partial_fill_is_reconciled() -> None:
+async def test_training_candidates_never_reconcile_into_new_orders() -> None:
     training = _decision()
     _use_bounded_training_entry(training)
     await EntryProfitRiskSizingPolicy(allocated_order_balance=_balance).apply(training, "paper", [])
-    sizing_size = training.raw_response["profit_risk_sizing"]
-    candidate = deepcopy(training)
-    # Stay at the exchange minimum so the review floor is the only rejection
-    # reason here; a confirmed fill below the minimum is settled separately.
-    tiny = max(
-        0.015 / max(sizing_size["expected_net_return_pct"], 1e-9) / 100.0,
-        float(sizing_size["minimum_order_notional_usdt"]),
-    )
-    result = reconcile_profit_risk_sizing(
-        candidate,
-        final_notional_usdt=tiny,
-        final_leverage=candidate.suggested_leverage,
-        source="okx_pre_submit_order_shape",
-    )
-    assert result["eligible"] is False
-    assert "paper_training_order_value_below_minimum" in result["reasons"]
-    assert "execution_notional_below_exchange_minimum" not in result["reasons"]
+    sizing = training.raw_response["profit_risk_sizing"]
 
-    for downside, expected_reason in (
-        (None, "normal_paper_size_aware_downside_return_missing"),
-        (float("inf"), "normal_paper_size_aware_downside_return_missing"),
-        (0.0, None),
-        (-50.0, "paper_training_downside_stress_understated"),
-    ):
+    assert sizing["paper_training_shadow_only"] is True
+    assert sizing["production_eligible"] is False
+    assert sizing["final_notional_usdt"] == 0.0
+    assert training.position_size_pct == 0.0
+    for notional in (1.0, 10.0, sizing["target_notional_usdt"]):
         candidate = deepcopy(training)
-        candidate.raw_response["profit_risk_sizing"]["return_lcb_pct"] = downside
         result = reconcile_profit_risk_sizing(
             candidate,
-            final_notional_usdt=10.0,
-            final_leverage=candidate.suggested_leverage,
+            final_notional_usdt=notional,
+            final_leverage=max(candidate.suggested_leverage, 1.0),
             source="okx_pre_submit_order_shape",
+            execution_facts={
+                "okx_symbol": "BTC/USDT:USDT",
+                "order_contracts": notional,
+                "contract_size": 1,
+            },
         )
-        assert result["eligible"] is (expected_reason is None)
-        assert expected_reason is None or expected_reason in result["reasons"]
+        assert result["eligible"] is False
+        assert "upstream_sizing_ineligible" in result["reasons"]
+        assert candidate.position_size_pct == 0.0
+        assert result["sizing"]["final_notional_usdt"] == 0
+        if notional == sizing["minimum_order_notional_usdt"]:
+            assert "paper_training_order_value_below_minimum" in result["reasons"]
+            assert "execution_notional_below_exchange_minimum" not in result["reasons"]
 
-    result = reconcile_profit_risk_sizing(
-        training,
-        final_notional_usdt=10.0,
-        final_leverage=training.suggested_leverage,
+    # Risk calculations for a previously validated ordinary entry remain usable.
+    ordinary = _decision()
+    await EntryProfitRiskSizingPolicy(allocated_order_balance=_balance).apply(ordinary, "paper", [])
+    ordinary_sizing = ordinary.raw_response["profit_risk_sizing"]
+    assert ordinary_sizing["production_eligible"] is True
+    ordinary_fill = reconcile_profit_risk_sizing(
+        ordinary,
+        final_notional_usdt=ordinary_sizing["final_notional_usdt"],
+        final_leverage=ordinary.suggested_leverage,
         source="okx_pre_submit_order_shape",
-        execution_facts={"okx_symbol": "BTC/USDT:USDT", "order_contracts": 10, "contract_size": 1},
+        execution_facts={"okx_symbol": "BTC/USDT:USDT", "order_contracts": 1, "contract_size": 1},
     )
-    assert result["eligible"] is True
+    assert ordinary_fill["eligible"] is True
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bound", [None, float("inf"), 0.0, -50.0])
+async def test_training_shadow_downside_cannot_restore_permission(bound):
+    decision = _decision()
+    _use_bounded_training_entry(decision)
+    await EntryProfitRiskSizingPolicy(allocated_order_balance=_balance).apply(decision, "paper", [])
+    decision.raw_response["profit_risk_sizing"]["return_lcb_pct"] = bound
     result = reconcile_profit_risk_sizing(
-        training,
-        final_notional_usdt=1.0,
-        final_leverage=training.suggested_leverage,
+        decision, final_notional_usdt=10, final_leverage=1, source="okx_pre_submit_order_shape"
+    )
+    assert not result["eligible"]
+    assert "normal_paper_trade_training_shadow_only" in result["reasons"]
+    if bound == -50.0:
+        assert "paper_training_downside_stress_understated" in result["reasons"]
+    elif bound != 0.0:
+        assert "normal_paper_size_aware_downside_return_missing" in result["reasons"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing", [None, "order_id", "submission", "fingerprint", "symbol"])
+async def test_cached_training_order_only_recovers_a_matching_confirmed_fill(missing):
+    decision = _decision()
+    await EntryProfitRiskSizingPolicy(allocated_order_balance=_balance).apply(decision, "paper", [])
+    _use_bounded_training_entry(decision, historical=True)
+    sizing = decision.raw_response["profit_risk_sizing"]
+    submitted = {"okx_symbol": "BTC/USDT:USDT", "order_contracts": 10, "contract_size": 1}
+    pre = {
+        "source": "okx_pre_submit_order_shape",
+        "eligible": True,
+        "final_notional_usdt": 10.0,
+        "minimum_order_notional_usdt": 1.0,
+        "facts": submitted,
+        "facts_fingerprint": _fingerprint(submitted),
+    }
+    sizing.update(
+        paper_training_entry_mode=True,
+        production_eligible=True,
+        final_notional_usdt=10.0,
+        risk_budget_usdt=1.0,
+        execution_reconciliations=[] if missing == "submission" else [pre],
+    )
+    if missing == "fingerprint":
+        pre["facts_fingerprint"] = "changed"
+    for minimum in (5.0, 11.0):
+        uplift = uplift_profit_risk_sizing_to_exchange_minimum(
+            deepcopy(decision),
+            minimum_notional_usdt=minimum,
+            available_margin_usdt=1000,
+            leverage=1,
+            source="okx_pre_submit_protection_risk",
+        )
+        assert not uplift["eligible"] and not uplift["changed"]
+        assert "normal_paper_trade_training_shadow_only" in uplift["reasons"]
+    for source in (
+        "okx_pre_submit_order_shape",
+        "okx_51004_position_limit_retry",
+        "paper_confirmed_entry_fill",
+    ):
+        retry = reconcile_profit_risk_sizing(
+            deepcopy(decision), final_notional_usdt=10, final_leverage=1, source=source
+        )
+        assert not retry["eligible"] and retry["sizing"]["final_notional_usdt"] == 0
+        assert "normal_paper_trade_training_shadow_only" in retry["reasons"]
+    recovered = reconcile_profit_risk_sizing(
+        decision,
+        final_notional_usdt=0.5,
+        final_leverage=1,
         source="okx_confirmed_entry_fill",
         execution_facts={
-            "okx_symbol": "BTC/USDT:USDT",
-            "order_id": "partial-training",
+            "okx_symbol": "ETH/USDT:USDT" if missing == "symbol" else submitted["okx_symbol"],
+            "order_id": "" if missing == "order_id" else "partial-training",
             "filled_contracts": 1,
             "contract_size": 1,
-            "execution_price": 1,
+            "execution_price": 0.5,
         },
     )
-    assert result["eligible"] is True
+    assert recovered["eligible"] is (missing is None)
+    assert recovered["sizing"]["final_notional_usdt"] == (0.5 if missing is None else 0)
+    assert not _return_entry_contract_result(decision, "paper").passed
 
 
 def test_okx_leverage_tier_tracks_target_notional_across_contract_size_bounds() -> None:
@@ -639,7 +712,9 @@ def _size_aware_book_snapshot(notional: float) -> dict:
     }
 
 
-async def _sized_training_book(side, gross, *, equity=3769.91, floor=0.2, funding=0.0, low_price=False):
+async def _sized_training_book(
+    side, gross, *, equity=3769.91, floor=0.2, funding=0.0, low_price=False
+):
     decision = _decision()
     decision.action = Action.LONG if side == "long" else Action.SHORT
     book = _size_aware_book_snapshot(500.0)
@@ -699,7 +774,8 @@ async def test_rejected_training_quote_uses_priced_notional(side, edge):
     assert not quote["production_eligible"] and sizing["final_notional_usdt"] == 0
     assert 0 < quote["selected_notional_usdt"] < quote["original_notional_usdt"]
     expected = quote["selected_notional_usdt"] * quote["expected_net_return_pct"] / 100
-    assert sizing["expected_profit_usdt"] == pytest.approx(expected, abs=1e-8)
+    assert sizing["expected_profit_usdt"] == 0
+    assert sizing["shadow_expected_profit_usdt"] == pytest.approx(expected, abs=1e-8)
     assert economics["expected_profit_usdt"] == pytest.approx(expected, abs=1e-8)
     assert economics["passed"] is False
     assert economics["minimum_expected_profit_usdt"] == 0.04
@@ -708,15 +784,19 @@ async def test_rejected_training_quote_uses_priced_notional(side, edge):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("side,sign", [("long", 1), ("short", -1)])
 @pytest.mark.parametrize("move,passes", [(0.15, True), (0.16, False), (0.20, False)])
-async def test_training_repriced_move_budget(side, sign, move, passes):
+async def test_training_repriced_move_budget_cannot_create_order(side, sign, move, passes):
     decision = await _sized_training_book(side, 0.55, equity=30000, funding=-0.02)
     result = reconcile_profit_risk_sizing(
         decision,
         final_notional_usdt=40,
-        final_leverage=decision.suggested_leverage,
+        final_leverage=max(decision.suggested_leverage, 1.0),
         source="okx_pre_submit_order_shape",
     )
-    assert result["eligible"] and result["sizing"]["expected_profit_usdt"] == pytest.approx(0.10)
+    assert result["eligible"] is False
+    assert "upstream_sizing_ineligible" in result["reasons"]
+    assert decision.position_size_pct == 0.0
+    assert decision.raw_response["profit_risk_sizing"]["paper_training_shadow_only"] is True
+    latest = 100 + sign * move
     decision.raw_response.update(
         pre_execution_analysis_basis={
             "version": "2026-08-19.entry-analysis-basis.v1",
@@ -725,48 +805,50 @@ async def test_training_repriced_move_budget(side, sign, move, passes):
             "action": decision.action.value,
             "snapshot_price": 100,
         },
-        pre_execution_price_check={"snapshot_price": 100, "latest_price": 100},
+        pre_execution_price_check={"snapshot_price": 100, "latest_price": latest},
     )
+    # The price guard defers to an existing sizing veto. It must never issue a limit.
     assert paper_entry_price_budget_reason(decision, "paper") is None
-    latest = 100 + sign * move
+    assert not decision.raw_response["pre_execution_price_check"].get("return_budget_verified")
     guard = paper_entry_execution_price_limit(
         decision, "paper", latest_price=latest, tick_size=0.01
     )
-    assert guard["eligible"] is passes
-    assert guard["limit_price"] == pytest.approx(100 + sign * 0.15)
-    assert guard["worst_remaining_expected_net_return_pct"] * 40 / 100 == pytest.approx(0.04)
-    decision.raw_response["pre_execution_price_check"]["latest_price"] = latest
-    assert (paper_entry_price_budget_reason(decision, "paper") is None) is passes
+    assert not guard["eligible"]
+    economics = result["sizing"]["execution_reconciliations"][-1]["shadow_economics"]
+    assert economics["expected_profit_usdt"] == pytest.approx(0.10)
+    remaining = economics["expected_profit_usdt"] - sign * (latest - 100) * 40 / 100
+    assert (remaining + 1e-8 >= economics["minimum_expected_profit_usdt"]) is passes
+    assert not _return_entry_contract_result(decision, "paper").passed
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("side", ["long", "short"])
 @pytest.mark.parametrize("changed_fee", [False, True])
-async def test_training_replays_exact_quote_notional(side, changed_fee):
+async def test_training_replay_quote_is_diagnostic_not_submittable(side, changed_fee):
     decision = await _sized_training_book(side, 2.0, equity=30000, low_price=True)
-    first = reconcile_profit_risk_sizing(
-        decision,
-        final_notional_usdt=45.982000000000006,
-        final_leverage=decision.suggested_leverage,
-        source="okx_pre_submit_protection_risk",
-    )
-    assert first["eligible"]
-    assert first["sizing"]["execution_cost"]["order_notional_usdt"] == 45.982
-    if changed_fee:
-        decision.feature_snapshot["taker_fee_rate"] = 0.001
-    final = reconcile_profit_risk_sizing(
-        decision,
-        final_notional_usdt=45.87,
-        final_leverage=decision.suggested_leverage,
-        source="okx_pre_submit_order_shape",
-    )
-    if changed_fee:
-        assert not final["eligible"]
-        assert "paper_training_execution_quote_mismatch" in final["reasons"]
-    else:
-        assert final["eligible"], final["reasons"]
-        assert final["sizing"]["execution_cost"]["order_notional_usdt"] == 45.87
-        assert final["sizing"]["expected_profit_usdt"] >= 0.04
+    for source, notional in (
+        ("okx_pre_submit_protection_risk", 45.982000000000006),
+        ("okx_pre_submit_order_shape", 45.87),
+    ):
+        changed = changed_fee and source == "okx_pre_submit_order_shape"
+        if changed:
+            decision.feature_snapshot["taker_fee_rate"] = 0.001
+        result = reconcile_profit_risk_sizing(
+            decision,
+            final_notional_usdt=notional,
+            final_leverage=max(decision.suggested_leverage, 1.0),
+            source=source,
+        )
+        assert result["eligible"] is False
+        assert "upstream_sizing_ineligible" in result["reasons"]
+        assert decision.position_size_pct == 0.0
+        assert ("paper_training_execution_quote_mismatch" in result["reasons"]) is changed
+        event = result["sizing"]["execution_reconciliations"][-1]
+        assert event["final_notional_usdt"] == pytest.approx(notional)
+        if not changed:
+            assert event["shadow_economics"]["expected_profit_usdt"] >= 0.04
+        else:
+            assert "shadow_economics" not in event
 
 
 @pytest.mark.asyncio
@@ -791,26 +873,37 @@ async def test_training_shrink_rejects_changed_pricing_inputs(change):
         source="okx_pre_submit_order_shape",
     )
     assert not result["eligible"] and decision.position_size_pct == 0
+    assert "upstream_sizing_ineligible" in result["reasons"]
     assert "paper_training_execution_quote_mismatch" in result["reasons"]
+    assert "shadow_economics" not in result["sizing"]["execution_reconciliations"][-1]
+    assert decision.raw_response["profit_risk_sizing"]["paper_training_shadow_only"] is True
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("side", ["long", "short"])
 @pytest.mark.parametrize("floor,expected,passed", [(0.2, 0.1, True), (0.38, 0.028, False)])
-async def test_training_shrink_keeps_funding_once(side, floor, expected, passed):
+async def test_training_shrink_keeps_funding_in_shadow_diagnostics(side, floor, expected, passed):
     decision = await _sized_training_book(side, 0.55, equity=30000, floor=floor, funding=-0.02)
+    original_net = decision.raw_response["profit_risk_sizing"]["expected_net_return_pct"]
     for size in (100, 40):
         result = reconcile_profit_risk_sizing(
             decision,
             final_notional_usdt=size,
-            final_leverage=decision.suggested_leverage,
+            final_leverage=max(decision.suggested_leverage, 1.0),
             source="okx_pre_submit_order_shape"
             if size == 100
             else "okx_51004_position_limit_retry",
         )
-        assert result["eligible"] is (size == 100 or passed), result["reasons"]
-    assert result["sizing"]["expected_profit_usdt"] == pytest.approx(expected)
-    assert _return_entry_contract_result(decision, "paper").passed is passed
+        assert result["eligible"] is False
+        assert "upstream_sizing_ineligible" in result["reasons"]
+        sizing = result["sizing"]
+        assert sizing["expected_profit_usdt"] == sizing["final_notional_usdt"] == 0
+        assert sizing["expected_net_return_pct"] == original_net
+        observed = sizing["execution_reconciliations"][-1]["shadow_economics"]
+        reference = (0.235 if floor == 0.2 else 0.07) if size == 100 else expected
+        assert observed["expected_profit_usdt"] == pytest.approx(reference)
+        assert observed["passed"] is (size == 100 or passed)
+    assert _return_entry_contract_result(decision, "paper").passed is False
 
 
 @pytest.mark.asyncio
@@ -826,60 +919,66 @@ async def test_training_shrink_keeps_funding_once(side, floor, expected, passed)
 @pytest.mark.parametrize(
     "floor,profit,eligible", [(0.0, 0.18, True), (0.2, 0.108, True), (0.38, 0.036, False)]
 )
-async def test_reduced_training_quote_reprices_round_trip(side, source, floor, profit, eligible):
+async def test_reduced_training_quote_stays_diagnostic_not_executable(
+    side, source, floor, profit, eligible
+):
     decision = await _sized_training_book(side, 0.55, equity=30000, floor=floor)
     original = decision.raw_response["profit_risk_sizing"]
-    assert original["production_eligible"] and original["final_notional_usdt"] == 1000
-    assert 40 * original["expected_net_return_pct"] / 100 < 0.04
-    for _ in range(2 if eligible else 1):
-        result = reconcile_profit_risk_sizing(
-            decision,
-            final_notional_usdt=40,
-            final_leverage=decision.suggested_leverage,
-            source=source,
-        )
-        assert result["eligible"] is eligible, result["reasons"]
-        sizing = result["sizing"]
-        assert sizing["expected_profit_usdt"] == pytest.approx(profit)
-        assert sizing["risk_budget_usdt"] == original["risk_budget_usdt"]
-        assert sizing["planned_stressed_loss_usdt"] <= original["risk_budget_usdt"]
-        if not eligible:
-            assert "paper_training_order_value_below_minimum" in result["reasons"]
-            assert decision.position_size_pct == 0
-            return
-        opportunity = decision.raw_response["opportunity_score"]
-        assert opportunity["execution_cost"]["order_notional_usdt"] == 40
-        assert opportunity["expected_net_return_pct"] == pytest.approx(profit / 0.4)
-        assert validate_entry_execution_contract(decision.raw_response)[1] == []
-        assert _return_entry_contract_result(decision, "paper").passed
-        assert not _return_entry_contract_result(decision, "live").passed
+    assert original["paper_training_shadow_only"] is True
+    assert original["production_eligible"] is False
+    result = reconcile_profit_risk_sizing(
+        decision,
+        final_notional_usdt=40,
+        final_leverage=max(decision.suggested_leverage, 1.0),
+        source=source,
+    )
+    assert result["eligible"] is False
+    assert "upstream_sizing_ineligible" in result["reasons"]
+    sizing = result["sizing"]
+    assert (
+        sizing["expected_profit_usdt"]
+        == sizing["final_notional_usdt"]
+        == sizing["final_margin_usdt"]
+        == 0
+    )
+    assert sizing["shadow_expected_profit_usdt"] == original["shadow_expected_profit_usdt"]
+    event = sizing["execution_reconciliations"][-1]
+    assert event["source"] == source and event["eligible"] is False
+    assert event["shadow_economics"]["expected_profit_usdt"] == pytest.approx(profit)
+    assert event["shadow_economics"]["passed"] is eligible
+    assert ("paper_training_order_value_below_minimum" in result["reasons"]) is (not eligible)
+    assert result["sizing"]["risk_budget_usdt"] == original["risk_budget_usdt"]
+    assert decision.position_size_pct == 0.0
+    assert validate_entry_execution_contract(decision.raw_response)[1]
+    assert _return_entry_contract_result(decision, "paper").passed is False
+    assert _return_entry_contract_result(decision, "live").passed is False
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("side", ["long", "short"])
-@pytest.mark.parametrize("gross, eligible", [(0.32, False), (0.34, True)])
-async def test_slippage_breakpoint_through_paper_pre_submit(side, gross, eligible):
+@pytest.mark.parametrize("gross", [0.32, 0.34])
+async def test_slippage_breakpoint_through_paper_pre_submit(side, gross):
     decision = await _sized_training_book(side, gross)
     sizing = decision.raw_response["profit_risk_sizing"]
-    assert sizing["production_eligible"] is eligible
-    if not eligible:
-        assert sizing["final_notional_usdt"] == 0
+
+    # The solver can retain a shadow quote for diagnosis, but training is no
+    # longer eligible to create an order even when its diagnostic net return
+    # clears the minimum review-value floor.
+    assert sizing["paper_training_shadow_only"] is True
+    assert sizing["production_eligible"] is False
+    assert sizing["final_notional_usdt"] == 0
+    assert not RiskEngine().assess(decision, [], 1000.0).approved
+    entry_gate = _return_entry_contract_result(decision, "paper")
+    assert entry_gate.passed is False
+    assert "normal_paper_trade_training_shadow_only" in str(entry_gate.reason)
+
+    assert sizing["expected_profit_usdt"] == 0
+    if gross == pytest.approx(0.34):
+        assert sizing["target_notional_usdt"] == pytest.approx(90)
+        assert sizing["shadow_expected_profit_usdt"] == pytest.approx(0.054)
+    else:
         assert "no_training_size_meets_minimum_expected_profit" in sizing["reason"]
-        assert not _return_entry_contract_result(decision, "paper").passed
-        return
-    assert sizing["final_notional_usdt"] == pytest.approx(90)
-    assert RiskEngine().assess(decision, [], 1000.0).approved
-    result = reconcile_profit_risk_sizing(
-        decision,
-        final_notional_usdt=sizing["final_notional_usdt"],
-        final_leverage=decision.suggested_leverage,
-        source="okx_pre_submit_order_shape",
-    )
-    assert result["eligible"]
-    assert result["sizing"]["expected_profit_usdt"] == pytest.approx(0.054)
-    assert result["sizing"]["planned_stressed_loss_usdt"] <= sizing["risk_budget_usdt"]
-    assert _return_entry_contract_result(decision, "paper").passed
-    assert not _return_entry_contract_result(decision, "live").passed
+        assert sizing["shadow_expected_profit_usdt"] == pytest.approx(0.004)
 
 
 @pytest.mark.parametrize("side", ["long", "short"])
@@ -1464,8 +1563,11 @@ async def test_training_entry_uses_its_own_bounded_risk_budget() -> None:
 
     sizing = decision.raw_response["profit_risk_sizing"]
     dynamic = sizing["dynamic_leverage_decision"]
-    assert sizing["production_eligible"] is True
-    assert sizing["final_notional_usdt"] > 0.0
+    assert sizing["production_eligible"] is False
+    assert sizing["paper_training_shadow_only"] is True
+    assert "normal_paper_trade_training_shadow_only" in sizing["reason"]
+    assert sizing["final_notional_usdt"] == sizing["expected_profit_usdt"] == 0.0
+    assert sizing["shadow_expected_profit_usdt"] > 0.0
     assert dynamic["policy_provenance"]["policy_scope"] == "paper"
     assert sizing["paper_training_entry_mode"] is True
     assert sizing["return_lcb_pct"] > 0.0
@@ -1481,7 +1583,7 @@ async def test_training_entry_uses_its_own_bounded_risk_budget() -> None:
     assert sizing["final_leverage"] >= 1.0
     assert sizing["stressed_loss_fraction"] > 0.0
     assert sizing["planned_stressed_loss_usdt"] <= sizing["risk_budget_usdt"] + 1e-8
-    assert RiskEngine().assess(decision, [], 1000.0).approved is True
+    assert not RiskEngine().assess(decision, [], 1000.0).approved
 
 
 @pytest.mark.asyncio
@@ -1512,8 +1614,11 @@ async def test_training_exposure_is_diagnostic_without_micro_portfolio_veto(life
     assert sizing["current_portfolio_stressed_loss_usdt"] == pytest.approx(2.0)
     assert sizing["risk_budget_usdt"] == pytest.approx(1.0)
     assert sizing["portfolio_risk_limit_applied"] is False
-    assert sizing["production_eligible"] is True
-    assert sizing["final_notional_usdt"] > 0.0
+    assert sizing["production_eligible"] is False
+    assert sizing["paper_training_shadow_only"] is True
+    assert "normal_paper_trade_training_shadow_only" in sizing["reason"]
+    assert sizing["final_notional_usdt"] == sizing["expected_profit_usdt"] == 0.0
+    assert sizing["shadow_expected_profit_usdt"] > 0.0
     assert "normal_paper_leverage_tier_incomplete" not in sizing["reason"]
     assert "exchange_system_max_leverage_missing" not in sizing["reason"]
     assert "target_notional_missing" not in sizing["reason"]
@@ -1630,8 +1735,15 @@ async def test_training_risk_contract_tampering_fails_closed(
         [],
     )
     sizing = decision.raw_response["profit_risk_sizing"]
-    assert sizing["production_eligible"] is True
+    assert not sizing["production_eligible"]
+    # A stale caller tries to reinstate a positive size and a prior approval.
+    sizing.update(production_eligible=True, final_notional_usdt=10.0, position_size_pct=0.01)
+    decision.position_size_pct = 0.01
     sizing[key] = value
+    assert (
+        "normal_paper_trade_training_shadow_only"
+        in validate_entry_execution_contract(decision.raw_response)[1]
+    )
 
     assert RiskEngine().assess(decision, [], 1000.0).approved is False
 
@@ -1675,7 +1787,7 @@ async def test_normal_entry_refreshes_all_return_contracts_from_current_cost(
 
 
 @pytest.mark.asyncio
-async def test_paper_training_negative_fee_after_return_is_shadow_only() -> None:
+async def test_paper_training_negative_fee_after_return_is_not_executable() -> None:
     decision = _quality_observation_decision(return_lcb_pct=-0.3)
     _use_bounded_training_entry(decision)
     decision.raw_response["opportunity_score"]["return_distribution_contract"][
@@ -1695,15 +1807,14 @@ async def test_paper_training_negative_fee_after_return_is_shadow_only() -> None
     assert sizing["final_notional_usdt"] == 0.0
     assert sizing["paper_profitability_gate_applied"] is True
     assert sizing["paper_training_entry_mode"] is True
-    assert sizing["paper_training_shadow_only"] is False
+    assert sizing["paper_training_shadow_only"] is True
     assert (
         "normal_paper_size_aware_no_positive_expected_net_at_exchange_minimum" in (sizing["reason"])
     )
 
 
 @pytest.mark.asyncio
-@pytest.mark.asyncio
-async def test_paper_training_negative_objective_is_audited_not_a_precondition() -> None:
+async def test_paper_training_negative_objective_remains_auditable_but_blocked() -> None:
     decision = _decision()
     _use_bounded_training_entry(decision)
     opportunity = decision.raw_response["opportunity_score"]
@@ -1719,13 +1830,11 @@ async def test_paper_training_negative_objective_is_audited_not_a_precondition()
     sizing = raw["profit_risk_sizing"]
     assert sizing["expected_net_return_pct"] > 0.0
     assert sizing["paper_training_entry_mode"] is True
-    # Bounded sampling at a positive fee-after mean: the negative
-    # conservative bound is recorded and sizes the stop, not a veto.
-    assert sizing["production_eligible"] is True
-    assert sizing["final_notional_usdt"] > 0.0
+    assert not sizing["production_eligible"]
+    assert sizing["final_notional_usdt"] == sizing["expected_profit_usdt"] == 0.0
     assert sizing["return_lcb_pct"] == -1.316
-    assert "paper_training_conservative_return_not_positive" not in sizing["reason"]
-    assert raw["normal_paper_trade"]["authorized"] is True
+    assert "normal_paper_trade_return_lcb_not_positive" in sizing["reason"]
+    assert raw["normal_paper_trade"]["authorized"] is False
 
 
 @pytest.mark.asyncio
@@ -1770,8 +1879,8 @@ async def test_paper_training_reprices_against_distribution_slippage_floor_once(
         )
     )
 
-    assert sizing["production_eligible"] is True
-    assert sizing["paper_training_shadow_only"] is False
+    assert sizing["production_eligible"] is False
+    assert sizing["paper_training_shadow_only"] is True
     assert sizing["expected_net_return_pct"] > 0.0
     assert sizing["expected_net_return_pct"] == pytest.approx(expected_net_after_repricing)
     assert distribution["raw_expected_return_pct"] == pytest.approx(
@@ -1783,12 +1892,12 @@ async def test_paper_training_reprices_against_distribution_slippage_floor_once(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("gross_return", "entry_eligible"),
+    ("gross_return", "quote_eligible"),
     [(0.35, True), (0.05, False)],
 )
-async def test_paper_training_uses_solved_return_for_execution_permission(
+async def test_solved_training_return_never_grants_execution_permission(
     gross_return: float,
-    entry_eligible: bool,
+    quote_eligible: bool,
 ) -> None:
     decision = _quality_observation_decision(return_lcb_pct=0.3)
     _use_bounded_training_entry(decision, raw_return_pct=gross_return)
@@ -1815,16 +1924,17 @@ async def test_paper_training_uses_solved_return_for_execution_permission(
 
     sizing = decision.raw_response["profit_risk_sizing"]
     solution = sizing["size_aware_profitability"]
-    assert solution["production_eligible"] is entry_eligible
-    assert sizing["production_eligible"] is entry_eligible
-    assert sizing["paper_training_shadow_only"] is False
+    assert solution["production_eligible"] is quote_eligible
+    assert not sizing["production_eligible"]
+    assert sizing["expected_profit_usdt"] == sizing["final_notional_usdt"] == 0
+    assert sizing["paper_training_shadow_only"] is True
     assert sizing["expected_net_return_pct"] == pytest.approx(
         gross_return - sizing["execution_cost"]["total_pct"]
     )
-    if entry_eligible:
+    if quote_eligible:
         assert sizing["expected_net_return_pct"] > 0.0
         assert solution["selected_notional_usdt"] >= sizing["minimum_order_notional_usdt"]
-        assert sizing["final_notional_usdt"] >= sizing["minimum_order_notional_usdt"]
+        assert sizing["shadow_expected_profit_usdt"] > 0
         assert sizing["risk_budget_usdt"] == pytest.approx(1.0)
     else:
         assert sizing["expected_net_return_pct"] <= 0.0

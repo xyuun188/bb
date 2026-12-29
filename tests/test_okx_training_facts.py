@@ -12,6 +12,7 @@ from services.normal_paper_trade import (
     _contract_fingerprint_payload,
     _fingerprint,
     build_normal_paper_trade_contract,
+    normal_paper_settlement_contract_reasons,
     normal_paper_trade_contract_reasons,
 )
 from services.okx_execution_slippage import (
@@ -184,9 +185,12 @@ def _complete_lineage() -> dict:
                         "exchange_confirmation_recorded": True,
                         "source_authority": "local_submit_plus_okx_create_order_response",
                         "exchange_confirmed_at": "2026-07-11T01:00:00+00:00",
-                        "requested_attach_algo_orders": [{
-                            "slTriggerPx": "98000", "tpTriggerPx": "104000",
-                        }],
+                        "requested_attach_algo_orders": [
+                            {
+                                "slTriggerPx": "98000",
+                                "tpTriggerPx": "104000",
+                            }
+                        ],
                     },
                 },
             ),
@@ -1133,15 +1137,11 @@ def test_current_quality_observation_is_explicitly_trainable_as_v21() -> None:
             "quant_evidence_families": ["local_ml"],
             "quant_quality_permissions": permissions,
             "paper_quality_observation_only": True,
-            "paper_quality_observation_reasons": [
-                "fee_after_return_lcb_not_positive"
-            ],
+            "paper_quality_observation_reasons": ["fee_after_return_lcb_not_positive"],
             "strong_expert_opposition": False,
         },
     )
-    lineage["decision_raw_by_order_id"]["entry-1"] = {
-        "normal_paper_trade": contract
-    }
+    lineage["decision_raw_by_order_id"]["entry-1"] = {"normal_paper_trade": contract}
 
     sample = build_okx_history_training_sample(_history(), **lineage)
     outcome = _outcome(sample)
@@ -1152,9 +1152,7 @@ def test_current_quality_observation_is_explicitly_trainable_as_v21() -> None:
         text_sentiment_samples=[],
     )
 
-    assert sample["historical_entry_contract_kind"] == (
-        "normal_paper_quality_observation_v21"
-    )
+    assert sample["historical_entry_contract_kind"] == ("normal_paper_quality_observation_v21")
     assert sample["strategy_selection_reason"] == "paper_quality_observation"
     assert sample["normal_paper_trade_evidence"]["contract_generation"] == (
         "current_quality_observation_v21"
@@ -1164,7 +1162,7 @@ def test_current_quality_observation_is_explicitly_trainable_as_v21() -> None:
     assert len(payload["trade_samples"]) == 1
 
 
-def test_current_bounded_training_entry_is_attributed_as_v21_training_fill() -> None:
+def test_previously_authorized_bounded_training_fill_retains_v21_attribution() -> None:
     lineage = _complete_lineage()
     permissions = paper_quality_permissions()
     permissions["local_ml"].update(
@@ -1194,11 +1192,15 @@ def test_current_bounded_training_entry_is_attributed_as_v21_training_fill() -> 
             "strong_expert_opposition": False,
         },
     )
-    assert contract["authorized"] is True
-    assert normal_paper_trade_contract_reasons(contract) == []
-    lineage["decision_raw_by_order_id"]["entry-1"] = {
-        "normal_paper_trade": contract
-    }
+    assert contract["authorized"] is False
+    # Restore the original, pre-shadow authorization on this confirmed history row.
+    contract["authorized"] = True
+    contract["contract_fingerprint"] = _fingerprint(_contract_fingerprint_payload(contract))
+    assert normal_paper_settlement_contract_reasons(contract) == []
+    assert "normal_paper_trade_training_shadow_only" in normal_paper_trade_contract_reasons(
+        contract
+    )
+    lineage["decision_raw_by_order_id"]["entry-1"] = {"normal_paper_trade": contract}
 
     sample = build_okx_history_training_sample(_history(), **lineage)
     outcome = _outcome(sample)
@@ -1244,27 +1246,19 @@ def test_v13_micro_risk_history_is_normalized_and_remains_trainable() -> None:
             "quant_evidence_families": ["local_ml"],
             "quant_quality_permissions": permissions,
             "paper_quality_observation_only": True,
-            "paper_quality_observation_reasons": [
-                "fee_after_return_lcb_not_positive"
-            ],
+            "paper_quality_observation_reasons": ["fee_after_return_lcb_not_positive"],
             "strong_expert_opposition": False,
         },
     )
     contract["version"] = "2026-09-26.normal-paper-strategy-trade.v13"
     contract["single_trade_risk_fraction_cap"] = 0.00022
-    contract["contract_fingerprint"] = _fingerprint(
-        _contract_fingerprint_payload(contract)
-    )
-    lineage["decision_raw_by_order_id"]["entry-1"] = {
-        "normal_paper_trade": contract
-    }
+    contract["contract_fingerprint"] = _fingerprint(_contract_fingerprint_payload(contract))
+    lineage["decision_raw_by_order_id"]["entry-1"] = {"normal_paper_trade": contract}
 
     sample = build_okx_history_training_sample(_history(), **lineage)
 
     assert "invalid_normal_paper_trade_contract" not in sample["training_evidence_gaps"]
-    assert sample["historical_entry_contract_kind"] == (
-        "normal_paper_normalized_historical"
-    )
+    assert sample["historical_entry_contract_kind"] == ("normal_paper_normalized_historical")
     assert sample["normal_paper_trade_evidence"]["source_version"] == (
         "2026-09-26.normal-paper-strategy-trade.v13"
     )
@@ -1293,12 +1287,8 @@ def test_legacy_v10_validated_contract_remains_historical_training_eligible() ->
     )
     contract["version"] = "2026-09-18.normal-paper-strategy-trade.v10"
     contract["single_trade_risk_fraction_cap"] = 0.0005
-    contract["contract_fingerprint"] = _fingerprint(
-        _contract_fingerprint_payload(contract)
-    )
-    lineage["decision_raw_by_order_id"]["entry-1"] = {
-        "normal_paper_trade": contract
-    }
+    contract["contract_fingerprint"] = _fingerprint(_contract_fingerprint_payload(contract))
+    lineage["decision_raw_by_order_id"]["entry-1"] = {"normal_paper_trade": contract}
 
     sample = build_okx_history_training_sample(_history(), **lineage)
 
@@ -1335,21 +1325,15 @@ def test_legacy_v8_negative_lcb_observation_remains_trainable() -> None:
             "quant_evidence_families": ["local_ml"],
             "quant_quality_permissions": permissions,
             "paper_quality_observation_only": True,
-            "paper_quality_observation_reasons": [
-                "fee_after_return_lcb_not_positive"
-            ],
+            "paper_quality_observation_reasons": ["fee_after_return_lcb_not_positive"],
             "strong_expert_opposition": False,
         },
     )
     contract["version"] = "2026-08-25.normal-paper-strategy-trade.v8"
     contract["objective_net_return_pct"] = -0.2
     contract["single_trade_risk_fraction_cap"] = 0.0001
-    contract["contract_fingerprint"] = _fingerprint(
-        _contract_fingerprint_payload(contract)
-    )
-    lineage["decision_raw_by_order_id"]["entry-1"] = {
-        "normal_paper_trade": contract
-    }
+    contract["contract_fingerprint"] = _fingerprint(_contract_fingerprint_payload(contract))
+    lineage["decision_raw_by_order_id"]["entry-1"] = {"normal_paper_trade": contract}
 
     sample = build_okx_history_training_sample(_history(), **lineage)
 
@@ -1433,12 +1417,8 @@ def test_v7_quality_contract_remains_historical_training_eligible() -> None:
     )
     contract["version"] = "2026-08-21.normal-paper-strategy-trade.v7"
     contract["single_trade_risk_fraction_cap"] = 0.0005
-    contract["contract_fingerprint"] = _fingerprint(
-        _contract_fingerprint_payload(contract)
-    )
-    lineage["decision_raw_by_order_id"]["entry-1"] = {
-        "normal_paper_trade": contract
-    }
+    contract["contract_fingerprint"] = _fingerprint(_contract_fingerprint_payload(contract))
+    lineage["decision_raw_by_order_id"]["entry-1"] = {"normal_paper_trade": contract}
 
     sample = build_okx_history_training_sample(_history(), **lineage)
 
@@ -1645,7 +1625,9 @@ def test_authoritative_sample_uses_exact_entry_order_decision_evidence() -> None
 
 def test_exact_entry_decision_recovers_missing_planned_protection_prices() -> None:
     lineage = _complete_lineage()
-    lineage["orders_by_exchange_id"]["entry-1"].okx_raw_fills["protection_submission"].pop("requested_attach_algo_orders")
+    lineage["orders_by_exchange_id"]["entry-1"].okx_raw_fills["protection_submission"].pop(
+        "requested_attach_algo_orders"
+    )
     lineage["positions_by_id"][7].stop_loss_price = None
     lineage["positions_by_id"][7].take_profit_price = None
     lineage["decision_execution_by_order_id"] = {
@@ -1664,7 +1646,9 @@ def test_exact_entry_decision_recovers_missing_planned_protection_prices() -> No
     assert "missing_planned_take_profit_lineage" not in sample["strategy_lineage_gaps"]
 
 
-@pytest.mark.parametrize("receipt_key", ["requested_attach_algo_orders", "response_attach_algo_orders"])
+@pytest.mark.parametrize(
+    "receipt_key", ["requested_attach_algo_orders", "response_attach_algo_orders"]
+)
 def test_original_entry_protection_overrides_later_position_adjustments(receipt_key) -> None:
     lineage = _complete_lineage()
     position = lineage["positions_by_id"][7]
@@ -1679,14 +1663,19 @@ def test_original_entry_protection_overrides_later_position_adjustments(receipt_
     sample = build_okx_history_training_sample(_history(), **lineage)
     assert sample["planned_stop_loss_price"] == 98_000.0
     assert sample["planned_take_profit_price"] == 104_000.0
-    assert sample["planned_protection_price_sources"]["stop_loss_price"] == "entry_order_protection_submission"
+    assert (
+        sample["planned_protection_price_sources"]["stop_loss_price"]
+        == "entry_order_protection_submission"
+    )
     assert position.stop_loss_price == 95_000.0
     assert position.take_profit_price == 100_400.0
 
 
 def test_exact_entry_plan_overrides_changed_position_when_receipt_has_no_prices() -> None:
     lineage = _complete_lineage()
-    lineage["orders_by_exchange_id"]["entry-1"].okx_raw_fills["protection_submission"].pop("requested_attach_algo_orders")
+    lineage["orders_by_exchange_id"]["entry-1"].okx_raw_fills["protection_submission"].pop(
+        "requested_attach_algo_orders"
+    )
     lineage["positions_by_id"][7].stop_loss_price = 95_000.0
     lineage["positions_by_id"][7].take_profit_price = 100_400.0
     lineage["decision_execution_by_order_id"] = {
@@ -1834,15 +1823,18 @@ def test_position_fallback_payload_is_not_misreported_as_exact_entry_lineage() -
     assert "missing_exact_entry_order_decision_link" in sample["strategy_lineage_gaps"]
 
 
-@pytest.mark.parametrize(("override", "expected"), [
-    ({}, True),
-    ({"lifecycle_complete": False}, False),
-    ({"actual_side": "tp"}, False),
-    ({"inst_id": "ETH-USDT-SWAP"}, False),
-    ({"position_side": "short"}, False),
-    ({"generated_order_id": "another-order"}, False),
-    ({"stop_loss_slippage_credential_scope": None}, False),
-])
+@pytest.mark.parametrize(
+    ("override", "expected"),
+    [
+        ({}, True),
+        ({"lifecycle_complete": False}, False),
+        ({"actual_side": "tp"}, False),
+        ({"inst_id": "ETH-USDT-SWAP"}, False),
+        ({"position_side": "short"}, False),
+        ({"generated_order_id": "another-order"}, False),
+        ({"stop_loss_slippage_credential_scope": None}, False),
+    ],
+)
 def test_verified_stop_fill_is_separate_from_round_trip_slippage(override, expected) -> None:
     lineage = _complete_lineage()
     _set_close_fill_price(lineage, 97_000.0)
@@ -1909,11 +1901,13 @@ def test_verified_stop_fill_is_separate_from_round_trip_slippage(override, expec
         assert sample["verified_stop_loss_fills"] == []
         return
     assert sample["stop_loss_fill_confirmed"] is True
-    assert sample["verified_stop_loss_fills"] == [{
-        "order_id": "close-1",
-        "slippage_pct": pytest.approx((97_500.0 - 97_000.0) / 97_500.0 * 100.0),
-        "credential_scope": "current",
-    }]
+    assert sample["verified_stop_loss_fills"] == [
+        {
+            "order_id": "close-1",
+            "slippage_pct": pytest.approx((97_500.0 - 97_000.0) / 97_500.0 * 100.0),
+            "credential_scope": "current",
+        }
+    ]
     assert sample["actual_trigger_market_price"] is None
     assert sample["protection_lifecycle_complete"] is True
     assert sample["trigger_to_first_fill_ms"] == pytest.approx(25.0)
@@ -1962,9 +1956,9 @@ def test_paper_cost_keeps_both_legs_of_a_persistent_mark_basis() -> None:
 
 def test_legacy_fill_without_mark_notional_keeps_conservative_cost_fallback() -> None:
     lineage = _complete_lineage()
-    lineage["orders_by_exchange_id"]["close-1"].okx_raw_fills[
-        "execution_slippage"
-    ].pop("fill_mark_notional_usdt")
+    lineage["orders_by_exchange_id"]["close-1"].okx_raw_fills["execution_slippage"].pop(
+        "fill_mark_notional_usdt"
+    )
 
     sample = build_okx_history_training_sample(_history(), **lineage)
 

@@ -58,9 +58,7 @@ async def test_dashboard_and_daily_pnl_share_official_settlements_and_beijing_da
     monkeypatch.setattr(
         dashboard, "_get_dashboard_okx_account_snapshot", lambda _: _value(snapshot)
     )
-    monkeypatch.setattr(
-        dashboard, "_get_exchange_position_mark_map", lambda _: _value(marks)
-    )
+    monkeypatch.setattr(dashboard, "_get_exchange_position_mark_map", lambda _: _value(marks))
     monkeypatch.setattr(
         dashboard, "_get_exchange_open_position_symbols", lambda _: _value({"BTC/USDT"})
     )
@@ -137,21 +135,11 @@ async def test_dashboard_and_daily_pnl_share_official_settlements_and_beijing_da
 
 
 @pytest.mark.asyncio
-async def test_both_pnl_views_share_local_marks_only_during_okx_outage(
-    pnl_database, monkeypatch
-):
-    monkeypatch.setattr(
-        dashboard, "_dashboard_okx_balance_snapshot_for_mode", lambda _: _value({})
-    )
-    monkeypatch.setattr(
-        dashboard, "_get_dashboard_okx_account_snapshot", lambda _: _value({})
-    )
-    monkeypatch.setattr(
-        dashboard, "_get_exchange_position_mark_map", lambda _: _value({})
-    )
-    monkeypatch.setattr(
-        dashboard, "_get_exchange_open_position_symbols", lambda _: _value(None)
-    )
+async def test_both_pnl_views_share_local_marks_only_during_okx_outage(pnl_database, monkeypatch):
+    monkeypatch.setattr(dashboard, "_dashboard_okx_balance_snapshot_for_mode", lambda _: _value({}))
+    monkeypatch.setattr(dashboard, "_get_dashboard_okx_account_snapshot", lambda _: _value({}))
+    monkeypatch.setattr(dashboard, "_get_exchange_position_mark_map", lambda _: _value({}))
+    monkeypatch.setattr(dashboard, "_get_exchange_open_position_symbols", lambda _: _value(None))
     monkeypatch.setattr(
         dashboard, "_dashboard_okx_positions_temporarily_unavailable", lambda _: True
     )
@@ -172,13 +160,15 @@ async def test_both_pnl_views_share_local_marks_only_during_okx_outage(
         )
     summary = await dashboard._get_execution_pnl_summary("paper")
     payload = await dashboard.get_daily_pnl_records(mode="paper", days=1)
-    assert summary["today_trade_total_pnl"] == payload["records"][0]["daily_total_pnl"] == 2.5
+    assert summary["trade_pnl_available"] is False
+    assert summary["today_trade_total_pnl"] is None
+    assert payload["records"][0]["daily_total_pnl"] is None
+    assert payload["records"][0]["positions_snapshot_available"] is False
 
-    monkeypatch.setattr(
-        dashboard, "_get_exchange_open_position_symbols", lambda _: _value(set())
-    )
+    monkeypatch.setattr(dashboard, "_get_exchange_open_position_symbols", lambda _: _value(set()))
     summary = await dashboard._get_execution_pnl_summary("paper")
     payload = await dashboard.get_daily_pnl_records(mode="paper", days=1)
+    assert summary["positions_snapshot_available"] is True
     assert summary["today_trade_total_pnl"] == payload["records"][0]["daily_total_pnl"] == 0.0
 
 
@@ -188,16 +178,44 @@ async def test_unavailable_ledger_does_not_show_a_zero_trading_result(pnl_databa
         raise TimeoutError("settlement ledger unavailable")
 
     monkeypatch.setattr(dashboard, "_dashboard_closed_position_ledger_rows", unavailable)
-    monkeypatch.setattr(
-        dashboard, "_dashboard_okx_balance_snapshot_for_mode", lambda _: _value({})
-    )
-    monkeypatch.setattr(
-        dashboard, "_get_exchange_position_mark_map", lambda _: _value({})
-    )
-    monkeypatch.setattr(
-        dashboard, "_get_exchange_open_position_symbols", lambda _: _value(set())
-    )
+    monkeypatch.setattr(dashboard, "_dashboard_okx_balance_snapshot_for_mode", lambda _: _value({}))
+    monkeypatch.setattr(dashboard, "_get_exchange_position_mark_map", lambda _: _value({}))
+    monkeypatch.setattr(dashboard, "_get_exchange_open_position_symbols", lambda _: _value(set()))
     summary = await dashboard._get_execution_pnl_summary("paper")
     assert summary["trade_pnl_available"] is False
     assert summary["today_trade_total_pnl"] is None
     assert summary["cumulative_trade_total_pnl"] is None
+
+
+@pytest.mark.asyncio
+async def test_missing_exchange_position_read_does_not_fabricate_flat_account_pnl(
+    pnl_database, monkeypatch
+):
+    monkeypatch.setattr(dashboard, "_dashboard_okx_balance_snapshot_for_mode", lambda _: _value({}))
+    monkeypatch.setattr(dashboard, "_get_dashboard_okx_account_snapshot", lambda _: _value({}))
+    monkeypatch.setattr(dashboard, "_get_exchange_position_mark_map", lambda _: _value({}))
+    monkeypatch.setattr(dashboard, "_get_exchange_open_position_symbols", lambda _: _value(None))
+    monkeypatch.setattr(
+        dashboard, "_dashboard_okx_positions_temporarily_unavailable", lambda _: True
+    )
+
+    summary = await dashboard._get_execution_pnl_summary("paper")
+    daily = await dashboard.get_daily_pnl_records(mode="paper", days=1)
+    account = dashboard._build_execution_account_status(
+        mode="paper",
+        paper_summary=None,
+        okx_account={},
+        pnl_summary=summary,
+    )
+
+    assert summary["positions_snapshot_available"] is False
+    assert summary["open_positions"] is None
+    assert summary["unrealized_pnl"] is None
+    assert summary["today_trade_total_pnl"] is None
+    assert summary["cumulative_trade_total_pnl"] is None
+    assert account["positions_read_unavailable"] is True
+    assert account["open_positions"] is None
+    assert account["position_margin_used"] is None
+    assert daily["records"][0]["positions_snapshot_available"] is False
+    assert daily["records"][0]["current_unsettled_pnl"] is None
+    assert daily["records"][0]["daily_total_pnl"] is None

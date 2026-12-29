@@ -609,7 +609,13 @@ def test_paper_entry_hold_profit_and_stop_contracts_remain_compatible(
     )
     assert selection["selected"] is True
     assert contract["paper_training_only"] is (not historical_quality_ready)
-    assert normal_paper_entry_contract_reasons(contract) == []
+    assert contract["authorized"] is historical_quality_ready
+    reasons = normal_paper_entry_contract_reasons(contract)
+    if historical_quality_ready:
+        assert reasons == []
+    else:
+        assert "normal_paper_trade_training_shadow_only" in reasons
+        assert selection["diagnostic_status"] == "shadow_training"
 
     lost_edge = reconcile_normal_paper_trade_contract(
         contract,
@@ -649,7 +655,7 @@ def test_paper_entry_hold_profit_and_stop_contracts_remain_compatible(
             assert assessment.hard_risk is True
             assert assessment.close_fraction == 1.0
             assert allowed is True
-    assert normal_paper_entry_contract_reasons(contract) == []
+    assert normal_paper_entry_contract_reasons(contract) == reasons
 
 
 def test_fee_only_loss_does_not_consume_planned_stop_budget() -> None:

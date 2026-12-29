@@ -26,8 +26,7 @@ def test_training_data_quality_uses_the_current_snapshot() -> None:
 
     assert training_data_quality._QUALITY_PARAMS == DEFAULT_TRADING_PARAMS.training_data_quality
     assert (
-        training_data_quality.DATA_QUALITY_VERSION
-        == "2026-10-24.component-feature-availability.v9"
+        training_data_quality.DATA_QUALITY_VERSION == "2026-10-24.component-feature-availability.v9"
     )
 
 
@@ -46,8 +45,9 @@ def test_auto_scan_snapshot_is_operational_not_entry_permission() -> None:
     assert selection.candidate_pool_multiplier >= 2
     assert selection.coverage_slots == 1
     assert selection.single_slot_coverage_interval == 3
-    assert selection.coverage_target_seconds == 30 * 60
+    # Symbol analysis cadence is independent of the post-trade reentry cooldown.
+    assert selection.coverage_target_seconds == 15 * 60
     assert selection.coverage_history_seconds == 24 * 60 * 60
-    assert selection.cooldown_seconds == 10 * 60
+    assert selection.cooldown_seconds == 2 * 60
     assert selection.unchanged_repeat_penalty_ratio == 0.65
     assert selection.material_change_repeat_penalty_ratio == 0.25

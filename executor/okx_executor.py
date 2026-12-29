@@ -1008,6 +1008,9 @@ class OKXExecutor(AbstractExecutor):
         account_id: str | None = None,
         override_balance: float | None = None,
     ) -> ExecutionResult:
+        rejection = self._reject_shadow_entry(decision)
+        if rejection is not None:
+            return rejection
         if not self._connected:
             await self.initialize()
         await self._ensure_markets_loaded()

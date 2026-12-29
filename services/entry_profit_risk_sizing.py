@@ -35,6 +35,7 @@ from services.normal_paper_trade import (
     PAPER_TRAINING_TAKE_PROFIT_STOP_MULTIPLE,
     is_normal_paper_trade_decision,
     normal_paper_trade_contract_reasons,
+    paper_shadow_entry_blocker,
     paper_training_order_economics,
     reconcile_normal_paper_trade_contract,
 )
@@ -966,7 +967,7 @@ def training_return_budget_resize(
     notional_per_contract: float,
     limit_price: float,
 ) -> dict[str, float] | None:
-    """Propose a smaller lot on the authorized book; never grant execution permission."""
+    """Estimate a smaller lot for price-budget diagnostics; never grant permission."""
     raw = _safe_dict(decision.raw_response)
     sizing = _safe_dict(raw.get("profit_risk_sizing"))
     check = _safe_dict(raw.get("entry_execution_price_check"))
@@ -1178,15 +1179,19 @@ def reconcile_profit_risk_sizing(
     planned_loss = notional * stress
     if risk_budget <= 0 or planned_loss > risk_budget + 1e-8:
         reasons.append("execution_stressed_loss_exceeds_risk_budget")
+    # An old approval is not reusable. Only a recorded submission matching
+    # the exchange fill can enter the historical reconciliation path.
+    shadow_blocker = paper_shadow_entry_blocker(raw)
+    if shadow_blocker and not settled_fill:
+        reasons.append(shadow_blocker)
     training_economics = None
     if sizing.get("paper_training_entry_mode") is True and source != "okx_confirmed_entry_fill":
-        # A smaller order can stay inside the best level on both legs. Only
-        # reprice a previously authorized paper order on the same book; never
-        # turn a new market snapshot or an actual fill into a sizing pass.
+        # A reduced quote can still be evaluated for shadow attribution. Do
+        # not replace the original opportunity, book or authorization with it.
         quoted = _safe_dict(sizing.get("execution_cost"))
         quoted_size = _safe_float(quoted.get("order_notional_usdt"), 0.0)
         if (
-            not reasons
+            set(reasons) <= {"upstream_sizing_ineligible", shadow_blocker}
             and sizing.get("execution_scope") == "paper_only"
             and source
             in {
@@ -1196,10 +1201,8 @@ def reconcile_profit_risk_sizing(
             }
             and quoted.get("order_size_complete") is True
             and quoted.get("order_side") in {"long", "short"}
-            and abs(quoted_size - notional) > 1e-8
         ):
             opportunity = _safe_dict(raw.get("opportunity_score"))
-            normal = _safe_dict(raw.get("normal_paper_trade"))
             snapshot = dict(
                 _safe_dict(decision.feature_snapshot), planned_order_side=_side(decision)
             )
@@ -1217,12 +1220,10 @@ def reconcile_profit_risk_sizing(
             ).get("generated_at")
             snapshot["planned_order_notional_usdt"] = notional
             cost = execution_cost_estimate(snapshot).to_dict()
-            if notional > quoted_size:
+            if notional > quoted_size + 1e-8:
                 reasons.append("normal_paper_execution_cost_notional_too_small")
             elif (
                 reference != quoted
-                or normal.get("authorized") is not True
-                or normal_paper_trade_contract_reasons(normal)
                 or sizing.get("training_quote_fingerprint")
                 != _training_quote_fingerprint(opportunity)
                 or opportunity.get("execution_cost") != quoted
@@ -1242,30 +1243,18 @@ def reconcile_profit_risk_sizing(
                 reasons.append("normal_paper_order_size_cost_incomplete")
             else:
                 opportunity = reprice_execution_opportunity(opportunity, execution_cost=cost)
-                normal = reconcile_normal_paper_trade_contract(normal, opportunity)
-                reasons.extend(normal_paper_trade_contract_reasons(normal))
                 expected_net = _safe_float(opportunity.get("expected_net_return_pct"), 0.0)
                 return_lcb = _safe_float(opportunity.get("return_lcb_pct"), float("nan"))
-                raw.update(opportunity_score=opportunity, normal_paper_trade=normal)
-                sizing.update(
-                    execution_cost=cost,
-                    training_quote_fingerprint=_training_quote_fingerprint(opportunity),
-                    expected_net_return_pct=round(expected_net, 8),
-                    return_lcb_pct=round(return_lcb, 8),
-                )
-                decision.feature_snapshot = snapshot
-        training_economics = paper_training_order_economics(
-            notional,
-            expected_net,
-            stress,
-            minimum_profit_usdt=PAPER_TRAINING_BOUNDED_MIN_EXPECTED_PROFIT_USDT,
-        )
-        if not training_economics["passed"]:
-            reasons.append("paper_training_order_value_below_minimum")
-        # The conservative bound must be present so the stressed loss and
-        # stop geometry stay auditable.  Its sign is informational for a
-        # bounded training entry; the ordinary-entry path still requires it
-        # to be positive (``normal_paper_size_aware_return_lcb_not_positive``).
+        if set(reasons) <= {"upstream_sizing_ineligible", shadow_blocker}:
+            training_economics = paper_training_order_economics(
+                notional,
+                expected_net,
+                stress,
+                minimum_profit_usdt=PAPER_TRAINING_BOUNDED_MIN_EXPECTED_PROFIT_USDT,
+            )
+            if not training_economics["passed"]:
+                reasons.append("paper_training_order_value_below_minimum")
+        # Keep downside and stress diagnostics independent of authorization.
         if not isfinite(return_lcb):
             reasons.append("normal_paper_size_aware_downside_return_missing")
         elif return_lcb <= 0.0 and stress + 1e-8 < -return_lcb / 100.0:
@@ -1304,6 +1293,21 @@ def reconcile_profit_risk_sizing(
         "expected_profit_usdt": round(notional * expected_net / 100.0, 8),
         "execution_reconciliations": history,
     }
+    if shadow_blocker and not settled_fill:
+        # The attempted amount stays in the reconciliation event, never in
+        # the order fields. Keep the original estimate tied to its own size.
+        contract_updates.update(
+            final_notional_usdt=0.0,
+            final_margin_usdt=0.0,
+            final_leverage=1.0,
+            expected_profit_usdt=0.0,
+            planned_stressed_loss_usdt=sizing.get("planned_stressed_loss_usdt", 0.0),
+        )
+        if training_economics is not None:
+            history[-1]["shadow_economics"] = {
+                **training_economics,
+                "expected_net_return_pct": round(expected_net, 8),
+            }
     if canonicalized_protection_contract:
         contract_updates.update(
             {
@@ -1315,8 +1319,6 @@ def reconcile_profit_risk_sizing(
                 "fill_notional_ceiling_usdt": round(canonical_fill_ceiling, 8),
             }
         )
-    if training_economics is not None:
-        contract_updates["paper_training_order_economics"] = training_economics
     sizing.update(contract_updates)
     provenance = dict(_safe_dict(sizing.get("policy_provenance")))
     strategy_version = str(
@@ -1332,7 +1334,7 @@ def reconcile_profit_risk_sizing(
                     "risk_budget_usdt": sizing.get("risk_budget_usdt"),
                     "stressed_loss_fraction": sizing.get("stressed_loss_fraction"),
                     "final_notional_usdt": sizing.get("final_notional_usdt"),
-                    "final_leverage": leverage,
+                    "final_leverage": sizing["final_leverage"],
                     "leverage_tier_input_fingerprint": _safe_dict(
                         leverage_tier.get("policy_provenance")
                     ).get("input_fingerprint"),
@@ -1379,6 +1381,9 @@ def uplift_profit_risk_sizing_to_exchange_minimum(
     margin = max(_safe_float(available_margin_usdt, 0.0), 0.0)
     final_leverage = max(_safe_float(leverage, 1.0), 1.0)
     facts = deepcopy(execution_facts or {})
+    blocker = paper_shadow_entry_blocker(raw)
+    if blocker:
+        return {"eligible": False, "changed": False, "reasons": [blocker], "sizing": sizing}
     if minimum <= 0.0 or current + 1e-8 >= minimum:
         return {"eligible": True, "changed": False, "sizing": sizing}
 
@@ -2603,9 +2608,7 @@ class EntryProfitRiskSizingPolicy:
             expected_net_return_pct=expected_net,
             return_lcb_pct=return_lcb,
             execution_cost=execution_cost,
-            # A bounded training entry samples at a positive fee-after mean.
-            # Its conservative bound is recorded and still drives the stop
-            # distance and stress budget; it is not a sizing precondition.
+            # Shadow comparisons may measure downside; they cannot submit.
             require_positive_lcb=not training_mode,
             # The return distribution already prices this same-mode expected
             # slippage floor. Reuse it while repricing size so its delta is
@@ -2710,7 +2713,9 @@ class EntryProfitRiskSizingPolicy:
             )
             raw["entry_permission"] = permission
         decision.raw_response = raw
-        training_shadow_only = False
+        training_shadow_only = training_mode
+        quality_observation = normal_trade.get("selection_reason") == "paper_quality_observation"
+        shadow_only = training_mode or quality_observation
         negative_lcb_stress_fraction = max(
             negative_lcb_stress_fraction,
             -return_lcb / 100.0,
@@ -2912,9 +2917,7 @@ class EntryProfitRiskSizingPolicy:
         if not isfinite(return_lcb):
             reasons.append("normal_paper_downside_return_missing_after_size_cost")
         elif return_lcb <= 0.0 and not training_mode:
-            # Ordinary entries still need a positive conservative bound.  A
-            # bounded training entry samples at a positive fee-after mean; its
-            # negative bound is recorded above and already widens the stop.
+            # Only an ordinary entry can proceed to execution.
             reasons.append("normal_paper_return_lcb_not_positive_after_size_cost")
         if existing_leverage_exceeds_dynamic_limit:
             reasons.append("normal_paper_existing_leverage_exceeds_dynamic_limit")
@@ -2930,7 +2933,7 @@ class EntryProfitRiskSizingPolicy:
             _safe_float(execution_cost.get("total_pct"), 0.0) <= 0.0
         ):
             reasons.append("normal_paper_execution_cost_incomplete")
-        eligible = not reasons and (not training_mode or raw_signal_return > 0.0)
+        eligible = not reasons and not shadow_only
         generated_at = datetime.now(UTC).isoformat()
         audit_inputs = {
             "account_equity_usdt": account_equity,
@@ -2947,12 +2950,12 @@ class EntryProfitRiskSizingPolicy:
             "model_requested_notional_cap_usdt": model_requested_notional_cap,
             "model_position_cap_applied": model_position_cap_applied,
             "final_leverage": final_leverage,
-            "paper_quality_observation_mode": False,
+            "paper_quality_observation_mode": quality_observation,
             "paper_training_entry_mode": training_mode,
             "paper_training_review_capacity": training_capacity,
             "paper_training_order_economics": training_economics,
             "paper_training_shadow_only": training_shadow_only,
-            "paper_quality_shadow_only": training_shadow_only,
+            "paper_quality_shadow_only": shadow_only,
             "paper_quality_non_positive_return_lcb": False,
             "paper_quality_observation_leverage_cap": None,
             "drawdown_pressure": round(drawdown_pressure, 8),
@@ -3058,13 +3061,13 @@ class EntryProfitRiskSizingPolicy:
                 8,
             ),
             "final_leverage": round(final_leverage if eligible else 1.0, 8),
-            "paper_quality_observation_mode": False,
+            "paper_quality_observation_mode": quality_observation,
             "paper_training_entry_mode": training_mode,
             "paper_training_review_capacity": training_capacity,
             "paper_training_order_economics": training_economics,
-            "paper_training_shadow_only": False,
+            "paper_training_shadow_only": training_shadow_only,
             "paper_training_bounded_paper_only": training_mode,
-            "paper_quality_shadow_only": False,
+            "paper_quality_shadow_only": shadow_only,
             "paper_quality_non_positive_return_lcb": False,
             "paper_quality_observation_leverage_cap": None,
             "drawdown_pressure": round(drawdown_pressure, 8),
@@ -3074,7 +3077,12 @@ class EntryProfitRiskSizingPolicy:
                 round(existing_position_leverage, 8) if existing_position_leverage > 0.0 else None
             ),
             "expected_net_return_pct": round(expected_net, 8),
-            "expected_profit_usdt": round(priced_notional * expected_net / 100.0, 8),
+            "expected_profit_usdt": round(final_notional * expected_net / 100.0, 8)
+            if eligible
+            else 0.0,
+            "shadow_expected_profit_usdt": (
+                round(priced_notional * expected_net / 100.0, 8) if shadow_only else None
+            ),
             "declared_stop_loss_fraction": round(declared_stop, 8),
             "stressed_loss_fraction": round(stress_fraction, 8),
             "stress_components": {
@@ -3122,7 +3130,7 @@ class EntryProfitRiskSizingPolicy:
             },
             "policy_provenance": provenance,
         }
-        if eligible and training_mode and execution_cost.get("order_size_complete") is True:
+        if training_mode and execution_cost.get("order_size_complete") is True:
             sizing["training_quote_fingerprint"] = _training_quote_fingerprint(opportunity)
         sizing["policy_provenance"]["contract_fingerprint"] = _fingerprint(sizing)
         raw["profit_risk_sizing"] = sizing

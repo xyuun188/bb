@@ -13,6 +13,10 @@ from models.decision import AIDecision
 from services.normal_paper_trade import normal_paper_entry_contract_reasons
 
 _NORMAL_PAPER_PRIMARY_QUALITY_GATE_REASONS = {
+    "normal_paper_trade_training_shadow_only",
+    "normal_paper_trade_quality_observation_shadow_only",
+    "model_fee_after_objective_not_positive",
+    "direction_support_recent_side_loss",
     "direction_support_expected_net_not_positive",
     "direction_support_risk_adjusted_return_not_positive",
     "direction_support_objective_net_not_positive",
@@ -20,10 +24,9 @@ _NORMAL_PAPER_PRIMARY_QUALITY_GATE_REASONS = {
     "direction_support_quant_family_conflict",
     "direction_support_strong_expert_opposition",
 }
-_NORMAL_PAPER_QUALITY_GATE_REASONS = (
-    _NORMAL_PAPER_PRIMARY_QUALITY_GATE_REASONS
-    | {"direction_support_quant_evidence_missing"}
-)
+_NORMAL_PAPER_QUALITY_GATE_REASONS = _NORMAL_PAPER_PRIMARY_QUALITY_GATE_REASONS | {
+    "direction_support_quant_evidence_missing"
+}
 
 
 def _safe_dict(value: Any) -> dict[str, Any]:
@@ -78,6 +81,15 @@ def _is_normal_paper_candidate(raw: dict[str, Any]) -> bool:
 def _paper_trade_gate_reasons(raw: dict[str, Any]) -> list[str]:
     selection = _safe_dict(raw.get("paper_trade_selection"))
     if selection.get("selected") is True:
+        shadow_reason = {
+            "paper_training_entry": "normal_paper_trade_training_shadow_only",
+            "paper_quality_observation": "normal_paper_trade_quality_observation_shadow_only",
+        }.get(str(selection.get("selection_reason") or ""))
+        if (
+            shadow_reason
+            and _safe_dict(raw.get("normal_paper_trade")).get("authorized") is not True
+        ):
+            return [shadow_reason]
         return []
     by_side = _safe_dict(selection.get("by_side"))
     reasons: list[str] = []
@@ -142,8 +154,7 @@ def summarize_production_source_health(
         else None
     )
     decision_pipeline_active = bool(
-        market_decision_age_seconds is not None
-        and market_decision_age_seconds < warning_after
+        market_decision_age_seconds is not None and market_decision_age_seconds < warning_after
     )
     recent_market_rows = [
         row
@@ -154,9 +165,7 @@ def summarize_production_source_health(
         )
     ]
     paper_selection_rows = [
-        row
-        for row in recent_market_rows
-        if _safe_dict(_raw(row).get("paper_trade_selection")).get("by_side")
+        row for row in recent_market_rows if _safe_dict(_raw(row).get("paper_trade_selection"))
     ]
     quality_gated_rows = [
         row for row in paper_selection_rows if _is_quality_gated_paper_decision(_raw(row))
@@ -169,6 +178,17 @@ def summarize_production_source_health(
             )
     normal_paper_rows = [row for row in market_rows if _is_normal_paper_candidate(_raw(row))]
     normal_paper_executed = sum(bool(_row_value(row, "was_executed")) for row in normal_paper_rows)
+    last_execution_at = next(
+        (
+            _as_utc(_row_value(row, "created_at"))
+            for row in normal_paper_rows
+            if _row_value(row, "was_executed")
+        ),
+        None,
+    )
+    recent_execution = bool(
+        last_execution_at and (checked_at - last_execution_at).total_seconds() < warning_after
+    )
     latest_normal_paper_at = (
         _as_utc(_row_value(normal_paper_rows[0], "created_at")) if normal_paper_rows else None
     )
@@ -177,6 +197,9 @@ def summarize_production_source_health(
         max((checked_at - no_normal_paper_since).total_seconds(), 0.0)
         if no_normal_paper_since is not None
         else None
+    )
+    recent_candidate = no_normal_paper_seconds is not None and (
+        latest_normal_paper_at is not None and no_normal_paper_seconds < warning_after
     )
     paper_trade_alert_active = bool(
         market_rows
@@ -253,12 +276,17 @@ def summarize_production_source_health(
         "continuous_no_normal_paper_candidate_seconds": (
             round(no_normal_paper_seconds, 3) if no_normal_paper_seconds is not None else None
         ),
-        "continuous_training_after_settlement": bool(normal_paper_rows),
+        "latest_normal_paper_execution_at": (
+            last_execution_at.isoformat() if last_execution_at else None
+        ),
+        "continuous_training_after_settlement": bool(normal_paper_executed),
         "paper_trade_status": (
             "active"
-            if latest_normal_paper_at is not None
-            and no_normal_paper_seconds is not None
-            and no_normal_paper_seconds < warning_after
+            if recent_execution
+            else "observing"
+            if quality_gate_waiting
+            else "awaiting_execution"
+            if recent_candidate
             else "stale"
             if paper_trade_alert_active
             else "waiting"
@@ -271,16 +299,15 @@ def summarize_production_source_health(
         "observing": quality_gate_waiting,
         "hard_failure": bool(
             not decision_pipeline_active
-            or (
-                production_permission
-                and reason == "continuous_no_production_return_source"
-            )
+            or (production_permission and reason == "continuous_no_production_return_source")
         ),
         "recovery_state": (
             "normal_paper_quality_gate_waiting"
             if quality_gate_waiting
             else "normal_paper_trading"
-            if normal_paper_rows and not paper_trade_alert_active
+            if recent_execution
+            else "normal_paper_execution_waiting"
+            if recent_candidate
             else "normal_paper_candidate_waiting"
         ),
         "checked_at": checked_at.isoformat(),

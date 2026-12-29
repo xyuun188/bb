@@ -50,69 +50,112 @@ def _float(value, default=0.0):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("remaining_quantity", [10.0, 5.0])
 async def test_exit_refresh_preserves_quantity_scaled_peak_across_policy_passes(
-    tmp_path, remaining_quantity,
+    tmp_path,
+    remaining_quantity,
 ) -> None:
     opened_at = datetime.now(UTC) - timedelta(minutes=30)
     tracker_path = tmp_path / "peaks.json"
     tracker = PositionProfitPeakTracker(path=tracker_path)
     tracker.update(
-        model_name="ensemble_trader", symbol="BTC/USDT", side="long",
-        entry_price=100.0, current_price=102.0, unrealized_pnl=20.0,
-        hold_minutes=25.0, quantity=10.0,
+        model_name="ensemble_trader",
+        symbol="BTC/USDT",
+        side="long",
+        entry_price=100.0,
+        current_price=102.0,
+        unrealized_pnl=20.0,
+        hold_minutes=25.0,
+        quantity=10.0,
     )
     # Exercise persisted peaks as well as the in-memory path.
     tracker = PositionProfitPeakTracker(path=tracker_path)
 
     class Exchange:
         async def get_positions_strict(self):
-            return [{
-                "symbol": "BTC/USDT:USDT", "contractSize": 1.0,
-                "info": {
-                    "instId": "BTC-USDT-SWAP", "posSide": "net",
-                    "pos": str(remaining_quantity), "ctVal": "1",
-                    "avgPx": "100", "markPx": "101",
-                    "upl": str(remaining_quantity),
-                },
-            }]
+            return [
+                {
+                    "symbol": "BTC/USDT:USDT",
+                    "contractSize": 1.0,
+                    "info": {
+                        "instId": "BTC-USDT-SWAP",
+                        "posSide": "net",
+                        "pos": str(remaining_quantity),
+                        "ctVal": "1",
+                        "avgPx": "100",
+                        "markPx": "101",
+                        "upl": str(remaining_quantity),
+                    },
+                }
+            ]
 
     exchange = Exchange()
     service = OkxSyncService(
-        symbol_normalizer=normalize_trading_symbol, float_parser=_float,
+        symbol_normalizer=normalize_trading_symbol,
+        float_parser=_float,
         active_okx_provider=lambda: exchange,
         exchange_position_open_checker=lambda p: bool(p),
         position_profit_peak_recorder=tracker.update,
         position_age_minutes_provider=PositionTimeParser().position_age_minutes,
     )
-    management = build_current_position_management_contract({
-        "symbol": "BTC/USDT", "side": "long", "quantity": remaining_quantity,
-        "contracts": remaining_quantity, "entry_price": 100.0, "current_price": 101.0,
-        "entry_fee_usdt": 0.5, "full_entry_fee_usdt": 0.5,
-        "full_entry_notional_usdt": 100.0 * remaining_quantity,
-        "entry_fee_evidence_complete": True, "entry_fee_source": "okx_fills_history",
-        "stop_loss_price": 98.0, "take_profit_price": 110.0,
-        "protection_evidence_complete": True,
-        "protection_orders": [{
-            "algo_id": "oco-1", "state": "live", "contracts": remaining_quantity,
-            "reduce_only": True, "stop_loss_price": 98.0, "take_profit_price": 110.0,
-        }],
-        "position_stressed_loss_usdt": 2.0 * remaining_quantity,
-        "portfolio_stressed_loss_usdt": 2.0 * remaining_quantity,
-        "portfolio_gross_notional_usdt": 101.0 * remaining_quantity,
-        "account_equity_usdt": 10_000.0, "open_position_count": 1,
-        "entry_order_ids": ["entry-1"], "entry_decision_ids": [],
-        "original_entry_contract_complete": False,
-        "original_entry_contract_gaps": ["historical_contract_missing"],
-    })
-    service.get_local_open_positions_context = AsyncMock(return_value=[{
-        "symbol": "BTC/USDT", "side": "long", "model_name": "ensemble_trader",
-        "quantity": remaining_quantity, "created_at": opened_at,
-        "entry_price": 100.0, "entry_fee": 0.5,
-        "stop_loss": 98.0, "take_profit": 110.0,
-        "current_management_contract": management,
-    }])
+    management = build_current_position_management_contract(
+        {
+            "symbol": "BTC/USDT",
+            "side": "long",
+            "quantity": remaining_quantity,
+            "contracts": remaining_quantity,
+            "entry_price": 100.0,
+            "current_price": 101.0,
+            "entry_fee_usdt": 0.5,
+            "full_entry_fee_usdt": 0.5,
+            "full_entry_notional_usdt": 100.0 * remaining_quantity,
+            "entry_fee_evidence_complete": True,
+            "entry_fee_source": "okx_fills_history",
+            "stop_loss_price": 98.0,
+            "take_profit_price": 110.0,
+            "protection_evidence_complete": True,
+            "protection_orders": [
+                {
+                    "algo_id": "oco-1",
+                    "state": "live",
+                    "contracts": remaining_quantity,
+                    "reduce_only": True,
+                    "stop_loss_price": 98.0,
+                    "take_profit_price": 110.0,
+                }
+            ],
+            "position_stressed_loss_usdt": 2.0 * remaining_quantity,
+            "portfolio_stressed_loss_usdt": 2.0 * remaining_quantity,
+            "portfolio_gross_notional_usdt": 101.0 * remaining_quantity,
+            "account_equity_usdt": 10_000.0,
+            "open_position_count": 1,
+            "entry_order_ids": ["entry-1"],
+            "entry_decision_ids": [],
+            "original_entry_contract_complete": False,
+            "original_entry_contract_gaps": ["historical_contract_missing"],
+        }
+    )
+    service.get_local_open_positions_context = AsyncMock(
+        return_value=[
+            {
+                "symbol": "BTC/USDT",
+                "side": "long",
+                "model_name": "ensemble_trader",
+                "quantity": remaining_quantity,
+                "created_at": opened_at,
+                "entry_price": 100.0,
+                "entry_fee": 0.5,
+                "stop_loss": 98.0,
+                "take_profit": 110.0,
+                "current_management_contract": management,
+            }
+        ]
+    )
     decision = DecisionOutput(
-        model_name="ensemble_trader", symbol="BTC/USDT", action=Action.CLOSE_LONG,
-        confidence=0.0, reasoning="profit retrace review", position_size_pct=0.0,
+        model_name="ensemble_trader",
+        symbol="BTC/USDT",
+        action=Action.CLOSE_LONG,
+        confidence=0.0,
+        reasoning="profit retrace review",
+        position_size_pct=0.0,
     )
     for force_refresh in (False, True):
         if force_refresh:
@@ -316,14 +359,20 @@ def test_normalized_context_preserves_paper_training_horizon_lifecycle() -> None
 def test_normal_training_scope_survives_context_normalization(native: bool) -> None:
     lifecycle = {"selection_reason": "paper_training_entry", "entry_decision_id": 786153}
     payload = {
-        "symbol": "BTC/USDT", "side": "short", "quantity": 2.0,
-        "entry_price": 100.0, "current_price": 100.0,
-        "normal_paper_lifecycle": lifecycle, "execution_mode": "paper",
+        "symbol": "BTC/USDT",
+        "side": "short",
+        "quantity": 2.0,
+        "entry_price": 100.0,
+        "current_price": 100.0,
+        "normal_paper_lifecycle": lifecycle,
+        "execution_mode": "paper",
     }
     if native:
         payload.update(contracts=2.0, contractSize=1.0)
     context = normalized_open_position_context(
-        payload, symbol_normalizer=normalize_trading_symbol, float_parser=_float,
+        payload,
+        symbol_normalizer=normalize_trading_symbol,
+        float_parser=_float,
     )
     assert context["normal_paper_lifecycle"] == lifecycle
 
@@ -331,7 +380,8 @@ def test_normal_training_scope_survives_context_normalization(native: bool) -> N
 @pytest.mark.asyncio
 @pytest.mark.parametrize("decision_side", ["short", "long"])
 async def test_local_context_recovers_training_scope_from_exact_entry_snapshot(
-    monkeypatch, decision_side,
+    monkeypatch,
+    decision_side,
 ) -> None:
     contract = {
         "version": NORMAL_PAPER_TRADE_VERSION,
@@ -343,34 +393,32 @@ async def test_local_context_recovers_training_scope_from_exact_entry_snapshot(
         "current_raw_expected_return_pct": 0.9,
         "direction_objective_net_return_pct": 0.3,
         "objective_net_return_pct": 0.3,
-            "authorized": True,
-            "execution_scope": "paper_only",
-            "entry_type": "normal_strategy_trade",
-            "trade_kind": "normal_strategy_trade",
-            "trade_mode": "paper",
-            "decision_authority": "ensemble",
-            "production_permission": False,
-            "current_edge_validated": True,
-            "paper_quality_observation_only": False,
-            "paper_quality_mode": "training",
-            "paper_training_only": True,
-            "strong_expert_opposition": False,
-            "uses_shared_order_pipeline": True,
-            "uses_shared_position_ledger": True,
-            "continuous_training_after_trusted_settlement": True,
-            "risk_override_permission": False,
-            "valid_for_seconds": 1800.0,
-            "single_trade_risk_fraction_cap": PAPER_TRAINING_SINGLE_TRADE_RISK_FRACTION,
-                "leverage_policy": NORMAL_PAPER_TRADE_LEVERAGE_POLICY,
-                "model_leverage_role": "upper_bound_when_explicit",
+        "authorized": True,
+        "execution_scope": "paper_only",
+        "entry_type": "normal_strategy_trade",
+        "trade_kind": "normal_strategy_trade",
+        "trade_mode": "paper",
+        "decision_authority": "ensemble",
+        "production_permission": False,
+        "current_edge_validated": True,
+        "paper_quality_observation_only": False,
+        "paper_quality_mode": "training",
+        "paper_training_only": True,
+        "strong_expert_opposition": False,
+        "uses_shared_order_pipeline": True,
+        "uses_shared_position_ledger": True,
+        "continuous_training_after_trusted_settlement": True,
+        "risk_override_permission": False,
+        "valid_for_seconds": 1800.0,
+        "single_trade_risk_fraction_cap": PAPER_TRAINING_SINGLE_TRADE_RISK_FRACTION,
+        "leverage_policy": NORMAL_PAPER_TRADE_LEVERAGE_POLICY,
+        "model_leverage_role": "upper_bound_when_explicit",
         "loss_probability": 0.25,
         "quant_evidence_families": ["local_ml"],
         "quant_quality_permissions": paper_quality_permissions(),
         "paper_training_reasons": ["historical_quality_gate_is_observation_only"],
     }
-    contract["contract_fingerprint"] = _fingerprint(
-        _contract_fingerprint_payload(contract)
-    )
+    contract["contract_fingerprint"] = _fingerprint(_contract_fingerprint_payload(contract))
     contract["paper_quality_mode"] = "training"
     contract["paper_quality_observation_only"] = False
     contract["paper_training_only"] = True
@@ -379,19 +427,32 @@ async def test_local_context_recovers_training_scope_from_exact_entry_snapshot(
     contract["uses_shared_position_ledger"] = True
     contract["continuous_training_after_trusted_settlement"] = True
     contract["risk_override_permission"] = False
-    contract["contract_fingerprint"] = _fingerprint(
-        _contract_fingerprint_payload(contract)
-    )
+    contract["contract_fingerprint"] = _fingerprint(_contract_fingerprint_payload(contract))
     position = SimpleNamespace(
-        id=1, model_name="ensemble_trader", symbol="BTC/USDT", side="short",
-        entry_price=100.0, current_price=100.0, quantity=1.0, leverage=2.0,
-        unrealized_pnl=0.0, stop_loss_price=104.0, take_profit_price=94.0,
-        is_open=True, created_at=datetime.now(UTC), entry_exchange_order_id="entry-1",
-        current_management_contract={}, execution_mode="paper",
+        id=1,
+        model_name="ensemble_trader",
+        symbol="BTC/USDT",
+        side="short",
+        entry_price=100.0,
+        current_price=100.0,
+        quantity=1.0,
+        leverage=2.0,
+        unrealized_pnl=0.0,
+        stop_loss_price=104.0,
+        take_profit_price=94.0,
+        is_open=True,
+        created_at=datetime.now(UTC),
+        entry_exchange_order_id="entry-1",
+        current_management_contract={},
+        execution_mode="paper",
     )
     decision = SimpleNamespace(
-        id=9, symbol="BTC/USDT", action=decision_side, is_paper=True,
-        was_executed=True, executed_at=datetime.now(UTC),
+        id=9,
+        symbol="BTC/USDT",
+        action=decision_side,
+        is_paper=True,
+        was_executed=True,
+        executed_at=datetime.now(UTC),
         decision_learning_snapshot={"normal_paper_trade": contract},
     )
 
@@ -416,7 +477,8 @@ async def test_local_context_recovers_training_scope_from_exact_entry_snapshot(
     monkeypatch.setattr(sync_module, "get_read_session_ctx", read_session)
     monkeypatch.setattr(sync_module, "TradeRepository", Repo)
     service = OkxSyncService(
-        symbol_normalizer=normalize_trading_symbol, float_parser=_float,
+        symbol_normalizer=normalize_trading_symbol,
+        float_parser=_float,
     )
     positions = await service.get_local_open_positions_context(strict=True)
     lifecycle = positions[0]["normal_paper_lifecycle"]
@@ -741,6 +803,11 @@ async def test_management_refresh_builds_one_contract_for_fragmented_okx_net_pos
             decision_learning_snapshot={"profit_risk_sizing": {"risk_fraction": 0.01}},
         ),
     ]
+    # The exchange order was filled before training became observation-only.
+    submitted = decision_rows[0].decision_learning_snapshot["normal_paper_trade"]
+    assert submitted["authorized"] is False
+    submitted["authorized"] = True
+    submitted["contract_fingerprint"] = _fingerprint(_contract_fingerprint_payload(submitted))
 
     class Result:
         def __init__(self, rows):
@@ -758,26 +825,29 @@ async def test_management_refresh_builds_one_contract_for_fragmented_okx_net_pos
         async def execute(self, _statement):
             self.calls += 1
             if "FOR UPDATE" in str(_statement):
-                return Result([
-                    SimpleNamespace(id=1, current_management_contract={}),
-                    SimpleNamespace(
-                        id=2,
-                        current_management_contract=(
-                            {
-                                EXIT_INTENT_KEY: {
-                                    "state": "exchange_progress_confirmed",
-                                    "token": "new-confirmed-exit",
-                                    "updated_at": "2026-11-16T07:51:05+00:00",
-                                },
-                                PROFIT_LOCK_LEDGER_KEY: {
-                                    "realized_quantity": 0.5,
-                                    "updated_at": "2026-11-16T07:51:05+00:00",
-                                },
-                            }
-                            if concurrent_exit else {}
+                return Result(
+                    [
+                        SimpleNamespace(id=1, current_management_contract={}),
+                        SimpleNamespace(
+                            id=2,
+                            current_management_contract=(
+                                {
+                                    EXIT_INTENT_KEY: {
+                                        "state": "exchange_progress_confirmed",
+                                        "token": "new-confirmed-exit",
+                                        "updated_at": "2026-11-16T07:51:05+00:00",
+                                    },
+                                    PROFIT_LOCK_LEDGER_KEY: {
+                                        "realized_quantity": 0.5,
+                                        "updated_at": "2026-11-16T07:51:05+00:00",
+                                    },
+                                }
+                                if concurrent_exit
+                                else {}
+                            ),
                         ),
-                    ),
-                ])
+                    ]
+                )
             return Result(orders if self.calls == 1 else decision_rows)
 
     monkeypatch.setattr(
@@ -851,9 +921,15 @@ async def test_management_refresh_builds_one_contract_for_fragmented_okx_net_pos
     assert contract["exit_fee_rate"] == pytest.approx(0.0005)
     assert contract["exit_fee_rate_source"] == "okx_account_trade_fee.takerU"
     context = normalized_open_position_context(
-        {"symbol": "BTC/USDT", "side": "long", "quantity": 3.0,
-         "entry_price": 100.0, "current_management_contract": contract},
-        symbol_normalizer=normalize_trading_symbol, float_parser=_float,
+        {
+            "symbol": "BTC/USDT",
+            "side": "long",
+            "quantity": 3.0,
+            "entry_price": 100.0,
+            "current_management_contract": contract,
+        },
+        symbol_normalizer=normalize_trading_symbol,
+        float_parser=_float,
     )
     assert context["exit_fee_rate"] == pytest.approx(0.0005)
     assert first.entry_fee == pytest.approx(0.2)
@@ -1011,9 +1087,11 @@ async def test_management_refresh_adds_only_matching_lifecycle_funding_bills(
         async def execute(self, _statement):
             self.execute_count += 1
             if "FOR UPDATE" in str(_statement):
-                return Result([
-                    SimpleNamespace(id=position.id, current_management_contract={}),
-                ])
+                return Result(
+                    [
+                        SimpleNamespace(id=position.id, current_management_contract={}),
+                    ]
+                )
             return Result(
                 [order]
                 if self.execute_count == 1
@@ -1136,8 +1214,9 @@ async def test_confirmed_local_close_order_is_reused_before_remote_fill_lookup()
 
 
 @pytest.mark.asyncio
-async def test_confirmed_local_close_order_is_not_reused_after_another_position_consumed_it(
-) -> None:
+async def test_confirmed_local_close_order_is_not_reused_after_another_position_consumed_it() -> (
+    None
+):
     filled_at = datetime.now(UTC)
     order = SimpleNamespace(
         quantity=1_000_000.0,

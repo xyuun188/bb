@@ -111,7 +111,12 @@ def _validated_paper_decision(
                 },
             },
         )
-    assert normal_paper_entry_contract_reasons(contract) == []
+    reasons = normal_paper_entry_contract_reasons(contract)
+    if training:
+        assert contract["authorized"] is False
+        assert "normal_paper_trade_training_shadow_only" in reasons
+    else:
+        assert reasons == []
     decision = _decision(
         now,
         selection_reason=selection_reason,

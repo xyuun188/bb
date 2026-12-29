@@ -2267,6 +2267,21 @@ body {
 }
 [data-page-refresh]:disabled { opacity: 0.55; cursor: wait; }
 .page-refresh-error { color: var(--red); padding: 8px 0; font-size: 12px; }
+.dashboard-refresh-status {
+    margin: -8px 0 16px;
+    padding: 9px 12px;
+    border: 1px solid rgba(245, 158, 11, .32);
+    border-radius: 8px;
+    background: rgba(245, 158, 11, .08);
+    color: var(--text);
+    font-size: 12px;
+    line-height: 1.5;
+}
+.dashboard-refresh-status[hidden] { display: none; }
+.dashboard-refresh-status.is-error {
+    border-color: rgba(239, 68, 68, .4);
+    background: var(--red-dim);
+}
 #page-position-history .card-header,
 #page-trades .card-header,
 #page-positions .card-header,

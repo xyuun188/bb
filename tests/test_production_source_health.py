@@ -43,6 +43,7 @@ def _decision(
                 "expected_net_return_pct": 0.1,
                 "objective_net_return_pct": 0.05,
                 "loss_probability": 0.3,
+                "quant_evidence_families": ["local_ml"],
                 "quant_quality_permissions": paper_quality_permissions(),
             },
         )
@@ -297,7 +298,9 @@ async def test_exhaustive_report_paginates_market_decisions_without_truncation(
 
         async def execute(self, _statement: object) -> _Result:
             self.calls += 1
-            return _Result(first_page if self.calls == 1 else second_page if self.calls == 2 else [])
+            return _Result(
+                first_page if self.calls == 1 else second_page if self.calls == 2 else []
+            )
 
     session = _Session()
 
@@ -316,3 +319,36 @@ async def test_exhaustive_report_paginates_market_decisions_without_truncation(
     assert report["coverage"]["truncated"] is False
     assert report["coverage"]["row_count"] == 101
     assert report["coverage"]["page_count"] == 2
+
+
+def test_candidate_without_recent_execution_is_not_trading() -> None:
+    now = datetime(2026, 12, 29, tzinfo=UTC)
+    rows = [_decision(now, normal_paper=True)]
+    for previous in (False, True):
+        if previous:
+            rows.append(_decision(now - timedelta(hours=2), normal_paper=True, executed=True))
+        report = summarize_production_source_health(rows, now=now)
+        assert report["normal_paper_executed_count"] == int(previous)
+        assert report["recovery_state"] == "normal_paper_execution_waiting"
+        assert report["paper_trade_status"] == "awaiting_execution"
+        assert bool(report["latest_normal_paper_execution_at"]) is previous
+
+
+def test_selected_shadow_signal_is_observation_not_execution_or_pipeline_failure() -> None:
+    now = datetime(2026, 12, 29, tzinfo=UTC)
+    row = _decision(now)
+    row.raw_llm_response["paper_trade_selection"] = {
+        "selected": True,
+        "selection_reason": "paper_training_entry",
+        "diagnostic_status": "shadow_training",
+        "by_side": {"long": {"eligible": True}},
+    }
+    rows = [row, _decision(now - timedelta(hours=2))]
+    report = summarize_production_source_health(rows, now=now)
+    assert report["quality_gate_reason_counts"] == {"normal_paper_trade_training_shadow_only": 1}
+    assert report["observing"] is True
+    assert report["normal_paper_executed_count"] == report["normal_paper_candidate_count"] == 0
+    assert report["recovery_state"] == "normal_paper_quality_gate_waiting"
+    assert report["paper_trade_status"] == "observing"
+    stale = summarize_production_source_health(rows, now=now + timedelta(hours=2))
+    assert stale["hard_failure"] and not stale["observing"]

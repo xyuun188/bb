@@ -2514,7 +2514,6 @@ async def test_okx_with_retry_clears_probe_when_reinitialize_fails(
     assert executor._private_api_circuit_probe_in_flight is False
 
 
-
 def test_okx_retry_classifier_recognizes_busy_50013() -> None:
     assert (
         OKXExecutor._is_transient_system_error(
@@ -4194,59 +4193,58 @@ async def test_okx_submit_refreshes_missing_market_cache_once(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("action", [Action.LONG, Action.SHORT])
-@pytest.mark.parametrize("retry", [False, True])
 @pytest.mark.parametrize(
-    "drift,mark_case",
-    [(False, "valid"), (True, "valid"), (False, "crossed"), (False, "stale"),
-     (False, "wrong_symbol"), (False, "missing"), (False, "invalid")],
+    "mark_case", ["valid", "crossed", "stale", "wrong_symbol", "missing", "invalid"]
 )
-async def test_training_ioc_reserves_final_size_profit(action, retry, drift, mark_case, monkeypatch):
-    monkeypatch.setattr(okx_module.settings, "okx_entry_post_only_enabled", False)
+async def test_training_mark_guard_is_independent_of_order_permission(action, mark_case):
+    sign = 1 if action == Action.LONG else -1
+    side = "buy" if sign == 1 else "sell"
 
     class Exchange(_AccountCapacityCcxt):
         async def executionGetPublicMarkPrice(self, params):
-            if retry and not self.create_calls:
-                case = "valid"
-            else:
-                case = mark_case
-            if case == "missing":
+            if mark_case == "missing":
                 raise TimeoutError
-            mark = 1 - sign * 0.12 if case == "crossed" else 1
-            return {"code": "0", "data": [{
-                "instId": "OTHER-USDT-SWAP" if case == "wrong_symbol" else params["instId"],
-                "markPx": "NaN" if case == "invalid" else str(mark),
-                "ts": str(int(datetime.now(UTC).timestamp() * 1000) - (60000 if case == "stale" else 0)),
-            }]}
-
-        async def publicGetPublicPriceLimit(self, params):
+            mark = 1 - sign * 0.12 if mark_case == "crossed" else 1
+            stamp = int(datetime.now(UTC).timestamp() * 1000)
             return {
                 "code": "0",
-                "data": [{"instId": params["instId"], "buyLmt": "1.05", "sellLmt": "0.95",
-                          "ts": "1730000000001"}],
+                "data": [
+                    {
+                        "instId": "OTHER-USDT-SWAP"
+                        if mark_case == "wrong_symbol"
+                        else params["instId"],
+                        "markPx": "NaN" if mark_case == "invalid" else str(mark),
+                        "ts": str(stamp - (60000 if mark_case == "stale" else 0)),
+                    }
+                ],
             }
 
-        async def publicGetMarketTicker(self, params):
-            return await _native_ticker(params, last=1.0, bid=0.9999, ask=1.0001)
+    exchange = Exchange()
+    executor = _executor(exchange)
+    guard = {"stop_loss_price": 1 - sign * 0.1}
+    if mark_case == "valid":
+        await executor._verify_training_mark(exchange, "BTC/USDT:USDT", side, guard)
+        assert guard["entry_mark_check"]["reason"] == "mark_inside_stop"
+    else:
+        with pytest.raises(okx_module._PaperMarkRejected):
+            await executor._verify_training_mark(exchange, "BTC/USDT:USDT", side, guard)
+        expected = "mark_at_or_beyond_stop" if mark_case == "crossed" else "mark_unverified"
+        assert guard["entry_mark_check"]["reason"] == expected
+    assert exchange.create_calls == []
 
-        def market(self, symbol):
-            market = super().market(symbol)
-            market["info"]["tickSz"] = "0.0001"
-            return market
 
-        async def create_order(self, *args):
-            if retry and not self.create_calls:
-                self.create_calls.append(args)
-                raise ExchangeAPIError("51004: more than 20 (contracts)")
-            return await super().create_order(*args)
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", [Action.LONG, Action.SHORT])
+@pytest.mark.parametrize("notional,limit_move", [(20.0, 0.0005), (40.0, 0.0015)])
+@pytest.mark.parametrize("drift", [0.0, 0.00075])
+async def test_cached_training_ioc_price_budget_never_authorizes_submission(
+    action, notional, limit_move, drift
+):
+    from services.entry_price_guard import paper_entry_execution_price_limit
 
-    cap = 40 if retry else 20
-    exchange = Exchange(max_buy=cap, max_sell=cap)
     decision = _entry_decision()
     decision.action = action
     sign = 1 if action == Action.LONG else -1
-    # At 20 USDT the 0.25% signal can only afford 0.05% adverse drift.
-    # 0.075% therefore passes at 40 USDT but fails at 20 USDT.
-    analysis = 1.0 - sign * (0.00075 if drift else 0.0)
     decision.feature_snapshot = {"current_price": 1.0}
     decision.raw_response.update(
         normal_paper_trade={"authorized": True, "selection_reason": "paper_training_entry"},
@@ -4255,228 +4253,155 @@ async def test_training_ioc_reserves_final_size_profit(action, retry, drift, mar
             "validated": True,
             "symbol": decision.symbol,
             "action": action.value,
-            "snapshot_price": analysis,
+            "snapshot_price": 1.0,
         },
         pre_execution_price_check={
-            "snapshot_price": analysis, "latest_price": analysis, "return_budget_verified": True,
+            "snapshot_price": 1.0,
+            "latest_price": 1.0,
+            "return_budget_verified": True,
         },
     )
     decision.raw_response["profit_risk_sizing"].update(
-        paper_training_entry_mode=True, execution_scope="paper_only",
-        expected_net_return_pct=0.25, return_lcb_pct=-0.1,
+        paper_training_entry_mode=True,
+        execution_scope="paper_only",
+        final_notional_usdt=notional,
+        expected_net_return_pct=0.25,
+        return_lcb_pct=-0.1,
     )
+    # Historical price arithmetic is still reproducible, but even an in-budget
+    # limit with a cached approval must be stopped before a new venue call.
+    check = paper_entry_execution_price_limit(
+        decision, "paper", latest_price=1.0 + sign * drift, tick_size=0.0001
+    )
+    assert check["limit_price"] == pytest.approx(1.0 + sign * limit_move)
+    assert check["eligible"] is (drift <= limit_move)
+    assert check["worst_remaining_expected_net_return_pct"] * notional / 100 == pytest.approx(0.04)
+    exchange = _AccountCapacityCcxt()
     result = await _executor(exchange).place_order(decision, override_balance=100.0)
-    calls = exchange.create_calls
-    if mark_case != "valid":
-        assert len(calls) == int(retry)
-        assert result.status == OrderStatus.REJECTED
-        assert result.raw_response["execution_blocker"] == "paper_training_mark_guard"
-        check = result.raw_response["entry_mark_check"]
-        assert check["reason"] == ("mark_at_or_beyond_stop" if mark_case == "crossed" else "mark_unverified")
-        return
-    assert len(calls) == int(retry) + int(not drift), result.raw_response.get("error")
-    if retry:
-        assert calls[0][3] == 40
-        if not drift:
-            assert calls[0][4] == pytest.approx(1.0 + sign * 0.0015)
-    if drift:
-        assert result.status == OrderStatus.REJECTED
-        assert result.raw_response["execution_blocker"] == "entry_execution_return_budget"
+    assert result.status == OrderStatus.REJECTED
+    assert result.raw_response["execution_blocker"] == "normal_paper_trade_training_shadow_only"
+    assert exchange.create_calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("action", [Action.LONG, Action.SHORT])
+@pytest.mark.parametrize("marker", ["contract", "selection", "sizing", "legacy", "quality"])
+async def test_cached_shadow_signal_rejected_before_account_or_venue_access(
+    action, marker, monkeypatch
+):
+    from executor.paper_executor import PaperExecutor
+
+    decision = _entry_decision()
+    decision.action = action
+    raw = decision.raw_response
+    if marker == "contract":
+        raw["normal_paper_trade"] = {"authorized": True, "selection_reason": "paper_training_entry"}
+    elif marker == "selection":
+        raw["paper_trade_selection"] = {"selection_reason": "paper_training_entry"}
+    elif marker == "sizing":
+        raw["profit_risk_sizing"]["paper_training_entry_mode"] = True
+    elif marker == "legacy":
+        raw["profit_risk_sizing"]["contract_lifecycle"] = "paper_training"
     else:
-        assert calls[-1][1] == "ioc"
-        assert calls[-1][3] == 20
-        assert calls[-1][4] == pytest.approx(1.0 + sign * 0.0005)
-        assert "entry_execution_price_check" not in calls[-1][5]
-        assert result.status == OrderStatus.FILLED
+        raw["normal_paper_trade"] = {"selection_reason": "paper_quality_observation"}
+    assert raw["profit_risk_sizing"]["production_eligible"] and decision.position_size_pct > 0
+    expected = (
+        "normal_paper_trade_quality_observation_shadow_only"
+        if marker == "quality"
+        else "normal_paper_trade_training_shadow_only"
+    )
+    exchange = _AccountCapacityCcxt()
+    venue = _executor(exchange)
+    paper = PaperExecutor(None)
+    balances = dict(paper._balances)
+
+    async def unexpected_market_access():
+        pytest.fail("shadow entries must not initialize the exchange")
+
+    monkeypatch.setattr(venue, "_ensure_markets_loaded", unexpected_market_access)
+    for executor in (venue, paper):
+        result = await executor.place_order(decision)
+        assert result.status == OrderStatus.REJECTED
+        assert result.quantity == result.price == result.fee == 0
+        assert result.raw_response["execution_blocker"] == expected
+    assert not exchange.create_calls and paper._balances == balances
+    decision.action = Action.CLOSE_LONG if action == Action.LONG else Action.CLOSE_SHORT
+    assert venue._reject_shadow_entry(decision) is None
+    assert paper._reject_shadow_entry(decision) is None
+
+
+@pytest.mark.asyncio
+async def test_validated_strategy_can_fill_within_paper_risk_budget():
+    from executor.paper_executor import PaperExecutor
+    from services.entry_profit_risk_sizing import EntryProfitRiskSizingPolicy
+    from tests.test_dynamic_entry_risk_budget import _balance, _decision
+
+    decision = _decision()
+    await EntryProfitRiskSizingPolicy(allocated_order_balance=_balance).apply(decision, "paper", [])
+    normal = decision.raw_response["normal_paper_trade"]
+    assert normal["selection_reason"] == "strategy_edge_selected" and normal["authorized"]
+    initial = decision.raw_response["profit_risk_sizing"]
+    assert initial["production_eligible"] and initial["expected_profit_usdt"] > 0
+    executor = PaperExecutor(None)
+    executor._balances[decision.model_name] = 1000.0
+    result = await executor.place_order(decision)
+    assert result.status == OrderStatus.FILLED and result.quantity > 0
+    sizing = decision.raw_response["profit_risk_sizing"]
+    assert sizing["execution_reconciliations"][-1]["source"] == "paper_confirmed_entry_fill"
+    assert sizing["final_notional_usdt"] == pytest.approx(result.quantity * result.price)
+    assert 0 < sizing["planned_stressed_loss_usdt"] <= initial["risk_budget_usdt"]
+    assert sizing["final_notional_usdt"] <= initial["fill_notional_ceiling_usdt"] + 1e-8
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("side,sign", [("long", 1), ("short", -1)])
+@pytest.mark.parametrize("drift", [0.10, 0.20])
+async def test_training_native_book_resize_is_diagnostic_only(side, sign, drift):
+    from services.entry_profit_risk_sizing import training_return_budget_resize
+    from tests.test_dynamic_entry_risk_budget import _sized_training_book
+
+    decision = await _sized_training_book(side, 0.55, equity=30000, funding=-0.02)
+    analysis, touch = 100 - sign * drift, 100 + sign * 0.01
+    decision.raw_response["entry_execution_price_check"] = {
+        "reason": "paper_execution_quote_consumed_return_budget",
+        "snapshot_price": analysis,
+    }
+    resize = training_return_budget_resize(
+        decision,
+        maximum_contracts=100,
+        minimum_contracts=1,
+        contract_step=1,
+        notional_per_contract=0.1 * touch,
+        limit_price=touch,
+    )
+    if drift == 0.10:
+        assert resize["original_contracts"] == 100 and resize["selected_contracts"] == 9
+        assert resize["expected_profit_usdt"] == pytest.approx(
+            0.9 * touch * (0.0025 - sign * (touch - analysis) / analysis)
+        )
+    else:
+        assert resize is None
+    exchange = _AccountCapacityCcxt()
+    result = await _executor(exchange).place_order(decision, override_balance=1000.0)
+    assert result.status == OrderStatus.REJECTED and not exchange.create_calls
+    assert result.raw_response["execution_blocker"] == "normal_paper_trade_training_shadow_only"
+    assert decision.position_size_pct == 0
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("side,sign", [("long", 1), ("short", -1)])
 @pytest.mark.parametrize(
-    "cap,drift,expected_contracts",
-    [(4, 0.10, 4), (4, 0.20, 0), (100, 0.10, 9), (100, 0.20, 0)],
+    "drift,valid_basis", [(0.10, True), (0.20, True), (0.25, True), (0.10, False)]
 )
-@pytest.mark.parametrize("buy_limit", ["105", "10000"])
-@pytest.mark.parametrize("refresh", [False, True])
-async def test_training_native_book_final_limit(
-    side, sign, cap, drift, expected_contracts, buy_limit, refresh, monkeypatch
+async def test_training_refresh_preserves_move_diagnostics_without_opening(
+    side, sign, drift, valid_basis
 ):
     from services.entry_price_guard import paper_entry_price_budget_reason
     from services.entry_profit_risk_sizing import EntryProfitRiskSizingPolicy
     from tests.test_dynamic_entry_risk_budget import _balance, _sized_training_book
 
-    monkeypatch.setattr(okx_module.settings, "okx_entry_post_only_enabled", False)
     decision = await _sized_training_book(side, 0.55, equity=30000, funding=-0.02)
     analysis = 100 - sign * drift
-    decision.raw_response.update(
-        pre_execution_analysis_basis={
-            "version": "2026-08-19.entry-analysis-basis.v1",
-            "validated": True,
-            "symbol": decision.symbol,
-            "action": decision.action.value,
-            "snapshot_price": analysis,
-        },
-        pre_execution_price_check={
-            "snapshot_price": analysis,
-            "latest_price": 100.0 if refresh else analysis,
-        },
-    )
-
-    if refresh:
-        await EntryProfitRiskSizingPolicy(allocated_order_balance=_balance).apply(
-            decision, "paper", []
-        )
-    sizing = decision.raw_response["profit_risk_sizing"]
-    reason = paper_entry_price_budget_reason(decision, "paper")
-    assert reason is None, reason
-    assert sizing["production_eligible"] is True, sizing["reason"]
-    if refresh:
-        # At the ticker, 10 short lots narrowly beat 9 for the smaller move.
-        # For the larger move, the ticker passes but the executable touch fails.
-        ten_lots = side == "short" and drift == 0.10
-        planned = 100.0 if ten_lots else 90.0
-        expected_pct = 0.235 if ten_lots else 0.25
-        assert sizing["final_notional_usdt"] == pytest.approx(planned)
-        assert sizing["expected_net_return_pct"] == pytest.approx(expected_pct)
-        estimate = sizing["size_aware_profitability"]["selection_net_after_move_usdt"]
-        assert estimate == pytest.approx(planned * (expected_pct / 100 - drift / analysis))
-        assert estimate >= 0.04
-    leverage = decision.suggested_leverage
-
-    class Exchange(_AccountCapacityCcxt):
-        async def fetch_leverage(self, *args, **kwargs):
-            return {"longLeverage": leverage, "shortLeverage": leverage}
-
-        async def publicGetPublicPriceLimit(self, params):
-            return {
-                "code": "0",
-                "data": [
-                    {
-                        "instId": params["instId"],
-                        "buyLmt": buy_limit,
-                        "sellLmt": "95",
-                        "ts": "1730000000001",
-                    }
-                ],
-            }
-
-        async def publicGetMarketTicker(self, params):
-            return await _native_ticker(params, last=100.0, bid=99.99, ask=100.01)
-
-        def market(self, symbol):
-            market = super().market(symbol)
-            market["contractSize"] = 0.1
-            market["info"].update(tickSz="0.01", ctVal="0.1")
-            return market
-
-        async def executionGetPublicMarkPrice(self, params):
-            return {
-                "code": "0",
-                "data": [
-                    {
-                        "instId": params["instId"],
-                        "markPx": "100",
-                        "ts": str(int(datetime.now(UTC).timestamp() * 1000)),
-                    }
-                ],
-            }
-
-        async def executionFetchOrderBook(self, _symbol):
-            return {
-                "bids": [[99.99, 100]],
-                "asks": [[100.01, 100]],
-                "timestamp": int(datetime.now(UTC).timestamp() * 1000),
-            }
-
-        async def executionGetPublicPriceLimit(self, params):
-            response = await self.publicGetPublicPriceLimit(params)
-            response["data"][0].update(
-                enabled=True, ts=str(int(datetime.now(UTC).timestamp() * 1000))
-            )
-            return response
-
-        async def create_order(self, *args):
-            order = await super().create_order(*args)
-            touch = 100.01 if args[2] == "buy" else 99.99
-            if args[4] is None or sign * (args[4] - touch) < 0:
-                order.update(average=0, filled=0, status="canceled")
-                order["info"]["state"] = "canceled"
-            else:
-                order["average"] = touch
-            return order
-
-    exchange = Exchange(max_buy=cap, max_sell=cap)
-    result = await _executor(exchange).place_order(decision, override_balance=1000.0)
-    if side == "short" and buy_limit == "10000":
-        # A sell limit is a floor, not a cap on the fill notional.
-        assert not exchange.create_calls
-        assert result.status == OrderStatus.REJECTED
-        if refresh:
-            assert result.raw_response["execution_blocker"] == "execution_protection_risk_refresh"
-            rejected = result.raw_response["protection_reconciliation"]
-            assert rejected["reasons"] == ["normal_paper_execution_cost_notional_too_small"]
-        else:
-            assert result.raw_response["execution_blocker"] == "execution_risk_contract_reconciliation"
-            assert result.raw_response["okx_order_rules"]["fill_risk_price"] == float(buy_limit)
-        return
-    assert len(exchange.create_calls) == int(expected_contracts > 0), result.raw_response.get(
-        "error"
-    )
-    if not expected_contracts:
-        assert result.status == OrderStatus.REJECTED
-        assert result.raw_response["execution_blocker"] == "entry_execution_return_budget"
-        return
-    call = exchange.create_calls[0]
-    touch = 100.01 if side == "long" else 99.99
-    if refresh:
-        # A 90 USDT approval cannot fund 9 long contracts at 100.01.
-        expected_contracts = min(cap, int(planned / (0.1 * touch)))
-        assert call[3] * 0.1 * touch <= planned
-    assert call[1] == "ioc" and call[3] == expected_contracts
-    assert call[2] == ("buy" if side == "long" else "sell")
-    assert result.price == pytest.approx(touch)
-    assert result.quantity == pytest.approx(0.1 * expected_contracts)
-    assert sign * (call[4] - touch) >= 0
-    sizing = decision.raw_response["profit_risk_sizing"]
-    (proof,) = [
-        r
-        for r in sizing["execution_reconciliations"]
-        if r["source"] == "okx_pre_submit_order_shape"
-    ]
-    rules = proof["facts"]["okx_order_rules"]
-    assert rules["final_contracts"] == expected_contracts
-    if cap == 100 and not refresh:
-        resize = rules["training_return_budget_resize"]
-        assert resize["original_contracts"] > expected_contracts
-        assert resize["selected_contracts"] == expected_contracts
-        assert resize["expected_profit_usdt"] == pytest.approx(
-            result.quantity * touch * (0.0025 - sign * (touch - analysis) / analysis)
-        )
-    else:
-        assert "training_return_budget_resize" not in rules
-    notional = result.quantity * touch
-    assert proof["final_notional_usdt"] == pytest.approx(notional)
-    quote = rules["pre_submit_price_refresh"]
-    assert quote["source"] == "okx_execution_order_book_immediately_before_submit"
-    net_pct = 0.23502 if expected_contracts == 10 else 0.25
-    assert sizing["expected_net_return_pct"] == pytest.approx(net_pct)
-    assert notional * (net_pct / 100 - sign * (call[4] - analysis) / analysis) >= 0.04 - 1e-8
-    risk = proof["facts"]["protection_risk"]
-    assert sign * (risk["worst_entry_price"] - call[4]) >= 0
-    assert risk["stressed_loss_fraction"] * notional <= sizing["risk_budget_usdt"]
-    assert result.status == OrderStatus.FILLED
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("side,sign", [("long", 1), ("short", -1)])
-@pytest.mark.parametrize("valid_basis", [True, False])
-async def test_training_refresh_rejects_exhausted_or_unverified_move(side, sign, valid_basis):
-    from services.entry_price_guard import paper_entry_price_budget_reason
-    from services.entry_profit_risk_sizing import EntryProfitRiskSizingPolicy
-    from tests.test_dynamic_entry_risk_budget import _balance, _sized_training_book
-
-    decision = await _sized_training_book(side, 0.55, equity=30000, funding=-0.02)
-    analysis = 100 - sign * (0.25 if valid_basis else 0.10)
     decision.raw_response.update(
         pre_execution_analysis_basis={
             "version": "2026-08-19.entry-analysis-basis.v1",
@@ -4488,13 +4413,29 @@ async def test_training_refresh_rejects_exhausted_or_unverified_move(side, sign,
         pre_execution_price_check={"snapshot_price": analysis, "latest_price": 100.0},
     )
     await EntryProfitRiskSizingPolicy(allocated_order_balance=_balance).apply(decision, "paper", [])
-    assert paper_entry_price_budget_reason(decision, "paper")
+    assert paper_entry_price_budget_reason(decision, "paper") is None
     assert not decision.raw_response["pre_execution_price_check"].get("return_budget_verified")
-    solution = decision.raw_response["profit_risk_sizing"]["size_aware_profitability"]
-    if valid_basis:
+    sizing = decision.raw_response["profit_risk_sizing"]
+    assert sizing["paper_training_shadow_only"] and not sizing["production_eligible"]
+    assert sizing["final_notional_usdt"] == sizing["expected_profit_usdt"] == 0
+    solution = sizing["size_aware_profitability"]
+    if not valid_basis:
+        assert "selection_adverse_move_pct" not in solution
+    elif drift == 0.25:
         assert solution["selection_net_after_move_usdt"] < 0.04
     else:
-        assert "selection_adverse_move_pct" not in solution
+        ten_lots = side == "short" and drift == 0.10
+        planned = 100.0 if ten_lots else 90.0
+        expected_pct = 0.235 if ten_lots else 0.25
+        assert solution["selected_notional_usdt"] == pytest.approx(planned)
+        assert sizing["expected_net_return_pct"] == pytest.approx(expected_pct)
+        estimate = solution["selection_net_after_move_usdt"]
+        assert estimate == pytest.approx(planned * (expected_pct / 100 - drift / analysis))
+        assert estimate >= 0.04
+    exchange = _AccountCapacityCcxt()
+    result = await _executor(exchange).place_order(decision, override_balance=1000.0)
+    assert result.status == OrderStatus.REJECTED and not exchange.create_calls
+    assert result.raw_response["execution_blocker"] == "normal_paper_trade_training_shadow_only"
 
 
 @pytest.mark.asyncio

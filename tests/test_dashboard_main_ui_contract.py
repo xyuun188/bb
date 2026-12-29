@@ -119,6 +119,15 @@ def test_execution_account_ui_uses_okx_equity_pnl_not_local_trade_fallback() -> 
     assert "pending_settlement_close_count" in script
 
 
+def test_unavailable_position_snapshot_overrides_cached_position_count_and_pnl() -> None:
+    script = (PROJECT_ROOT / "web_dashboard/static/js/dashboard.js").read_text(encoding="utf-8")
+
+    assert "const positionsReadUnavailable = account.positions_read_unavailable === true;" in script
+    assert "const openPositionCount = positionsReadUnavailable" in script
+    assert "const unrealizedPnl = positionsReadUnavailable" in script
+    assert "const rawOpenPositionCount = valueNumber(account.open_positions);" in script
+
+
 def test_pnl_views_use_shared_trading_totals_and_refresh_while_visible() -> None:
     script = (PROJECT_ROOT / "web_dashboard/static/js/dashboard.js").read_text(encoding="utf-8")
     html = (PROJECT_ROOT / "web_dashboard/static/index.html").read_text(encoding="utf-8")

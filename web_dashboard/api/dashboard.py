@@ -2471,18 +2471,40 @@ async def _execution_open_position_metrics(mode: str) -> tuple[list[Any], dict[s
             exc,
             mode=selected_mode,
         )
+    # Zero means an authoritative empty snapshot, not a failed exchange read.
+    # Do not turn a stale local ledger or absent native marks into a current
+    # zero-position/zero-PnL result.
+    # A current exchange symbol snapshot is authoritative even when it is an
+    # empty set.  A previous transient error must not turn a recovered flat
+    # account back into an "unknown" position state.
+    positions_snapshot_available = bool(
+        exchange_symbols is not None and (exchange_marks or not exchange_symbols)
+    )
     if exchange_marks:
-        return position_rows, _exchange_position_totals(exchange_marks, fallback_margin_by_key)
+        return position_rows, {
+            **_exchange_position_totals(exchange_marks, fallback_margin_by_key),
+            "positions_snapshot_available": positions_snapshot_available,
+        }
+    authoritative_empty = exchange_symbols is not None and not exchange_symbols
+    if authoritative_empty:
+        return position_rows, {
+            "open_count": 0,
+            "unrealized_pnl": 0.0,
+            "used_margin": 0.0,
+            "positions_snapshot_available": positions_snapshot_available,
+        }
+    if exchange_temporarily_unavailable:
+        return position_rows, {
+            "open_count": len(fallback_margin_by_key),
+            "unrealized_pnl": float(sum(fallback_unrealized_by_key.values())),
+            "used_margin": float(sum(fallback_margin_by_key.values())),
+            "positions_snapshot_available": False,
+        }
     return position_rows, {
-        "open_count": len(fallback_margin_by_key) if exchange_temporarily_unavailable else 0,
-        "unrealized_pnl": (
-            float(sum(fallback_unrealized_by_key.values()))
-            if exchange_temporarily_unavailable
-            else 0.0
-        ),
-        "used_margin": (
-            float(sum(fallback_margin_by_key.values())) if exchange_temporarily_unavailable else 0.0
-        ),
+        "open_count": None,
+        "unrealized_pnl": None,
+        "used_margin": None,
+        "positions_snapshot_available": False,
     }
 
 
@@ -2524,9 +2546,31 @@ async def _get_execution_pnl_summary(
         )
         or 0.0
     )
-    unrealized_pnl = float(position_metrics["unrealized_pnl"])
-    used_margin = float(position_metrics["used_margin"])
-    open_count = int(position_metrics["open_count"])
+    positions_snapshot_available = position_metrics.get("positions_snapshot_available") is True
+    # During a confirmed temporary OKX outage, local open rows are diagnostic
+    # fallbacks only. Preserve them for internal reconciliation but do not mark
+    # them as a current exchange snapshot; the dashboard renders them unknown.
+    local_fallback_available = bool(
+        not positions_snapshot_available
+        and position_metrics.get("open_count") is not None
+        and int(position_metrics.get("open_count") or 0) > 0
+    )
+    position_values_available = positions_snapshot_available or local_fallback_available
+    unrealized_pnl = (
+        _safe_float(position_metrics.get("unrealized_pnl"), None)
+        if position_values_available
+        else None
+    )
+    used_margin = (
+        max(_safe_float(position_metrics.get("used_margin"), 0.0) or 0.0, 0.0)
+        if position_values_available
+        else None
+    )
+    open_count = (
+        max(int(position_metrics.get("open_count") or 0), 0)
+        if position_values_available and position_metrics.get("open_count") is not None
+        else None
+    )
     try:
         async with get_read_session_ctx() as session:
             closed_ledger_rows, *_ = await _dashboard_closed_position_ledger_rows(
@@ -2547,7 +2591,11 @@ async def _get_execution_pnl_summary(
     today_realized_loss = today_settled.get("realized_loss", 0.0)
     realized_pnl = realized_profit - realized_loss
     today_realized_pnl = today_realized_profit - today_realized_loss
-    total_pnl = realized_pnl + unrealized_pnl
+    total_pnl = (
+        realized_pnl + unrealized_pnl
+        if positions_snapshot_available and unrealized_pnl is not None
+        else None
+    )
     today_total_pnl = None
     today_risk_pnl = None
     equity_baseline = {}
@@ -2614,7 +2662,7 @@ async def _get_execution_pnl_summary(
             settled_by_day,
             today=today_local,
             unrealized_pnl=unrealized_pnl,
-            available=trade_pnl_available,
+            available=trade_pnl_available and positions_snapshot_available,
         ),
         "today_risk_pnl": today_risk_pnl,
         "unrealized_pnl": unrealized_pnl,
@@ -2625,6 +2673,7 @@ async def _get_execution_pnl_summary(
         "used_margin": used_margin,
         "remaining_allocation": None,
         "open_positions": open_count,
+        "positions_snapshot_available": positions_snapshot_available,
     }
 
 
@@ -2706,14 +2755,24 @@ def _build_execution_account_status(
     mode = "live" if mode == "live" else "paper"
     cfg = settings.get_execution_account_config(mode)
     pnl_summary = pnl_summary or {}
-    open_positions = max(int(pnl_summary.get("open_positions") or 0), 0)
+    raw_open_positions = pnl_summary.get("open_positions")
+    if raw_open_positions is None and "positions_snapshot_available" not in pnl_summary:
+        # Preserve the lightweight legacy constructor contract when no PnL
+        # summary was supplied at all.  A real summary with an unavailable
+        # snapshot must remain unknown rather than infer from local rows.
+        paper_positions = (
+            paper_summary.get("positions") if isinstance(paper_summary, dict) else None
+        )
+        raw_open_positions = len(paper_positions) if isinstance(paper_positions, list) else None
+    open_positions = max(int(raw_open_positions), 0) if raw_open_positions is not None else None
     # OKX account `used` is an account-level balance field, not position margin.
-    # Position margin must come from the exchange position summary and is zero
-    # whenever the authoritative position count is zero.
+    # An unavailable position snapshot is not evidence of zero open exposure.
     position_margin_used = (
         max(_safe_float(pnl_summary.get("used_margin"), 0.0) or 0.0, 0.0)
-        if open_positions > 0
+        if open_positions is not None and open_positions > 0
         else 0.0
+        if open_positions == 0
+        else None
     )
     okx_error_value = (
         (
@@ -2812,15 +2871,19 @@ def _build_execution_account_status(
         "balance_source": _dashboard_okx_account_label(mode),
         "positions_as_of": position_as_of.isoformat() if position_as_of else None,
         "positions_snapshot_stale": positions_stale,
-        "positions_read_unavailable": _dashboard_okx_positions_temporarily_unavailable(mode),
+        "positions_snapshot_available": pnl_summary.get("positions_snapshot_available"),
+        "positions_read_unavailable": (
+            pnl_summary.get("positions_snapshot_available") is False
+            or _dashboard_okx_positions_temporarily_unavailable(mode)
+        ),
         "max_allocatable_balance": parsed_allocatable,
         "allocation_exceeds_balance": False,
         "account_pnl_source": "okx_authoritative" if okx_balance_available else "okx_unavailable",
         "local_trade_total_pnl": _safe_float(
             pnl_summary.get("cumulative_total_pnl"),
-            _safe_float(pnl_summary.get("total_pnl"), 0.0),
+            _safe_float(pnl_summary.get("total_pnl"), None),
         ),
-        "local_trade_today_pnl": _safe_float(pnl_summary.get("today_closed_realized_pnl"), 0.0),
+        "local_trade_today_pnl": _safe_float(pnl_summary.get("today_closed_realized_pnl"), None),
         **_execution_trade_pnl_account_fields(pnl_summary),
         "positions": [],
         "open_positions": open_positions,
@@ -2878,7 +2941,7 @@ def _build_execution_account_status(
 
     if mode == "paper":
         summary = paper_summary or {}
-        unrealized = _safe_float(pnl_summary.get("unrealized_pnl"), 0.0) or 0.0
+        unrealized = _safe_float(pnl_summary.get("unrealized_pnl"), None)
         used_margin = position_margin_used
         wallet = (
             okx_cash if okx_cash is not None else (okx_total if okx_total is not None else None)
@@ -2912,7 +2975,7 @@ def _build_execution_account_status(
     if okx_balance_available:
         used_margin = position_margin_used
         total = okx_total
-        unrealized = _safe_float(pnl_summary.get("unrealized_pnl"), 0.0)
+        unrealized = _safe_float(pnl_summary.get("unrealized_pnl"), None)
         payload.update(
             {
                 "available_balance": available,
@@ -14955,7 +15018,12 @@ async def _build_daily_pnl_records(mode: str | None = None, days: int = 30):
     open_unrealized = 0.0
 
     _, position_metrics = await _execution_open_position_metrics(selected_mode)
-    open_unrealized = float(position_metrics["unrealized_pnl"])
+    positions_snapshot_available = position_metrics.get("positions_snapshot_available") is True
+    open_unrealized = (
+        _safe_float(position_metrics.get("unrealized_pnl"), None)
+        if positions_snapshot_available
+        else None
+    )
     async with get_session_ctx() as session:
         repo = TradeRepository(session)
         (
@@ -15274,14 +15342,21 @@ async def _build_daily_pnl_records(mode: str | None = None, days: int = 30):
                 row["okx_equity_change"] = row["okx_equity_pnl"]
                 row["okx_cumulative_equity_pnl"] = round(latest_equity - first_okx_equity, 8)
                 row["okx_cumulative_equity_change"] = row["okx_cumulative_equity_pnl"]
-            row["unrealized_pnl"] = round(open_unrealized, 8)
+            row["unrealized_pnl"] = (
+                round(open_unrealized, 8) if open_unrealized is not None else None
+            )
+        row["positions_snapshot_available"] = positions_snapshot_available
 
         current_unsettled_pnl = row["unrealized_pnl"] if is_today else None
-        row["total_pnl"], row["cumulative_total_pnl"] = _daily_pnl_component_totals(
-            daily_settled_pnl=row["realized_pnl"],
-            cumulative_settled_pnl=cumulative,
-            current_unsettled_pnl=current_unsettled_pnl,
-        )
+        if positions_snapshot_available or not is_today:
+            row["total_pnl"], row["cumulative_total_pnl"] = _daily_pnl_component_totals(
+                daily_settled_pnl=row["realized_pnl"],
+                cumulative_settled_pnl=cumulative,
+                current_unsettled_pnl=current_unsettled_pnl,
+            )
+        else:
+            row["total_pnl"] = None
+            row["cumulative_total_pnl"] = None
         # Stable API names for the five values shown in the dashboard.  Keep
         # the OKX equity fields above as diagnostics, but keep the displayed
         # totals arithmetically consistent with the three visible components.

@@ -87,6 +87,8 @@ const state = {
     lastStatsSource: '',
     lastStatsAt: 0,
     lastModeCountsAt: 0,
+    dashboardRefreshErrors: {},
+    dashboardRefreshRetryAttempt: 0,
 };
 const DEFAULT_MARKET_EXPERT_COUNT = 4;
 const PAGE_SIZE = 20;
@@ -103,6 +105,10 @@ let serverMonitorRefreshInFlight = null;
 let systemSelfCheckWarmupTimer = null;
 let systemAuditRefreshInFlight = null;
 let systemAuditRefreshPollTimer = null;
+let dashboardSummaryRetryTimer = null;
+const dashboardSectionRetryTimers = new Map();
+const dashboardSectionRetryCallbacks = new Map();
+const dashboardSectionRetryAttempts = new Map();
 const THEME_STORAGE_KEY = 'dashboardTheme';
 const pageReadRetryTimers = new Map();
 const pageRefreshRequests = new Map();
@@ -374,7 +380,9 @@ async function fetchJSON(url) {
     const request = (async () => {
         try {
             const res = await fetch(url, { cache: 'no-store', ...(controller ? { signal: controller.signal } : {}) });
-            const data = await res.json().catch(() => ({}));
+            const data = res.status === 401
+                ? await res.json().catch(() => ({}))
+                : await res.json();
             if (res.status === 401) {
                 const message = apiErrorText(data, '登录已过期，请重新登录。');
                 redirectToLogin(message);
@@ -517,10 +525,75 @@ async function logoutDashboard() {
     }
 }
 
+function dashboardRefreshErrorLabel(key) {
+    return ({
+        summary: '运行状态与账户摘要',
+        pnl: '盈亏曲线',
+        decisions: '最近决策',
+        executions: '最近执行记录',
+    }[key] || key);
+}
+
+function renderDashboardRefreshStatus() {
+    const banner = document.getElementById('dashboard-refresh-status');
+    if (!banner) return;
+    const errors = Object.entries(state.dashboardRefreshErrors || {});
+    if (!errors.length) {
+        banner.hidden = true;
+        banner.classList.remove('is-error');
+        banner.textContent = '';
+        return;
+    }
+    banner.hidden = false;
+    banner.classList.add('is-error');
+    const labels = errors.map(([key, message]) => {
+        const detail = String(message || '').replace(/\s+/g, ' ').trim().slice(0, 100);
+        return detail ? `${dashboardRefreshErrorLabel(key)}：${detail}` : dashboardRefreshErrorLabel(key);
+    });
+    banner.textContent = `部分数据暂时无法刷新（${labels.join('；')}）。系统会自动重试；已有内容会保留。`;
+}
+
+function setDashboardRefreshError(key, error) {
+    state.dashboardRefreshErrors = {
+        ...(state.dashboardRefreshErrors || {}),
+        [key]: String(error?.message || error || '请求失败').slice(0, 180),
+    };
+    renderDashboardRefreshStatus();
+}
+
+function clearDashboardRefreshError(key) {
+    if (!state.dashboardRefreshErrors?.[key]) return;
+    const next = { ...state.dashboardRefreshErrors };
+    delete next[key];
+    state.dashboardRefreshErrors = next;
+    renderDashboardRefreshStatus();
+}
+
+function scheduleDashboardSummaryRetry() {
+    if (dashboardSummaryRetryTimer !== null) return;
+    const attempt = Math.min(Number(state.dashboardRefreshRetryAttempt || 0), 5);
+    const delayMs = Math.min(3000 * (2 ** attempt), 60000);
+    state.dashboardRefreshRetryAttempt = attempt + 1;
+    dashboardSummaryRetryTimer = window.setTimeout(() => {
+        dashboardSummaryRetryTimer = null;
+        if (!document.hidden && isPageActive('dashboard')) void fetchDashboardSummary();
+    }, delayMs);
+}
+
+function resetDashboardSummaryRetry() {
+    state.dashboardRefreshRetryAttempt = 0;
+    if (dashboardSummaryRetryTimer !== null) {
+        window.clearTimeout(dashboardSummaryRetryTimer);
+        dashboardSummaryRetryTimer = null;
+    }
+}
+
 async function fetchDashboardSummary() {
     try {
         const data = await fetchJSON('/api/dashboard/summary');
-        if (!data) return null;
+        if (!data || typeof data !== 'object') throw new Error('服务未返回有效的主面板摘要');
+        const refreshState = updateDashboardRefreshStatusFromPayload(data);
+        if (refreshState.warming) return data;
 
         const executionAccount = preserveLastGoodAccountBalance(
             data.execution_account || {},
@@ -541,10 +614,16 @@ async function fetchDashboardSummary() {
         updateStats(normalizedData, 'summary');
         updateDashboardDecisionCounts(normalizedData);
         updateSymbolCount();
+        if (!refreshState.stale) {
+            clearDashboardRefreshError('summary');
+            resetDashboardSummaryRetry();
+        }
         fetchModeCounts();
         return normalizedData;
     } catch (error) {
         console.warn('Dashboard summary refresh failed; the next poll will retry automatically.', error);
+        setDashboardRefreshError('summary', error);
+        scheduleDashboardSummaryRetry();
         return null;
     }
 }
@@ -621,15 +700,56 @@ function downgradeTemporaryBalanceError(account) {
 
 function recoverDashboardSummaryPolling() {
     if (document.hidden || !isPageActive('dashboard')) return;
+    resetDashboardSummaryRetry();
     cancelInflightJSONRequest('/api/dashboard/summary');
     void fetchDashboardSummary();
+    for (const [key, retry] of dashboardSectionRetryCallbacks.entries()) {
+        const timer = dashboardSectionRetryTimers.get(key);
+        if (timer !== undefined) window.clearTimeout(timer);
+        dashboardSectionRetryTimers.delete(key);
+        if (typeof retry === 'function') void retry();
+    }
+}
+
+function scheduleDashboardSectionRetry(key, callback) {
+    dashboardSectionRetryCallbacks.set(key, callback);
+    if (dashboardSectionRetryTimers.has(key)) return;
+    const attempt = Math.min(Number(dashboardSectionRetryAttempts.get(key) || 0), 5);
+    const delayMs = Math.min(3000 * (2 ** attempt), 60000);
+    dashboardSectionRetryAttempts.set(key, attempt + 1);
+    const timer = window.setTimeout(() => {
+        dashboardSectionRetryTimers.delete(key);
+        if (document.hidden || !isPageActive('dashboard')) return;
+        const retry = dashboardSectionRetryCallbacks.get(key);
+        if (typeof retry === 'function') void retry();
+    }, delayMs);
+    dashboardSectionRetryTimers.set(key, timer);
+}
+
+function clearDashboardSectionRetry(key) {
+    const timer = dashboardSectionRetryTimers.get(key);
+    if (timer !== undefined) window.clearTimeout(timer);
+    dashboardSectionRetryTimers.delete(key);
+    dashboardSectionRetryCallbacks.delete(key);
+    dashboardSectionRetryAttempts.delete(key);
 }
 
 async function fetchPnlHistory() {
     const mode = state.mode || 'paper';
-    const data = await fetchJSON(`/api/dashboard/pnl-history?mode=${mode}`);
-    if (!data || !data.history || !window._charts) return;
-    window._charts.updatePnLChart(data.history);
+    try {
+        const data = await fetchJSON(`/api/dashboard/pnl-history?mode=${mode}`);
+        if (!data || !data.history || typeof data.history !== 'object' || Array.isArray(data.history)) {
+            throw new Error('服务未返回有效的盈亏曲线数据');
+        }
+        if (window._charts) window._charts.updatePnLChart(data.history);
+        clearDashboardRefreshError('pnl');
+        clearDashboardSectionRetry('pnl');
+        return data;
+    } catch (error) {
+        setDashboardRefreshError('pnl', error);
+        scheduleDashboardSectionRetry('pnl', fetchPnlHistory);
+        return null;
+    }
 }
 
 async function fetchDailyPnlRecords({ silent = false } = {}) {
@@ -689,17 +809,18 @@ function updateDecisionBadge(total) {
 }
 
 function updateOpenPositionStat(total) {
-    const count = Number(total) || 0;
-    state.openPositionsTotal = count;
+    const rawCount = valueNumber(total);
+    state.openPositionsTotal = rawCount === null ? null : Math.max(rawCount, 0);
     const el = document.getElementById('stat-trades');
-    if (el) el.textContent = count;
+    if (el) el.textContent = state.openPositionsTotal === null ? '—' : state.openPositionsTotal;
     updateDecisionPositionStatus();
 }
 
 function updateDecisionPositionStatus() {
     const dtEl = document.getElementById('status-decision-trade');
     if (dtEl) {
-        dtEl.textContent = state.modeDecisionsTotal + ' / ' + state.openPositionsTotal;
+        dtEl.textContent = state.modeDecisionsTotal + ' / '
+            + (state.openPositionsTotal === null ? '—' : state.openPositionsTotal);
     }
 }
 
@@ -718,16 +839,34 @@ function updateDashboardDecisionCounts(data) {
 
 async function fetchRecentDecisions() {
     const isPaper = state.mode === 'paper';
-    const data = await fetchJSON(`/api/decisions?limit=5&is_paper=${isPaper}`);
-    if (!data || !data.decisions) return;
-    updateDecisionBadge(data.total ?? data.count);
-    renderRecentDecisions(data.decisions);
+    try {
+        const data = await fetchJSON(`/api/decisions?limit=5&is_paper=${isPaper}`);
+        if (!data || !Array.isArray(data.decisions)) throw new Error('服务未返回有效的最近决策数据');
+        updateDecisionBadge(data.total ?? data.count);
+        renderRecentDecisions(data.decisions);
+        clearDashboardRefreshError('decisions');
+        clearDashboardSectionRetry('decisions');
+        return data;
+    } catch (error) {
+        setDashboardRefreshError('decisions', error);
+        scheduleDashboardSectionRetry('decisions', fetchRecentDecisions);
+        return null;
+    }
 }
 
 async function fetchRecentExecutions() {
-    const data = await fetchJSON(`/api/trades?limit=5&mode=${state.mode}`);
-    if (!data || !data.trades) return;
-    renderRecentExecutions(data.trades, data.total ?? data.count);
+    try {
+        const data = await fetchJSON(`/api/trades?limit=5&mode=${state.mode}`);
+        if (!data || !Array.isArray(data.trades)) throw new Error('服务未返回有效的最近执行记录');
+        renderRecentExecutions(data.trades, data.total ?? data.count);
+        clearDashboardRefreshError('executions');
+        clearDashboardSectionRetry('executions');
+        return data;
+    } catch (error) {
+        setDashboardRefreshError('executions', error);
+        scheduleDashboardSectionRetry('executions', fetchRecentExecutions);
+        return null;
+    }
 }
 
 async function fetchModeCounts() {
@@ -1018,9 +1157,16 @@ function updateExecutionAccountPanel(account) {
     }
 
     const modeLabel = account.mode === 'live' ? '实盘' : '模拟盘';
-    const openPositionCount = Math.max(valueNumber(account.open_positions) || 0, 0);
-    const unrealizedPnl = account.positions_read_unavailable && openPositionCount === 0
-        ? null : valueNumber(account.unrealized_pnl);
+    const positionsReadUnavailable = account.positions_read_unavailable === true;
+    const rawOpenPositionCount = valueNumber(account.open_positions);
+    const openPositionCount = positionsReadUnavailable
+        ? null
+        : rawOpenPositionCount === null
+            ? 0
+            : Math.max(rawOpenPositionCount, 0);
+    const unrealizedPnl = positionsReadUnavailable
+        ? null
+        : valueNumber(account.unrealized_pnl);
     const phase3TotalPnl = valueNumber(account.phase3_equity_pnl);
     const phase3ObservedStart = account.phase3_equity_observed_start_date || '';
     const phase3EquityLabel = account.phase3_equity_series_complete
@@ -1036,17 +1182,19 @@ function updateExecutionAccountPanel(account) {
         : '累计交易总盈亏';
     const remainingAllocation = valueNumber(account.available_balance ?? account.okx_available_balance ?? account.remaining_allocation);
     const accountEquity = valueNumber(account.account_equity ?? account.okx_equity_balance ?? account.equity ?? account.wallet_balance);
-    const positionMarginUsed = openPositionCount > 0
-        ? valueNumber(
-            account.position_margin_used ?? account.paper_execution_used_margin ?? account.used_margin
-        )
-        : (account.positions_read_unavailable ? null : 0);
+    const positionMarginUsed = openPositionCount === null
+        ? null
+        : openPositionCount > 0
+            ? valueNumber(
+                account.position_margin_used ?? account.paper_execution_used_margin ?? account.used_margin
+            )
+            : 0;
     const balanceSource = account.balance_source || (account.balance_snapshot_stale ? 'OKX 缓存快照' : 'OKX 权威账户');
     const balanceCacheAge = valueNumber(account.balance_snapshot_age_seconds);
     const balanceCacheText = account.balance_snapshot_stale
         ? ` · 缓存${balanceCacheAge === null ? '' : ` ${monitorNumber(balanceCacheAge, 1)} 秒`}`
         : '';
-    const positionStatus = account.positions_read_unavailable && openPositionCount === 0
+    const positionStatus = account.positions_read_unavailable
         ? 'OKX 持仓读取暂不可用'
         : (account.positions_snapshot_stale && account.positions_as_of
             ? `持仓快照 ${shortBeijingTime(account.positions_as_of)}` : '');
@@ -1090,12 +1238,17 @@ function updateAccounts(accounts, executionAccount = null) {
     state.accounts = accounts || [];
     const container = document.getElementById('account-list');
     const account = executionAccount || state.executionAccount || state.accounts[0];
-    const totalPositions = Number(account?.open_positions ?? 0) || state.accounts.reduce((sum, a) => sum + (a.open_positions || 0), 0);
+    const authoritativePositionCount = valueNumber(account?.open_positions);
+    const totalPositions = authoritativePositionCount !== null
+        ? Math.max(authoritativePositionCount, 0)
+        : account?.positions_read_unavailable
+            ? null
+            : state.accounts.reduce((sum, a) => sum + (valueNumber(a.open_positions) || 0), 0);
     updateOpenPositionStat(totalPositions);
     const posBadge = document.getElementById('position-badge');
     if (posBadge) {
-        posBadge.textContent = totalPositions;
-        posBadge.style.display = totalPositions > 0 ? '' : 'none';
+        posBadge.textContent = totalPositions === null ? '—' : totalPositions;
+        posBadge.style.display = totalPositions === null || totalPositions > 0 ? '' : 'none';
     }
     if (!container) return;
 
@@ -2002,6 +2155,45 @@ function initPageRefreshButtons() {
     });
 }
 
+function updateDashboardRefreshStatusFromPayload(data) {
+    const cache = data?.cache || {};
+    const warming = data?.status === 'warming';
+    const stale = cache.stale === true;
+    if (warming || stale) {
+        setDashboardRefreshError(
+            'summary',
+            new Error(warming ? '服务正在生成摘要快照' : '当前显示最近一次成功快照'),
+        );
+        scheduleDashboardSummaryRetry();
+        return { warming, stale };
+    }
+    clearDashboardRefreshError('summary');
+    resetDashboardSummaryRetry();
+    return { warming: false, stale: false };
+}
+
+function dashboardPageRefreshFailures(page, results) {
+    if (page !== 'dashboard') return [];
+    const sections = [
+        ['summary', '运行状态与账户摘要'],
+        ['pnl', '盈亏曲线'],
+        ['decisions', '最近决策'],
+        ['executions', '最近执行记录'],
+    ];
+    const failures = sections.flatMap(([key, label]) => {
+        const detail = state.dashboardRefreshErrors?.[key];
+        return detail ? [`${label}：${detail}`] : [];
+    });
+    if (!Array.isArray(results)) return failures;
+    results.forEach((result, index) => {
+        if (result?.status !== 'rejected') return;
+        const key = sections[index]?.[0];
+        if (key && state.dashboardRefreshErrors?.[key]) return;
+        failures.push(`${sections[index]?.[1] || '数据区块'}：${result.reason?.message || '请求失败'}`);
+    });
+    return failures;
+}
+
 function refreshPage(page = state.activePage) {
     if (pageRefreshRequests.has(page)) return pageRefreshRequests.get(page);
     const buttons = Array.from(document.querySelectorAll('[data-page-refresh]'))
@@ -2013,9 +2205,15 @@ function refreshPage(page = state.activePage) {
         button.setAttribute('aria-busy', 'true');
     });
     const request = Promise.resolve().then(() => loadPageData(page, { refresh: true })).then(results => {
+        const failures = dashboardPageRefreshFailures(page, results);
+        if (failures.length) throw new Error(failures.join('；'));
         const failed = Array.isArray(results) ? results.find(result => result.status === 'rejected') : null;
         if (failed) throw failed.reason;
     }).catch(error => {
+        if (page === 'dashboard') {
+            renderDashboardRefreshStatus();
+            return;
+        }
         if (!section) return;
         const message = document.createElement('div');
         message.className = 'page-refresh-error';
@@ -2461,12 +2659,12 @@ function paperTradeDiagnosticHtml(attribution) {
         </div>`;
 }
 
-function showDecisionReason(decisionId) { 
-    const decision = state.allDecisions.find(d => Number(d.id) === Number(decisionId)); 
-    if (!decision) return; 
-    setDecisionModalWide(false); 
- 
-    const title = `${decision.symbol || '-'} / ${analysisActionLabel(decision.action, decision)}`; 
+function showDecisionReason(decisionId) {
+    const decision = state.allDecisions.find(d => Number(d.id) === Number(decisionId));
+    if (!decision) return;
+    setDecisionModalWide(false);
+
+    const title = `${decision.symbol || '-'} / ${analysisActionLabel(decision.action, decision)}`;
     const primaryReason = decision.was_executed
         ? '该决策已执行，不属于未执行记录。'
         : (decision.execution_reason || (decision.action === 'hold' ? 'AI 选择观望，未提交订单。' : '暂无未执行原因。'));
@@ -2499,10 +2697,10 @@ function showDecisionReason(decisionId) {
     document.getElementById('decision-reason-modal-overlay').style.display = 'flex';
 }
 
-function closeDecisionReasonModal() { 
-    document.getElementById('decision-reason-modal-overlay').style.display = 'none'; 
-    setDecisionModalWide(false); 
-} 
+function closeDecisionReasonModal() {
+    document.getElementById('decision-reason-modal-overlay').style.display = 'none';
+    setDecisionModalWide(false);
+}
 
 function setDecisionModalWide(enabled) {
     const modal = document.querySelector('#decision-reason-modal-overlay .modal');
@@ -2633,58 +2831,58 @@ function setAnalysisView(view) {
     fetchAnalysisRecords();
 }
 
-function analysisExpertDisplayName(name, experts = []) { 
-    const direct = experts.find(e => e.expert_name === name); 
-    if (direct) return direct.expert_label || direct.expert_name || name; 
-    const alias = { 
-        trend: 'trend_expert', 
-        technical_trend: 'trend_expert', 
+function analysisExpertDisplayName(name, experts = []) {
+    const direct = experts.find(e => e.expert_name === name);
+    if (direct) return direct.expert_label || direct.expert_name || name;
+    const alias = {
+        trend: 'trend_expert',
+        technical_trend: 'trend_expert',
         trend_direction: 'trend_expert',
-        momentum: 'momentum_expert', 
-        short_term_momentum: 'momentum_expert', 
+        momentum: 'momentum_expert',
+        short_term_momentum: 'momentum_expert',
         profit_quality: 'momentum_expert',
-        sentiment: 'sentiment_expert', 
-        sentiment_news: 'sentiment_expert', 
+        sentiment: 'sentiment_expert',
+        sentiment_news: 'sentiment_expert',
         short_timeseries: 'sentiment_expert',
-        position: 'position_expert', 
-        position_manager: 'position_expert', 
+        position: 'position_expert',
+        position_manager: 'position_expert',
         position_exit: 'position_expert',
-        risk: 'risk_expert', 
-        risk_guardian: 'risk_expert', 
+        risk: 'risk_expert',
+        risk_guardian: 'risk_expert',
         risk_anomaly: 'risk_expert',
         final_decision: 'decision_maker',
         decision: 'decision_maker',
-    }; 
-    const normalized = alias[name] || name; 
+    };
+    const normalized = alias[name] || name;
     const configured = (experts || []).find(e => e.expert_name === normalized);
     return configured ? (configured.expert_label || normalized) : (name || '-');
-} 
+}
 
-function analysisConsistencyLabel(value) { 
-    const map = { aligned: '一致', divergent: '有分歧', neutral: '中性' }; 
-    return map[value] || value || '-'; 
-} 
+function analysisConsistencyLabel(value) {
+    const map = { aligned: '一致', divergent: '有分歧', neutral: '中性' };
+    return map[value] || value || '-';
+}
 
 function analysisValidationLabel(v) {
     if (v && v.validation_status === 'target_missing') return '无法验证';
     return analysisConsistencyLabel(v?.consistency);
 }
 
-function analysisConsultationLabel(status, hasMajorConflict = false) { 
-    if (status === 'completed') return '已会诊'; 
-    if (status === 'skipped') return '已跳过'; 
-    if (status === 'failed') return '会诊失败'; 
-    return hasMajorConflict ? '应会诊但未完成' : '无需会诊'; 
-} 
+function analysisConsultationLabel(status, hasMajorConflict = false) {
+    if (status === 'completed') return '已会诊';
+    if (status === 'skipped') return '已跳过';
+    if (status === 'failed') return '会诊失败';
+    return hasMajorConflict ? '应会诊但未完成' : '无需会诊';
+}
 
-function analysisLocalizeText(text) { 
-    let value = String(text || ''); 
-    const replacements = [ 
-        [/\btrend_expert\b/g, '行情方向专家'], 
-        [/\bmomentum_expert\b/g, '盈利质量专家'], 
-        [/\bsentiment_expert\b/g, '短线时序专家'], 
-        [/\bposition_expert\b/g, '持仓退出专家'], 
-        [/\brisk_expert\b/g, '异常风控专家'], 
+function analysisLocalizeText(text) {
+    let value = String(text || '');
+    const replacements = [
+        [/\btrend_expert\b/g, '行情方向专家'],
+        [/\bmomentum_expert\b/g, '盈利质量专家'],
+        [/\bsentiment_expert\b/g, '短线时序专家'],
+        [/\bposition_expert\b/g, '持仓退出专家'],
+        [/\brisk_expert\b/g, '异常风控专家'],
         [/\bdecision_maker\b/g, '最终交易员'],
         [/\bunknown\b/g, '未知'],
         [/\bmixed\b/g, '震荡分化'],
@@ -2707,11 +2905,11 @@ function analysisLocalizeText(text) {
         [/\bdrawdown_clamp\b/g, '回撤收紧'],
         [/\bportfolio_roster_build\b/g, '组合队列构建'],
         [/\baligned\b/g, '一致'],
-        [/\bdivergent\b/g, '有分歧'], 
-        [/\bneutral\b/g, '中性'], 
-        [/\bcompleted\b/g, '已会诊'], 
-        [/\bskipped\b/g, '已跳过'], 
-        [/\bfailed\b/g, '会诊失败'], 
+        [/\bdivergent\b/g, '有分歧'],
+        [/\bneutral\b/g, '中性'],
+        [/\bcompleted\b/g, '已会诊'],
+        [/\bskipped\b/g, '已跳过'],
+        [/\bfailed\b/g, '会诊失败'],
         [/\bexploration\b/g, '探索小仓'],
         [/\bsmall\b/g, '小仓'],
         [/\bmedium\b/g, '中等仓位'],
@@ -2720,24 +2918,24 @@ function analysisLocalizeText(text) {
         [/ML\/time-series services are unavailable/gi, 'ML/时序服务不可用'],
         [/missing model data is treated as degraded evidence/gi, '缺失模型数据按降级证据处理'],
         [/hard execution veto/gi, '硬执行否决'],
-        [/\bclose_long\b/g, '平多'], 
-        [/\bclose_short\b/g, '平空'], 
-        [/\bopen_long\b/g, '做多'], 
-        [/\bopen_short\b/g, '做空'], 
-        [/\blong\b/g, '做多'], 
-        [/\bshort\b/g, '做空'], 
-        [/\bhold\b/g, '观望'], 
-    ]; 
-    replacements.forEach(([pattern, label]) => { 
-        value = value.replace(pattern, label); 
-    }); 
-    return value; 
-} 
+        [/\bclose_long\b/g, '平多'],
+        [/\bclose_short\b/g, '平空'],
+        [/\bopen_long\b/g, '做多'],
+        [/\bopen_short\b/g, '做空'],
+        [/\blong\b/g, '做多'],
+        [/\bshort\b/g, '做空'],
+        [/\bhold\b/g, '观望'],
+    ];
+    replacements.forEach(([pattern, label]) => {
+        value = value.replace(pattern, label);
+    });
+    return value;
+}
 
-function analysisText(text, fallback = '-') {  
-    const value = text === null || text === undefined || text === '' ? fallback : text;  
-    return escapeMultiline(analysisLocalizeText(value));  
-}  
+function analysisText(text, fallback = '-') {
+    const value = text === null || text === undefined || text === '' ? fallback : text;
+    return escapeMultiline(analysisLocalizeText(value));
+}
 
 function analysisConsultationAttemptLabel(status) {
     const map = {
@@ -3258,10 +3456,10 @@ function skillDataValueLabel(key, value) {
         return pctLabel(value, 1);
     }
     if (key === 'expected_net_pnl') {
-        return `${signedMoney(value)} USDT`; 
+        return `${signedMoney(value)} USDT`;
     }
     if (key === 'duration_sec') return analysisDurationLabel(value);
-    if (key === 'latency_ms') return `${monitorNumber(value, 0)} ms`; 
+    if (key === 'latency_ms') return `${monitorNumber(value, 0)} ms`;
     if (['side', 'best_side', 'action'].includes(key)) return analysisDecisionLabel(value) || String(value);
     if (typeof value === 'number') return Number.isFinite(value) ? String(Number(value.toFixed ? value.toFixed(6) : value)) : '';
     if (Array.isArray(value)) return value.slice(0, 4).map(item => typeof item === 'object' ? skillDataValueLabel(key, item) : String(item)).filter(Boolean).join('、');
@@ -3281,13 +3479,13 @@ function skillDataValueLabel(key, value) {
 }
 
 function renderSkillDataSummary(data) {
-    if (!data || typeof data !== 'object') return ''; 
+    if (!data || typeof data !== 'object') return '';
     const rows = Object.entries(data)
         .filter(([key]) => !SENSITIVE_DATA_KEY_RE.test(String(key || '')))
         .map(([key, value]) => {
             const label = SKILL_DATA_LABELS[key] || key;
             const text = skillDataValueLabel(key, value);
-            if (!text) return ''; 
+            if (!text) return '';
             return `
                 <div class="analysis-skill-data-row">
                     <span class="analysis-skill-data-key">${escHtml(label)}</span>
@@ -3297,7 +3495,7 @@ function renderSkillDataSummary(data) {
         })
         .filter(Boolean)
         .slice(0, 8);
-    if (!rows.length) return ''; 
+    if (!rows.length) return '';
     return `<div class="analysis-skill-data-grid" aria-label="SkillData">${rows.join('')}</div>`;
 }
 
@@ -3768,7 +3966,7 @@ function renderAnalysisLocalAiTools(tools, analysisType = 'market') {
 
 function renderAnalysisNewsContext(news) {
     if (!news) {
-        return '<div class="analysis-empty">本轮没有新闻上下文。</div>'; 
+        return '<div class="analysis-empty">本轮没有新闻上下文。</div>';
     }
     const items = Array.isArray(news.items) ? news.items : [];
     const derivedDirectCount = items.filter(item => item && item.direct_match === true).length;
@@ -3958,8 +4156,8 @@ function analysisMissingExpertReason(missing, record) {
 
     return `${label} 本轮没有可用结果，且记录中的调用证据不足，无法判断是未发起、调用失败还是旧记录缺字段。`;
 }
- 
-function renderAnalysisPage() {  
+
+function renderAnalysisPage() {
     const tbody = document.getElementById('analysis-tbody');
     if (!tbody) return;
     const records = getVisibleAnalysisRecords();
@@ -3980,12 +4178,12 @@ function renderAnalysisPage() {
         const score = analysisWeightedScoreDisplay(r);
         const cross = r.cross_summary || {};
         const preExpertSkip = analysisPreExpertSkip(r);
-        const expertCount = Number(r.expert_count || (r.experts || []).length || 0); 
+        const expertCount = Number(r.expert_count || (r.experts || []).length || 0);
         const expectedCount = Number(r.expected_expert_count ?? 0);
         const attemptedCount = preExpertSkip.skipped ? 0 : Number(r.attempted_expert_count ?? 0);
         const attemptEvidenceMissing = r.attempt_evidence_status === 'missing';
-        const missingCount = preExpertSkip.skipped ? 0 : Math.max(expectedCount - expertCount, 0);  
-        const hasMajorConflict = Number(cross.major_conflicts || 0) > 0;  
+        const missingCount = preExpertSkip.skipped ? 0 : Math.max(expectedCount - expertCount, 0);
+        const hasMajorConflict = Number(cross.major_conflicts || 0) > 0;
         const completedCross = Number(cross.completed ?? cross.total ?? 0);
         const expectedCross = Number(cross.expected ?? r.cross_requested ?? cross.total ?? 0);
         const expertRequestedCross = Number(cross.expert_requested || 0);
@@ -4001,15 +4199,15 @@ function renderAnalysisPage() {
             : attemptEvidenceMissing
                 ? `调用证据缺失，返回 ${expertCount}/${expectedCount}`
                 : `发起 ${attemptedCount}/${expectedCount}，返回 ${expertCount}`;
-        return ` 
-        <tr> 
-            <td style="font-size:10px;color:var(--text-muted);white-space:nowrap;">${toBeijingTime(r.created_at)}</td> 
-            <td>${escHtml(r.symbol || '-')}</td> 
-            <td> 
-                <strong>${escHtml(expertSummary)}</strong> 
-                <div style="font-size:10px;color:${expertStatusColor};">${escHtml(expertStatusLine)}</div> 
-            </td> 
-            <td style="font-size:11px;color:${hasMajorConflict ? 'var(--red)' : 'var(--text-muted)'};">${crossText}</td> 
+        return `
+        <tr>
+            <td style="font-size:10px;color:var(--text-muted);white-space:nowrap;">${toBeijingTime(r.created_at)}</td>
+            <td>${escHtml(r.symbol || '-')}</td>
+            <td>
+                <strong>${escHtml(expertSummary)}</strong>
+                <div style="font-size:10px;color:${expertStatusColor};">${escHtml(expertStatusLine)}</div>
+            </td>
+            <td style="font-size:11px;color:${hasMajorConflict ? 'var(--red)' : 'var(--text-muted)'};">${crossText}</td>
             <td style="font-size:11px;color:var(--text-muted);">${analysisConsultationLabel(r.consultation_status, hasMajorConflict)}</td>
             <td><span class="badge badge-${analysisDisplayAction(r.final_action, r)}">${analysisActionLabel(r.final_action, r)}</span></td>
             <td style="color:${conf >= 0.65 ? 'var(--green)' : 'var(--text-muted)'};font-weight:600;">${preExpertSkip.skipped ? '-' : `${(conf * 100).toFixed(0)}%`}</td>
@@ -4179,7 +4377,7 @@ function renderAnalysisReasonModal(record) {
     const experts = Array.isArray(record.experts) ? record.experts : [];
     const crossSummary = record.cross_summary || {};
     const preExpertSkip = analysisPreExpertSkip(record);
-    const expertCount = Number(record.expert_count || experts.length || 0);  
+    const expertCount = Number(record.expert_count || experts.length || 0);
     const expectedCount = Number(record.expected_expert_count ?? 0);
     const attemptedCount = preExpertSkip.skipped ? 0 : Number(record.attempted_expert_count ?? 0);
     const attemptEvidenceMissing = record.attempt_evidence_status === 'missing';
@@ -4223,7 +4421,7 @@ function renderAnalysisReasonModal(record) {
     const fundingAnalysisHtml = isPositionFundingAnalysis
         ? renderPositionFundingAnalysis(record.dynamic_exit_policy)
         : renderMarketFundingAnalysis(record.direction_competition);
- 
+
     const expertsHtml = preExpertSkip.skipped ? `
         <div class="analysis-card">
             <div class="analysis-card-head">
@@ -4234,21 +4432,21 @@ function renderAnalysisReasonModal(record) {
                 ${analysisText(preExpertSkip.reason || record.flow_summary || '预检阶段已确定本轮暂不需要进入大模型专家。')}
             </div>
         </div>
-    ` : experts.map(e => { 
-        const targetName = e.cross_check_for 
-            ? analysisExpertDisplayName(e.cross_check_for.target, experts) 
-            : ''; 
+    ` : experts.map(e => {
+        const targetName = e.cross_check_for
+            ? analysisExpertDisplayName(e.cross_check_for.target, experts)
+            : '';
         const latency = e.latency && e.latency.duration_sec !== undefined
             ? analysisPill(
                 analysisLatencyPillText(e.latency),
                 Number(e.latency.duration_sec || 0) > 25 ? 'warn' : 'muted'
             )
             : '';
-        const cross = e.cross_check_for  
-            ? `<div class="analysis-note"><span>请求 ${escHtml(targetName)} 核实</span>${analysisText(e.cross_check_for.question || '-')}</div>`  
-            : '<div class="analysis-note analysis-note-muted"><span>交叉验证</span>没有提出交叉验证请求</div>';  
-        return `  
-            <div class="analysis-card">  
+        const cross = e.cross_check_for
+            ? `<div class="analysis-note"><span>请求 ${escHtml(targetName)} 核实</span>${analysisText(e.cross_check_for.question || '-')}</div>`
+            : '<div class="analysis-note analysis-note-muted"><span>交叉验证</span>没有提出交叉验证请求</div>';
+        return `
+            <div class="analysis-card">
                 <div class="analysis-card-head">
                     <div class="analysis-card-title">${escHtml(e.expert_label || e.expert_name || '-')}</div>
                     <div class="analysis-card-tags">
@@ -4259,13 +4457,13 @@ function renderAnalysisReasonModal(record) {
                         ${latency}
                     </div>
                 </div>
-                <div class="analysis-card-text">  
-                    ${analysisText(e.reasoning || '暂无分析内容')}  
-                    ${cross}  
-                </div>  
-            </div>`;  
-    }).join('');  
- 
+                <div class="analysis-card-text">
+                    ${analysisText(e.reasoning || '暂无分析内容')}
+                    ${cross}
+                </div>
+            </div>`;
+    }).join('');
+
     const missingHtml = preExpertSkip.skipped ? '' : (record.missing_experts || []).map(e => {
         const reason = analysisMissingExpertReason(e, record);
         const missingStatus = String(e?.status || '');
@@ -4293,26 +4491,26 @@ function renderAnalysisReasonModal(record) {
                                 : '调用失败';
         const pillTone = ['evidence_missing', 'circuit_breaker_deferred', 'analysis_budget_deferred']
             .includes(missingStatus) ? 'muted' : 'bad';
-        return `  
-        <div class="analysis-card analysis-card-warning">  
+        return `
+        <div class="analysis-card analysis-card-warning">
             <div class="analysis-card-head">
                 <div class="analysis-card-title">${escHtml(e.expert_label || e.expert_name || '-')}</div>
                 ${analysisPill(pillText, pillTone)}
             </div>
-            <div class="analysis-card-text">${analysisText(reason)}</div>  
+            <div class="analysis-card-text">${analysisText(reason)}</div>
         </div>`;
-    }).join('');  
- 
-    const pairValidations = (record.cross_validations || []).map(v => {  
-        const names = (v.expert_pair || []).map(name => analysisExpertDisplayName(name, experts)).join(' / ');  
+    }).join('');
+
+    const pairValidations = (record.cross_validations || []).map(v => {
+        const names = (v.expert_pair || []).map(name => analysisExpertDisplayName(name, experts)).join(' / ');
         const validationStatus = analysisValidationLabel(v);
         const statusTone = v.validation_status === 'target_missing' ? 'bad' : analysisTone(v.consistency);
         const validationNote = v.validation_note || v.conflict_note || '已按核实问题完成检查，未发现需要降级的矛盾。';
         const checkedEvidence = Array.isArray(v.checked_evidence) && v.checked_evidence.length
             ? `<div class="analysis-note analysis-note-muted"><span>核验依据</span>${analysisText(v.checked_evidence.join('；'))}</div>`
             : '';
-        return `   
-            <div class="analysis-card">   
+        return `
+            <div class="analysis-card">
                 <div class="analysis-card-head">
                     <div class="analysis-card-title">${escHtml(names || '-')}</div>
                     <div class="analysis-card-tags">
@@ -4320,19 +4518,19 @@ function renderAnalysisReasonModal(record) {
                         ${analysisPill('仅观察', 'muted')}
                     </div>
                 </div>
-                <div class="analysis-card-text">   
+                <div class="analysis-card-text">
                     <div class="analysis-question">核实问题：${analysisText(v.question || '-')}</div>
                     <div class="analysis-note"><span>核验结论</span>${analysisText(validationNote)}</div>
                     ${checkedEvidence}
                 </div>
-            </div>`;  
-    }).join('');  
- 
+            </div>`;
+    }).join('');
+
     const consultationTitle = record.consultation
         ? (record.consultation.consultation_expert_label || analysisExpertDisplayName(record.consultation.consultation_expert || 'trend_expert', experts))
         : '';
     const consultationAttempts = record.consultation ? renderConsultationAttempts(record.consultation) : '';
-    const consultation = record.consultation ? `  
+    const consultation = record.consultation ? `
         <div class="analysis-card">
             <div class="analysis-card-head">
                 <div class="analysis-card-title">${escHtml(consultationTitle)}</div>
@@ -4345,8 +4543,8 @@ function renderAnalysisReasonModal(record) {
                 ${analysisText(record.consultation.conflict_note || record.consultation.reason || '行情方向专家完成深度会诊。')}
                 ${consultationAttempts}
             </div>
-        </div>  
-    ` : '<div class="analysis-empty">没有重大矛盾，不需要深度会诊</div>';  
+        </div>
+    ` : '<div class="analysis-empty">没有重大矛盾，不需要深度会诊</div>';
     const conflictResolution = record.conflict_resolution || {};
     const resolutionItems = Array.isArray(conflictResolution.items) ? conflictResolution.items : [];
     const resolutionHtml = `
@@ -4554,10 +4752,10 @@ function renderAnalysisReasonModal(record) {
             </div>
         </div>
     ` : '';
- 
-    document.getElementById('decision-reason-title').textContent =  
-        `${record.symbol || '-'} / 专家协作流程`;  
-    document.getElementById('decision-reason-body').innerHTML = ` 
+
+    document.getElementById('decision-reason-title').textContent =
+        `${record.symbol || '-'} / 专家协作流程`;
+    document.getElementById('decision-reason-body').innerHTML = `
         <div class="analysis-flow">
             <div class="analysis-summary">
                 ${analysisMetric('专家返回', preExpertSkip.skipped ? '不适用' : `${expertCount}/${expectedCount}`, preExpertSkip.skipped ? 'muted' : expertCount === expectedCount ? 'good' : 'warn')}
@@ -4607,9 +4805,9 @@ function renderAnalysisReasonModal(record) {
                 </div>
             `)}
         </div>
-    `; 
-    document.getElementById('decision-reason-modal-overlay').style.display = 'flex'; 
-} 
+    `;
+    document.getElementById('decision-reason-modal-overlay').style.display = 'flex';
+}
 
 function changeAnalysisPage(page) {
     state.analysisPage = page;
@@ -7080,9 +7278,15 @@ async function fetchSystemAudit(options = {}) {
             }
             state.systemAuditStatus = data || null;
             renderSystemAudit();
+            if (data?.status === 'deferred') {
+                if (updated) updated.textContent = '巡检刷新暂缓，保留上次结果';
+            }
             const warming = String(data?.status || '').toLowerCase() === 'warming'
                 || data?.cache?.cold_start === true;
-            const refreshing = warming || data?.cache?.refresh_in_background === true;
+            const deferred = String(data?.status || '').toLowerCase() === 'deferred';
+            const refreshing = warming
+                || deferred
+                || data?.cache?.refresh_in_background === true;
             if (forceRefresh && data?.cache?.refresh_requested && updated) {
                 updated.textContent = '已提交刷新，等待新结果...';
             }
@@ -7180,7 +7384,7 @@ function systemAuditValueText(value) {
 
 function systemAuditEvidenceHtml(evidence) {
     const rows = Array.isArray(evidence) ? evidence : [];
-    if (!rows.length) return '<div class="system-audit-muted">暂无关键证据</div>'; 
+    if (!rows.length) return '<div class="system-audit-muted">暂无关键证据</div>';
     return `<div class="system-audit-evidence">${rows.map(item => `
         <span><b>${escHtml(item.label || '证据')}</b><em>${escHtml(systemAuditValueText(item.value))}</em></span>
     `).join('')}</div>`;
@@ -7188,7 +7392,7 @@ function systemAuditEvidenceHtml(evidence) {
 
 function systemAuditActionsHtml(actions) {
     const rows = Array.isArray(actions) ? actions.filter(Boolean) : [];
-    if (!rows.length) return '<div class="system-audit-muted">暂无建议动作</div>'; 
+    if (!rows.length) return '<div class="system-audit-muted">暂无建议动作</div>';
     return `<div class="system-audit-actions">${rows.map(item => `<span>${escHtml(item)}</span>`).join('')}</div>`;
 }
 
@@ -7202,11 +7406,11 @@ function systemAuditDetailValue(value) {
 }
 
 function systemAuditDetailsHtml(details) {
-    if (!details || typeof details !== 'object') return ''; 
+    if (!details || typeof details !== 'object') return '';
     const rows = Object.entries(details)
         .filter(([, value]) => value !== null && value !== undefined && value !== '')
         .slice(0, 10);
-    if (!rows.length) return ''; 
+    if (!rows.length) return '';
     return `<div class="system-audit-details">${rows.map(([key, value]) => `
         <div><span>${escHtml(key)}</span><strong>${escHtml(systemAuditDetailValue(value))}</strong></div>
     `).join('')}</div>`;
@@ -7235,7 +7439,7 @@ function systemAuditSafeValue(value) {
 
 function systemAuditTable(headers, rows) {
     const visibleRows = Array.isArray(rows) ? rows.filter(Boolean) : [];
-    if (!visibleRows.length) return '<div class="system-audit-muted">暂无明细</div>'; 
+    if (!visibleRows.length) return '<div class="system-audit-muted">暂无明细</div>';
     return `
         <div class="system-audit-table-wrap">
             <table class="system-audit-table">
@@ -7248,13 +7452,13 @@ function systemAuditTable(headers, rows) {
 }
 
 function systemAuditSection(title, body) {
-    if (!body) return ''; 
+    if (!body) return '';
     return `<section class="system-audit-detail-section"><h4>${escHtml(title)}</h4>${body}</section>`;
 }
 
 function systemAuditCompactList(title, rows) {
     const items = Array.isArray(rows) ? rows.filter(Boolean) : [];
-    if (!items.length) return ''; 
+    if (!items.length) return '';
     return `
         <div class="system-audit-compact-list">
             <strong>${escHtml(title)}</strong>
@@ -7789,7 +7993,7 @@ function systemAuditOverviewHtml(data) {
 
 function systemAuditCardSummaryHtml(card) {
     const evidence = Array.isArray(card.evidence) ? card.evidence.slice(0, 3) : [];
-    if (!evidence.length) return '<div class="system-audit-card-summary muted">暂无关键证据</div>'; 
+    if (!evidence.length) return '<div class="system-audit-card-summary muted">暂无关键证据</div>';
     return `<div class="system-audit-card-summary">${evidence.map(item => `
         <span><b>${escHtml(item.label || '证据')}</b><em>${escHtml(systemAuditValueText(item.value))}</em></span>
     `).join('')}</div>`;
@@ -7853,7 +8057,7 @@ function renderSystemAuditRootCauses(rootCauses) {
     if (!container) return;
     const rows = Array.isArray(rootCauses) ? rootCauses : [];
     if (!rows.length) {
-        container.innerHTML = '<div class="system-audit-empty">暂无关键根因，继续观察核心指标。</div>'; 
+        container.innerHTML = '<div class="system-audit-empty">暂无关键根因，继续观察核心指标。</div>';
         return;
     }
     container.innerHTML = rows.map(item => {
@@ -7906,7 +8110,7 @@ function renderSystemAuditCards(cards) {
     if (!container) return;
     const rows = Array.isArray(cards) ? cards : [];
     if (!rows.length) {
-        container.innerHTML = '<div class="analysis-empty">还没有巡检卡片。</div>'; 
+        container.innerHTML = '<div class="analysis-empty">还没有巡检卡片。</div>';
         return;
     }
     const sortedRows = [...rows].sort((left, right) => {
@@ -7940,7 +8144,7 @@ function renderSystemAuditNodes(nodes) {
     if (!container) return;
     const rows = Array.isArray(nodes) ? nodes : [];
     if (!rows.length) {
-        container.innerHTML = '<div class="analysis-empty">还没有节点图谱。</div>'; 
+        container.innerHTML = '<div class="analysis-empty">还没有节点图谱。</div>';
         return;
     }
     const sortedRows = [...rows].sort((left, right) => {
@@ -7983,7 +8187,7 @@ function renderSystemAudit() {
     }
     if (!overview) return;
     if (!Object.keys(data).length) {
-        overview.innerHTML = '<div class="analysis-empty">等待系统巡检结果...</div>'; 
+        overview.innerHTML = '<div class="analysis-empty">等待系统巡检结果...</div>';
         renderSystemAuditCards([]);
         renderSystemAuditNodes([]);
         renderSystemAuditRootCauses([]);
@@ -8579,7 +8783,7 @@ function renderServerModelRuntime(data, container) {
                     <strong>${escHtml(state)}</strong>
                 </div>`;
         }).join('')}</div>`
-        : '<div style="color:var(--text-muted);font-size:11px;">没有返回 vLLM 端点明细。</div>'; 
+        : '<div style="color:var(--text-muted);font-size:11px;">没有返回 vLLM 端点明细。</div>';
     const platformRows = platformModels.length
         ? `<div class="server-monitor-process-list">${platformModels.map(item => `
             <div class="server-monitor-process">
@@ -8646,22 +8850,22 @@ function renderServerModelRuntime(data, container) {
 }
 
 // --- Formatters ---
-function actionLabel(a) { 
-    const map = { 
-        long: '做多', 
-        open_long: '做多', 
-        short: '做空', 
-        open_short: '做空', 
-        close_long: '平多', 
-        close_short: '平空', 
-        hold: '观望', 
-        wait: '观望', 
-        none: '观望', 
-        buy: '买入', 
-        sell: '卖出', 
-    }; 
-    return map[a] || a || '未知'; 
-} 
+function actionLabel(a) {
+    const map = {
+        long: '做多',
+        open_long: '做多',
+        short: '做空',
+        open_short: '做空',
+        close_long: '平多',
+        close_short: '平空',
+        hold: '观望',
+        wait: '观望',
+        none: '观望',
+        buy: '买入',
+        sell: '卖出',
+    };
+    return map[a] || a || '未知';
+}
 
 function closeStatusLabel(record) {
     const action = String(record?.action || record?.side || '').toLowerCase();
@@ -9259,7 +9463,7 @@ function renderDashboardUsers(users, currentUsername) {
     const tbody = document.getElementById('dashboard-users-tbody');
     if (!tbody) return;
     if (!Array.isArray(users) || !users.length) {
-        tbody.innerHTML = '<tr><td colspan="5" style="color:var(--text-muted);text-align:center;padding:18px;">暂无会员账号</td></tr>'; 
+        tbody.innerHTML = '<tr><td colspan="5" style="color:var(--text-muted);text-align:center;padding:18px;">暂无会员账号</td></tr>';
         return;
     }
     tbody.innerHTML = users.map(user => {
@@ -12988,4 +13192,3 @@ function renderStrategyLearningFallback(data) {
     const production = data?.current_production_strategy || data?.schedule?.current_production_strategy || {};
     summary.innerHTML = `<div class="opening-funnel-empty">\u5f53\u524d\u751f\u4ea7\u7b56\u7565\uff1a${escHtml(production.name || production.id || '\u5408\u540c\u7f3a\u5931')}</div>`;
 }
-

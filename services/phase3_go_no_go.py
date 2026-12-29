@@ -76,10 +76,7 @@ def _model_profitability_evidence(
                 local_ml = row
                 break
     if local_ml and local_ml.get("available") is not False:
-        sides = _safe_dict(
-            local_ml.get("sides")
-            or local_ml.get("side_metrics")
-        )
+        sides = _safe_dict(local_ml.get("sides") or local_ml.get("side_metrics"))
         current_entry_cohort = (
             local_ml.get("entry_cohort_version") == ENTRY_COHORT_VERSION
             and local_ml.get("prediction_score_policy_version") == PREDICTION_SCORE_POLICY_VERSION
@@ -215,9 +212,7 @@ def evaluate_phase3_go_no_go_cards(cards: list[dict[str, Any]]) -> dict[str, Any
 
     trade_card = by_key.get("trade_execution_contract", {})
     trade = _details(trade_card)
-    trade_summary = _safe_dict(trade.get("current_summary")) or _safe_dict(
-        trade.get("summary")
-    )
+    trade_summary = _safe_dict(trade.get("current_summary")) or _safe_dict(trade.get("summary"))
     trade_policy = _safe_dict(trade.get("policy"))
     required_true_trade_policy = (
         "paper_entry_requires_positive_expected_net_return",
@@ -228,7 +223,7 @@ def evaluate_phase3_go_no_go_cards(cards: list[dict[str, Any]]) -> dict[str, Any
         "paper_quality_observation_allows_non_positive_return_lcb",
         "paper_quality_observation_is_shadow_only",
         "paper_training_entry_is_bounded_paper_only",
-        "paper_training_entry_authorizes_normal_entry",
+        "paper_training_entry_is_shadow_only",
         "paper_training_entry_requires_positive_size_aware_net_return",
         "paper_training_entry_requires_positive_return_lcb",
         "paper_training_entry_requires_finite_downside_stress",
@@ -248,7 +243,7 @@ def evaluate_phase3_go_no_go_cards(cards: list[dict[str, Any]]) -> dict[str, Any
     required_false_trade_policy = (
         "paper_entry_requires_model_promotion",
         "paper_quality_observation_authorizes_normal_entry",
-        "paper_training_entry_is_shadow_only",
+        "paper_training_entry_authorizes_normal_entry",
         "paper_training_entry_allows_non_positive_return_lcb",
         "paper_training_entry_allows_non_positive_fee_after_return",
         "paper_training_entry_production_permission",
@@ -313,7 +308,11 @@ def evaluate_phase3_go_no_go_cards(cards: list[dict[str, Any]]) -> dict[str, Any
             )
         )
     violation_count = _safe_int(trade_summary.get("contract_violation_count"))
-    if "trade_execution_contract" not in deferred_required and report_available is not False and violation_count > 0:
+    if (
+        "trade_execution_contract" not in deferred_required
+        and report_available is not False
+        and violation_count > 0
+    ):
         blockers.append(
             _blocker(
                 "dynamic_return_contract_current_violations",
@@ -321,7 +320,11 @@ def evaluate_phase3_go_no_go_cards(cards: list[dict[str, Any]]) -> dict[str, Any
                 evidence=trade_summary,
             )
         )
-    elif "trade_execution_contract" not in deferred_required and report_available is not False and trade_summary:
+    elif (
+        "trade_execution_contract" not in deferred_required
+        and report_available is not False
+        and trade_summary
+    ):
         passed.append("dynamic_return_contract_current_window_clean")
 
     current_realized_net = _safe_float(trade_summary.get("realized_net_pnl_usdt"))
@@ -397,12 +400,9 @@ def evaluate_phase3_go_no_go_cards(cards: list[dict[str, Any]]) -> dict[str, Any
     if paper_resume_card is not None:
         paper_resume = _details(paper_resume_card)
         paper_resume_status = str(paper_resume_card.get("status") or "unknown").lower()
-        paper_resume_preflight_satisfied = (
-            paper_resume.get("can_resume_paper") is True
-            or (
-                paper_resume.get("consumed_after_resume") is True
-                and paper_resume.get("effective_blockers") == []
-            )
+        paper_resume_preflight_satisfied = paper_resume.get("can_resume_paper") is True or (
+            paper_resume.get("consumed_after_resume") is True
+            and paper_resume.get("effective_blockers") == []
         )
         if (
             "phase3_paper_resume_preflight" not in deferred_required
@@ -416,23 +416,15 @@ def evaluate_phase3_go_no_go_cards(cards: list[dict[str, Any]]) -> dict[str, Any
                     evidence={
                         "status": paper_resume.get("status"),
                         "blockers": _safe_list(paper_resume.get("blockers")),
-                        "consumed_after_resume": paper_resume.get(
-                            "consumed_after_resume"
-                        ),
-                        "effective_blockers": _safe_list(
-                            paper_resume.get("effective_blockers")
-                        ),
+                        "consumed_after_resume": paper_resume.get("consumed_after_resume"),
+                        "effective_blockers": _safe_list(paper_resume.get("effective_blockers")),
                     },
                 )
             )
 
     local_ai_tools = _safe_dict(training.get("local_ai_tools"))
     local_ml = _safe_dict(training.get("local_ml_profit_quality"))
-    live_ml_ready = (
-        local_ml.get("live_ml_ready")
-        if local_ml
-        else training.get("live_ml_ready")
-    )
+    live_ml_ready = local_ml.get("live_ml_ready") if local_ml else training.get("live_ml_ready")
     if live_ml_ready is None and not local_ml:
         live_ml_ready = local_ai_tools.get("live_ml_ready")
     # Older/read-only audit cards may omit this optional promotion field. Only
@@ -457,9 +449,7 @@ def evaluate_phase3_go_no_go_cards(cards: list[dict[str, Any]]) -> dict[str, Any
             )
         )
 
-    profitability_evidence, profitability_source = _model_profitability_evidence(
-        training
-    )
+    profitability_evidence, profitability_source = _model_profitability_evidence(training)
     profit_factor = _safe_float(profitability_evidence.get("profit_factor"))
     if profit_factor is None and profitability_source != "local_ml_profit_quality":
         profit_factor = _first_nested_metric(
@@ -472,9 +462,7 @@ def evaluate_phase3_go_no_go_cards(cards: list[dict[str, Any]]) -> dict[str, Any
             profitability_evidence,
             ("return_lcb_pct", "return_lcb", "return_lower_bound", "fee_after_return_lcb_pct"),
         )
-    mean_fee_after_return = _safe_float(
-        profitability_evidence.get("mean_return_pct")
-    )
+    mean_fee_after_return = _safe_float(profitability_evidence.get("mean_return_pct"))
     if mean_fee_after_return is None and profitability_source != "local_ml_profit_quality":
         mean_fee_after_return = _first_nested_metric(
             profitability_evidence,

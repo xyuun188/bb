@@ -12,7 +12,7 @@ from typing import Any
 from ai_brain.base_model import DecisionOutput
 
 NORMAL_PAPER_TRADE_VERSION = "2026-11-27.normal-paper-strategy-trade.v28"
-NORMAL_PAPER_SIDE_SELECTION_POLICY = "2026-11-22.quality-first-side-selection.v4"
+NORMAL_PAPER_SIDE_SELECTION_POLICY = "2026-12-28.validated-entry-shadow-training.v5"
 NORMAL_PAPER_TRADE_SIZING_VERSION = "2026-11-27.normal-paper-dynamic-risk.v18"
 HISTORICAL_NORMAL_PAPER_TRADE_SIZING_VERSIONS = frozenset(
     {
@@ -69,13 +69,11 @@ NORMAL_PAPER_TRADE_SELECTION_REASONS = {
     "paper_quality_observation",
     "paper_training_entry",
 }
-# Quality observations are learning evidence, never order authorization.
-NORMAL_PAPER_TRADE_NEW_ENTRY_SELECTION_REASONS = frozenset(
-    {"strategy_edge_selected", "paper_training_entry"}
-)
-# A bounded training entry is a sampling order, not a validated edge.  It
-# shares the ordinary 0.5% cap as its ceiling, but uses a five times smaller
-# budget so one training stop cannot outweigh the sampled edge.
+# Quality observations and paper-training candidates are learning evidence,
+# never order authorization. Only a historically fee-after-validated edge may
+# create a new normal paper order.
+NORMAL_PAPER_TRADE_NEW_ENTRY_SELECTION_REASONS = frozenset({"strategy_edge_selected"})
+# Retain the training budget for shadow comparisons and previously filled orders.
 PAPER_TRAINING_SINGLE_TRADE_RISK_FRACTION = 0.001
 NORMAL_PAPER_TRADE_MAX_SINGLE_TRADE_RISK_FRACTION = 0.005
 # Persisted training fills retain these caps for settlement only.
@@ -120,6 +118,32 @@ def _float(value: Any, default: float | None = 0.0) -> float | None:
     except (TypeError, ValueError):
         return default
     return number if isfinite(number) else default
+
+
+def paper_shadow_entry_blocker(raw_response: Any) -> str | None:
+    """Identify observation-only entries even on a queued, previously approved plan."""
+    raw = _dict(raw_response)
+    contract = _dict(raw.get("normal_paper_trade"))
+    sizing = _dict(raw.get("profit_risk_sizing"))
+    selection = _dict(raw.get("paper_trade_selection"))
+    if (
+        contract.get("selection_reason") == "paper_training_entry"
+        or selection.get("selection_reason") == "paper_training_entry"
+        or contract.get("paper_training_only") is True
+        or sizing.get("paper_training_entry_mode") is True
+        or sizing.get("paper_training_shadow_only") is True
+        or sizing.get("contract_lifecycle") == "paper_training"
+        or _dict(raw.get("paper_training"))
+    ):
+        return "normal_paper_trade_training_shadow_only"
+    if (
+        contract.get("selection_reason") == "paper_quality_observation"
+        or selection.get("selection_reason") == "paper_quality_observation"
+        or contract.get("paper_quality_observation_only") is True
+        or sizing.get("paper_quality_shadow_only") is True
+    ):
+        return "normal_paper_trade_quality_observation_shadow_only"
+    return None
 
 
 def normal_paper_current_return_ready(expected_net: Any, downside_return: Any) -> bool:
@@ -471,8 +495,9 @@ def normal_paper_order_identity_reasons(
         allow_confirmed_fill_recovery
         and current
         and normal_contract.get("authorized") is True
+        # Previously submitted training orders may have been repriced before a fill.
         and normal_contract.get("selection_reason")
-        in NORMAL_PAPER_TRADE_NEW_ENTRY_SELECTION_REASONS
+        in {"strategy_edge_selected", "paper_training_entry"}
         and reconciliation.get("source") == "opportunity_score"
         and reconciliation.get("status") == "authorized"
         and isinstance(submitted, str)
@@ -532,7 +557,7 @@ def _contract_fingerprint_payload(contract: dict[str, Any]) -> dict[str, Any]:
 def select_normal_paper_trade_side(
     support_by_side: dict[str, dict[str, Any]] | None,
 ) -> dict[str, Any]:
-    """Select a validated edge or a bounded paper-training candidate."""
+    """Rank validated orders first; a selected training candidate is for observation only."""
 
     by_side = {side: dict(_dict(_dict(support_by_side).get(side))) for side in ("long", "short")}
     for support in by_side.values():
@@ -634,7 +659,7 @@ def select_normal_paper_trade_side(
             <= loss_probability
             <= NORMAL_PAPER_TRADE_MAX_QUALITY_OBSERVATION_LOSS_PROBABILITY
             and support.get("strong_expert_opposition") is not True
-            and not training_candidate
+            and support.get("paper_training_only") is not True
             and not observation_only
             and quality_permission_ready
         )
@@ -751,7 +776,11 @@ def select_normal_paper_trade_side(
         )
         if str(reason).strip()
     }
-    if selected:
+    if selected and selected["selection_reason"] == "paper_training_entry":
+        diagnostic_status = "shadow_training"
+        blocking_category = "profit_gate"
+        blocking_reasons.append("normal_paper_trade_training_shadow_only")
+    elif selected:
         diagnostic_status = "selected"
         blocking_category = "none"
     elif diagnostic_reasons and diagnostic_reasons.issubset(quality_gate_reasons):
@@ -876,7 +905,7 @@ def build_normal_paper_trade_contract(
         or (paper_training_only and (current_raw_expected is None or current_raw_expected <= 0.0))
         or objective_net is None
         or (
-            selection_reason in NORMAL_PAPER_TRADE_NEW_ENTRY_SELECTION_REASONS
+            selection_reason != "paper_quality_observation"
             and not normal_paper_entry_return_ready(
                 expected_net,
                 objective_net,
@@ -896,7 +925,10 @@ def build_normal_paper_trade_contract(
             and (
                 not current_edge_validated
                 or not _quality_permissions_ready(source_quality_permissions)
+                or support.get("paper_quality_observation_only") is True
                 or support.get("paper_training_only") is True
+                or support.get("execution_cost_complete") is False
+                or not support.get("quant_evidence_families")
             )
         )
         or (
@@ -931,8 +963,7 @@ def build_normal_paper_trade_contract(
     )
     contract = {
         "version": NORMAL_PAPER_TRADE_VERSION,
-        # Quality observations remain unauthorized. Training entries use a
-        # separate, strictly bounded paper-only authorization.
+        # Only validated strategy edges can authorize a new order.
         "authorized": is_new_entry_authorized,
         "trade_mode": "paper",
         "execution_scope": "paper_only",
@@ -1020,11 +1051,6 @@ def reconcile_normal_paper_trade_contract(
         and quote_objective > 0.0
         and isclose(quote_objective, return_lcb, rel_tol=0.0, abs_tol=1e-8)
     )
-    training_return_ready = (
-        normal_paper_entry_return_ready(expected_net, return_lcb)
-        and training_objective_consistent
-        and quote_lower is not None
-    )
     gross_distribution = _dict(distribution.get("gross_market_distribution"))
     gross_expected = _float(gross_distribution.get("raw_expected_return_pct"), None)
     previous = {
@@ -1046,10 +1072,6 @@ def reconcile_normal_paper_trade_contract(
     )
     quality_permissions = _dict(contract.get("quant_quality_permissions"))
     selection_reason = str(contract.get("selection_reason") or "")
-    current_raw = _float(
-        contract.get("current_raw_expected_return_pct"),
-        gross_expected,
-    )
     current_loss_probability = (
         _float(scored.get("loss_probability"), None)
         if "loss_probability" in scored
@@ -1059,18 +1081,6 @@ def reconcile_normal_paper_trade_contract(
         )
     )
     contract["loss_probability"] = current_loss_probability
-    training_entry_eligible = bool(
-        training_entry
-        and contract.get("paper_training_only") is True
-        and contract["current_edge_validated"]
-        and current_raw is not None
-        and current_raw > 0.0
-        and training_return_ready
-        and current_loss_probability is not None
-        and 0.0
-        <= current_loss_probability
-        <= (NORMAL_PAPER_TRADE_MAX_QUALITY_OBSERVATION_LOSS_PROBABILITY)
-    )
     validated_entry_eligible = bool(
         selection_reason == "strategy_edge_selected"
         and _quality_permissions_ready(quality_permissions)
@@ -1083,7 +1093,7 @@ def reconcile_normal_paper_trade_contract(
     )
     entry_eligible = (
         original_valid
-        and (training_entry_eligible or validated_entry_eligible)
+        and validated_entry_eligible
         and normal_paper_entry_return_ready(
             contract["expected_net_return_pct"], contract["objective_net_return_pct"]
         )
@@ -1109,6 +1119,8 @@ def reconcile_normal_paper_trade_contract(
         if not 0.0
         <= current_loss_probability
         <= (NORMAL_PAPER_TRADE_MAX_QUALITY_OBSERVATION_LOSS_PROBABILITY)
+        else "normal_paper_trade_training_shadow_only"
+        if training_entry
         else "original_direction_contract_not_authorized"
         if not original_valid
         else None
@@ -1180,11 +1192,12 @@ def ensure_normal_paper_trade_contract(
         return {}
 
     selection = _dict(raw.get("paper_trade_selection"))
-    # Historical quality remains evidence only; a separately marked training
-    # candidate may be materialized under the bounded paper-only contract.
+    # Historical quality and training candidates remain auditable observation
+    # envelopes. They may be materialized for shadow diagnostics, but the
+    # contract builder marks them unauthorized and the order path rejects them.
     if (
         str(selection.get("selection_reason") or "").strip()
-        not in NORMAL_PAPER_TRADE_NEW_ENTRY_SELECTION_REASONS
+        not in NORMAL_PAPER_TRADE_SELECTION_REASONS
     ):
         decision.raw_response = raw
         return {}
@@ -1218,7 +1231,16 @@ def build_normal_paper_position_lifecycle(decision: Any) -> dict[str, Any]:
         or getattr(decision, "decision_learning_snapshot", None)
     )
     contract = _dict(raw.get("normal_paper_trade"))
-    if normal_paper_entry_contract_reasons(contract):
+    # A previously authorized training fill may still need its position lineage.
+    if (
+        contract.get("selection_reason") == "paper_training_entry"
+        and contract.get("authorized") is True
+    ):
+        if contract.get(
+            "version"
+        ) != NORMAL_PAPER_TRADE_VERSION or normal_paper_settlement_contract_reasons(contract):
+            return {}
+    elif normal_paper_entry_contract_reasons(contract):
         return {}
     return {
         "version": NORMAL_PAPER_TRADE_VERSION,
@@ -1272,7 +1294,11 @@ def _normal_strategy_trade_contract_reasons(
         require_new_entry_permission
         and selection_reason not in NORMAL_PAPER_TRADE_NEW_ENTRY_SELECTION_REASONS
     ):
-        reasons.append("normal_paper_trade_quality_observation_shadow_only")
+        reasons.append(
+            "normal_paper_trade_training_shadow_only"
+            if training_mode
+            else "normal_paper_trade_quality_observation_shadow_only"
+        )
     if require_new_entry_permission and contract.get("current_edge_validated") is not True:
         reasons.append("normal_paper_trade_current_edge_not_validated")
     if (

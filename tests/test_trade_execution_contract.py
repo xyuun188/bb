@@ -33,6 +33,8 @@ def test_execution_policy_separates_normal_paper_trading_from_live_promotion() -
     assert policy["paper_entry_requires_historical_fee_after_quality_permission"] is True
     assert policy["paper_normal_entry_requires_positive_return_lcb"] is True
     assert policy["paper_validated_entry_requires_positive_return_lcb"] is True
+    assert policy["paper_training_entry_authorizes_normal_entry"] is False
+    assert policy["paper_training_entry_is_shadow_only"] is True
     assert policy["paper_training_entry_requires_positive_return_lcb"] is True
     assert policy["paper_training_entry_allows_non_positive_return_lcb"] is False
     assert policy["paper_training_entry_requires_finite_downside_stress"] is True

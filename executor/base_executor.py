@@ -43,6 +43,27 @@ class ExecutionResult:
 class AbstractExecutor(ABC):
     """Interface for trade execution."""
 
+    @staticmethod
+    def _reject_shadow_entry(decision: DecisionOutput) -> ExecutionResult | None:
+        """Stop cached paper training orders before any account or venue side effects."""
+        if not decision.is_entry:
+            return None
+        from services.normal_paper_trade import paper_shadow_entry_blocker
+
+        blocker = paper_shadow_entry_blocker(decision.raw_response)
+        if not blocker:
+            return None
+        return ExecutionResult(
+            order_id="rejected",
+            symbol=decision.symbol,
+            side=decision.action.value,
+            order_type="market",
+            quantity=0,
+            price=0,
+            status=OrderStatus.REJECTED,
+            raw_response={"execution_blocker": blocker, "error": blocker},
+        )
+
     @abstractmethod
     async def place_order(
         self, decision: DecisionOutput, account_id: str | None = None

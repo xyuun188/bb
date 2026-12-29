@@ -578,8 +578,8 @@ def trade_execution_policy() -> dict[str, Any]:
         "paper_training_entry_requires_finite_downside_stress": True,
         "paper_validated_entry_requires_positive_fee_after_return": True,
         "paper_training_entry_allows_non_positive_fee_after_return": False,
-        "paper_training_entry_is_shadow_only": False,
-        "paper_training_entry_authorizes_normal_entry": True,
+        "paper_training_entry_is_shadow_only": True,
+        "paper_training_entry_authorizes_normal_entry": False,
         "paper_training_entry_is_bounded_paper_only": True,
         "paper_training_entry_production_permission": False,
         "paper_training_entry_single_trade_risk_fraction": (
@@ -1563,7 +1563,7 @@ def validate_normal_paper_entry_contract(
         historical_normalized_contract_reasons(source_normal_trade)
         if historical_normal_trade
         else normal_paper_trade_observation_contract_reasons(normal_trade)
-        if confirmed_observation_settlement
+        if confirmed_observation_settlement or (training_settlement and normal_trade.get("authorized") is True)
         else normal_paper_entry_contract_reasons(normal_trade)
     )
     if historical_normal_trade and not allow_historical_settlement:
@@ -1875,7 +1875,7 @@ def validate_paper_training_entry_contract(
     executed: bool = False,
     filled_order_present: bool | None = None,
 ) -> tuple[dict[str, Any], list[str]]:
-    """Validate a loss-tolerant paper bootstrap entry without profit gates."""
+    """Audit legacy training fills, never authorize a new bootstrap order."""
 
     training = _safe_dict(raw.get("paper_training"))
     sizing = _safe_dict(raw.get("profit_risk_sizing"))
@@ -1884,6 +1884,8 @@ def validate_paper_training_entry_contract(
     pre_order = _safe_dict(raw.get("pre_order_execution_facts"))
     sizing_pass = _safe_dict(raw.get("execution_cost_sizing_pass"))
     reasons = paper_training_contract_reasons(training)
+    if not executed:
+        reasons.append("normal_paper_trade_training_shadow_only")
     bounded_fill_drift = _bounded_confirmed_fill_drift(
         observation={},
         opportunity=opportunity,

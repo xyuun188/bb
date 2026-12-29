@@ -1372,7 +1372,9 @@ async def test_execution_pnl_summary_uses_local_open_position_when_okx_temporari
     assert summary["open_positions"] == 1
     assert summary["unrealized_pnl"] == pytest.approx(20.0)
     assert summary["used_margin"] == pytest.approx(50.0)
-    assert summary["total_pnl"] == pytest.approx(20.0)
+    assert summary["positions_snapshot_available"] is False
+    assert summary["total_pnl"] is None
+    assert summary["cumulative_total_pnl"] is None
 
 
 @pytest.mark.asyncio

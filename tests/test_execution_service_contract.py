@@ -1208,7 +1208,7 @@ def test_positive_quality_observation_still_requires_entry_authorization() -> No
 def test_legacy_paper_training_entry_is_blocked_but_history_remains_trainable() -> None:
     decision = _paper_training_ready_decision()
     contract, reasons = validate_entry_execution_contract(decision.raw_response)
-    assert reasons == []
+    assert "normal_paper_trade_training_shadow_only" in reasons
     assert contract["contract_lifecycle"] == "paper_training"
     entry_gate = _return_entry_contract_result(decision, "paper")
     assert entry_gate.passed is False
@@ -1325,9 +1325,7 @@ def test_legacy_paper_training_entry_is_blocked_but_history_remains_trainable() 
                 ),
                 "protection_submission": {
                     "exchange_confirmation_recorded": True,
-                    "source_authority": (
-                        "local_submit_plus_okx_create_order_response"
-                    ),
+                    "source_authority": ("local_submit_plus_okx_create_order_response"),
                 },
             },
         ),
@@ -1377,9 +1375,7 @@ def test_legacy_paper_training_entry_is_blocked_but_history_remains_trainable() 
                     "source_authority": "okx_algo_history_plus_fills_history",
                     "actual_side": "sl",
                     "stop_loss_slippage_pct": 3.061224489795918,
-                    "stop_loss_slippage_source": (
-                        "okx_configured_stop_trigger_to_fills_vwap"
-                    ),
+                    "stop_loss_slippage_source": ("okx_configured_stop_trigger_to_fills_vwap"),
                 },
             },
         ),
@@ -1401,12 +1397,8 @@ def test_legacy_paper_training_entry_is_blocked_but_history_remains_trainable() 
             )
         },
         orders_by_exchange_id=orders,
-        decision_raw_by_order_id={
-            entry_result.exchange_order_id: decision.raw_response
-        },
-        decision_feature_by_order_id={
-            entry_result.exchange_order_id: entry_features
-        },
+        decision_raw_by_order_id={entry_result.exchange_order_id: decision.raw_response},
+        decision_feature_by_order_id={entry_result.exchange_order_id: entry_features},
         decision_execution_by_order_id={
             entry_result.exchange_order_id: {
                 "stop_loss_pct": decision.stop_loss_pct,

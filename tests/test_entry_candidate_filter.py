@@ -12,6 +12,7 @@ from services.entry_candidate_filter import EntryCandidateFilterPolicy
 from services.entry_candidate_queue import EntryCandidate
 from services.normal_paper_trade import build_normal_paper_trade_contract
 from services.trading_service import TradingService
+from tests.normal_paper_test_fixtures import paper_quality_permissions
 
 
 def _decision(symbol: str, action: Action = Action.LONG) -> DecisionOutput:
@@ -396,7 +397,7 @@ def test_unverified_market_candidate_with_full_paper_contract_is_not_promoted(
     "case",
     [
         "verified", "compacted", "unverified", "wrong_symbol", "timeout", "revoked_during_probe",
-        "known_unavailable", "price_drift", "live", "unprofitable", "expired",
+        "known_unavailable", "price_drift", "live", "unprofitable", "expired", "training",
     ],
 )
 async def test_deferred_market_instrument_recheck_at_entry_handoff(case: str) -> None:
@@ -404,26 +405,31 @@ async def test_deferred_market_instrument_recheck_at_entry_handoff(case: str) ->
     service._verified_entry_symbols_by_mode = {"paper": set()}
     symbol = "ARB/USDT"
     decision = _decision(symbol, Action.SHORT)
+    training = case == "training"
+    permissions = paper_quality_permissions()
+    permissions["local_ml"]["paper_execution_permission"] = not training
     contract = build_normal_paper_trade_contract(
         symbol=symbol,
         side="short",
-        selection_reason="paper_training_entry",
+        selection_reason="paper_training_entry" if training else "strategy_edge_selected",
         direction_support={
             "eligible": True,
             "selected_side": "short",
             "prediction_horizon_minutes": 240.0,
             "expected_net_return_pct": 2.425,
             "raw_expected_return_pct": 2.537,
-            "paper_training_only": True,
+            "paper_training_only": training,
             "objective_net_return_pct": -0.01 if case == "unprofitable" else 0.088,
             "loss_probability": 0.236,
             "quant_evidence_families": ["local_ml"],
-            "quant_quality_permissions": {
-                "local_ml": {"paper_execution_permission": False},
-            },
+            "quant_quality_permissions": permissions,
             "strong_expert_opposition": False,
         },
     )
+    if case == "unprofitable":
+        assert contract == {}
+    else:
+        assert contract["authorized"] is (not training)
     if case == "expired":
         contract["generated_at"] = (datetime.now(UTC) - timedelta(hours=5)).isoformat()
     decision.raw_response = {
@@ -508,7 +514,7 @@ async def test_deferred_market_instrument_recheck_at_entry_handoff(case: str) ->
         "market_regime_context": None,
         "new_pair_pause_reason": None,
     }
-    if case in {"verified", "compacted", "unprofitable"}:
+    if case in {"verified", "compacted"}:
         with pytest.raises(StopBeforeExecution):
             await service._run_market_entry_pipeline(**kwargs)
         assert prepared
@@ -539,7 +545,7 @@ async def test_deferred_market_instrument_recheck_at_entry_handoff(case: str) ->
                 assert recheck["source_status"] == (
                     "cached_restriction" if case == "known_unavailable" else "concurrent_restriction"
                 )
-    if case in {"known_unavailable", "live", "expired"}:
+    if case in {"known_unavailable", "live", "expired", "unprofitable", "training"}:
         availability.assert_not_awaited()
     else:
         availability.assert_awaited_once_with(symbol, force=True)

@@ -127,6 +127,9 @@ class PaperExecutor(AbstractExecutor):
             decision: The AI model's decision.
             account_id: The model_name used as the virtual account identifier.
         """
+        rejection = self._reject_shadow_entry(decision)
+        if rejection is not None:
+            return rejection
         model_name = account_id or decision.model_name
         balance = self._balances.get(model_name, settings.get_initial_balance(model_name))
         current_price = (

@@ -259,7 +259,7 @@ def test_reconcile_does_not_authorize_validated_entry_with_non_positive_lcb() ->
 
 
 @pytest.mark.parametrize("objective", [0.02])
-def test_training_reconciliation_requires_positive_lower_bound(
+def test_positive_quote_keeps_training_observable_but_never_authorized(
     objective: float,
 ) -> None:
     support = _quality_observation_support(
@@ -295,14 +295,15 @@ def test_training_reconciliation_requires_positive_lower_bound(
 
     # The tail loss is a stress input, distinct from the executable return bound.
     reconciliation = reconciled["reconciliation"]
-    assert reconciled["authorized"] is True
-    assert reconciliation["status"] == "authorized"
-    assert reconciliation["current"]["new_entry_return_ready"] is True
+    assert reconciled["authorized"] is False
+    assert reconciliation["status"] == "blocked_current_execution_return"
+    assert reconciliation["reason"] == "normal_paper_trade_training_shadow_only"
+    assert reconciliation["current"]["new_entry_return_ready"] is False
     assert reconciliation["current"]["positive_return_lcb_required"] is True
     assert reconciliation["current"]["return_lcb_pct"] == objective
     assert reconciliation["current"]["lower_quantile_net_return_pct"] == -1.8
     assert normal_paper_trade_observation_contract_reasons(reconciled) == []
-    assert normal_paper_entry_contract_reasons(reconciled) == []
+    assert "normal_paper_trade_training_shadow_only" in normal_paper_entry_contract_reasons(reconciled)
 
 
 @pytest.mark.parametrize("objective", [0.0, -1.316])
@@ -652,13 +653,16 @@ def test_current_positive_edge_with_denied_historical_quality_is_training_only()
     )
 
     assert selection["selection_reason"] == "paper_training_entry"
-    assert contract["authorized"] is True
+    assert contract["authorized"] is False
+    assert "normal_paper_trade_training_shadow_only" in normal_paper_entry_contract_reasons(contract)
     assert contract["paper_training_only"] is True
     assert contract["production_permission"] is False
     assert contract["single_trade_risk_fraction_cap"] == (PAPER_TRAINING_SINGLE_TRADE_RISK_FRACTION)
     assert "portfolio_risk_fraction_cap" not in contract
-    assert normal_paper_trade_contract_reasons(contract) == []
+    assert normal_paper_trade_contract_reasons(contract)
     assert normal_paper_trade_observation_contract_reasons(contract) == []
+    assert selection["diagnostic_status"] == "shadow_training"
+    assert selection["blocking_reasons"] == ["normal_paper_trade_training_shadow_only"]
 
 
 def test_strategy_entry_contract_cannot_bypass_denied_historical_quality() -> None:
@@ -852,8 +856,8 @@ def test_current_positive_edge_does_not_override_denied_quality_permission() -> 
         selection_reason=selection["selection_reason"],
         direction_support=selection["selected_support"],
     )
-    assert contract["authorized"] is True
-    assert normal_paper_trade_contract_reasons(contract) == []
+    assert contract["authorized"] is False
+    assert "normal_paper_trade_training_shadow_only" in normal_paper_trade_contract_reasons(contract)
     assert normal_paper_trade_observation_contract_reasons(contract) == []
 
 
@@ -1024,7 +1028,8 @@ def test_training_selection_prefers_verified_quality_in_either_direction(
         selection_reason=selection["selection_reason"],
         direction_support=selection["selected_support"],
     )
-    assert contract["authorized"] is True
+    assert contract["authorized"] is False
+    assert "normal_paper_trade_training_shadow_only" in normal_paper_entry_contract_reasons(contract)
     assert contract["paper_training_only"] is True
     assert contract["production_permission"] is False
 
@@ -1225,7 +1230,9 @@ def test_quote_cannot_replace_frozen_direction_or_resign_invalid_permission() ->
     }
     first = reconcile_normal_paper_trade_contract(contract, quote)
     second = reconcile_normal_paper_trade_contract(first, quote)
-    assert second["authorized"] and second["direction_objective_net_return_pct"] == 0.15
+    assert not second["authorized"]
+    assert second["direction_objective_net_return_pct"] == 0.15
+    assert second["reconciliation"]["reason"] == "normal_paper_trade_training_shadow_only"
     for score in (0, -0.01, 0.06):
         bad_quote = {
             **quote,
@@ -1259,6 +1266,26 @@ def test_quote_cannot_replace_frozen_direction_or_resign_invalid_permission() ->
     historical = {**contract, "version": "2026-11-22.normal-paper-strategy-trade.v27"}
     assert normal_paper_entry_contract_reasons(historical)
     assert not normal_paper_settlement_contract_reasons(historical)
+
+
+def test_previously_authorized_training_fill_can_settle_but_not_create_another_order():
+    from services.normal_paper_trade import build_normal_paper_position_lifecycle
+
+    contract = build_normal_paper_trade_contract(
+        symbol="BTC/USDT", side="long", selection_reason="paper_training_entry",
+        direction_support={**_support("long", expected_net=0.45), "paper_training_only": True},
+    )
+    assert contract["authorized"] is False
+    assert not build_normal_paper_position_lifecycle(_decision({"normal_paper_trade": contract}))
+    # Replay the previously signed shape, not just a corrupt fingerprint.
+    contract["authorized"] = True
+    contract["contract_fingerprint"] = _fingerprint(_contract_fingerprint_payload(contract))
+    decision = _decision({"normal_paper_trade": contract})
+    assert normal_paper_settlement_contract_reasons(contract) == []
+    assert build_normal_paper_position_lifecycle(decision)["selection_reason"] == "paper_training_entry"
+    assert "normal_paper_trade_training_shadow_only" in normal_paper_entry_contract_reasons(contract)
+    assert attach_normal_paper_order_identity(decision, model_mode="paper", decision_id=99) == {}
+    assert "normal_paper_order_identity" not in decision.raw_response
 
 
 def test_existing_signed_contract_can_be_attached_to_paper_decision() -> None:

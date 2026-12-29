@@ -3697,7 +3697,11 @@ async def _production_source_health_audit() -> dict[str, Any]:
     if report.get("coverage_complete", True) is not True and status == "ok":
         status = "warning"
     duration = report.get("continuous_no_source_seconds")
-    title = "连续无生产收益源"
+    title = (
+        "连续无生产收益源"
+        if report.get("production_permission") is True
+        else "模拟盘成交与生产收益源状态"
+    )
     next_actions = [
         "检查模拟盘正常策略的运行时风控、成交、费用结算和版本归因。",
         "所有完整平仓继续进入训练，不再以固定样本数量控制开仓。",
@@ -3719,15 +3723,27 @@ async def _production_source_health_audit() -> dict[str, Any]:
             "继续采集可信模拟盘结算样本并训练，等待模型费后收益改善。",
             "只有 walk-forward、样本外和权威成交费后收益下界转正后才恢复正式生产源。",
         ]
-    elif status == "ok":
+    elif report.get("recovery_state") == "normal_paper_execution_waiting":
+        summary = (
+            "已选出模拟盘普通策略候选，但当前没有其实际成交证据；"
+            "候选不计作开仓或盈利，须检查执行链路和拒单原因。"
+        )
+        next_actions = [
+            "检查近期候选的最终 entry_permission、风控、报价和执行拒因。",
+            "继续核实订单成交与结算数据源，未确认的数据不按 0 计入盈利。",
+        ]
+    elif status == "ok" and report.get("production_permission") is True:
         summary = "近期存在通过治理的生产收益源。"
         next_actions = []
+    elif report.get("recovery_state") == "normal_paper_trading":
+        summary = "模拟盘普通策略近期有已执行决策；实盘开仓权限仍独立受生产门禁控制。"
+        next_actions = ["继续核对已成交订单与全部费用结算后的样本外净收益。"]
     elif report.get("paper_trade_alert_active"):
         summary = "模拟盘持续没有生成正常策略候选；实盘仍由生产晋升门禁独立控制。"
-    elif report.get("recovery_state") == "normal_paper_trading":
-        summary = "正式生产收益源仍为空；模拟盘正常策略交易与持续训练正在运行，实盘继续保持关闭。"
+        next_actions = ["核对当前候选筛选、账户风控、交易所可用性和具体阻断原因。"]
     else:
-        summary = "正式生产收益源仍为空，模拟盘正在等待下一次正常策略候选；实盘保持关闭。"
+        summary = "当前未证实模拟盘已有真实成交；实盘生产收益源权限关闭。"
+        next_actions = ["分别核对执行状态、账户/持仓读取和已结算净盈亏，不以候选数代替成交数。"]
     return _audit_card(
         "production_source_health",
         title,
