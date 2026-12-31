@@ -97,6 +97,9 @@ async def test_maintenance_retries_after_failure_without_browser(monkeypatch, pa
     monkeypatch.setattr(dashboard.asyncio, "sleep", sleep)
     get = AsyncMock(side_effect=[TimeoutError(), {}])
     monkeypatch.setattr(dashboard, "get_daily_pnl_records", get)
+    monkeypatch.setattr(
+        dashboard, "_refresh_recent_paper_closes", AsyncMock(side_effect=TimeoutError())
+    )
     with pytest.raises(asyncio.CancelledError):
         await dashboard.maintain_dashboard_daily_pnl()
     assert get.await_count == 2
@@ -154,3 +157,66 @@ async def test_model_route_only_retries_network_errors(monkeypatch, category):
         assert probe.await_count == 2 and result == second
     else:
         assert probe.await_count == 1 and result == first
+
+
+def _settlement(pos_id, pnl):
+    now = datetime.now(UTC)
+    return {
+        "instId": "ADA-USDT-SWAP",
+        "posId": pos_id,
+        "posSide": "net",
+        "type": "2",
+        "cTime": str(int((now - timedelta(hours=2)).timestamp() * 1000)),
+        "uTime": str(int((now - timedelta(hours=1)).timestamp() * 1000)),
+        "realizedPnl": pnl,
+        "fee": "-0.5",
+        "openMaxPos": "5",
+        "closeTotalPos": "5",
+        "openAvgPx": "1",
+        "closeAvgPx": "0.9",
+    }
+
+
+def test_paper_closes_require_overlap_and_do_not_train_or_double_count(monkeypatch):
+    known = _settlement("100", "2.0")
+    missing = _settlement("101", "-2.25")
+    mirror = [known]
+    monkeypatch.setattr(dashboard, "_recent_paper_closes", [missing])
+    assert dashboard._supplement_paper_closes(mirror) is mirror
+    dashboard._recent_paper_closes.extend(
+        [
+            known,
+            missing.copy(),
+            _settlement("102", "NaN"),
+            _settlement("103", None),
+            dict(_settlement("104", "4"), type="1"),
+            _settlement("", "6"),
+        ]
+    )
+    rows = dashboard._supplement_paper_closes(mirror)
+    assert len(rows) == 2 and len(mirror) == 1
+    groups = dashboard._dashboard_position_history_official_rows_as_groups(rows, [], mode="paper")
+    assert sum(g["realized_pnl"] for g in groups) == -0.25
+    item = next(g for g in groups if g["okx_pos_id"] == "101")
+    assert not item["trainable"] and "pending_local_settlement_mirror" in item["evidence_gaps"]
+    mirror.append(missing)
+    assert dashboard._supplement_paper_closes(mirror) is mirror
+
+
+@pytest.mark.asyncio
+async def test_read_only_history_retains_last_good_batch_on_failure(monkeypatch):
+    from services.okx_native_facts import OkxNativeFactsClient
+
+    rows = [_settlement("200", "0")]
+    monkeypatch.setattr(dashboard, "_recent_paper_closes", [])
+    monkeypatch.setattr(dashboard, "_dashboard_heavy_cache", {})
+    monkeypatch.setattr(
+        dashboard, "_dashboard_read_only_okx_executor", AsyncMock(return_value=object())
+    )
+    fetch = AsyncMock(side_effect=[rows, [], TimeoutError()])
+    monkeypatch.setattr(OkxNativeFactsClient, "fetch_position_history_rows", fetch)
+    await dashboard._refresh_recent_paper_closes()
+    await dashboard._refresh_recent_paper_closes()
+    with pytest.raises(TimeoutError):
+        await dashboard._refresh_recent_paper_closes()
+    assert dashboard._recent_paper_closes == rows

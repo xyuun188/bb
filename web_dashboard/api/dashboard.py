@@ -214,6 +214,7 @@ _DASHBOARD_MODEL_CONTRIBUTION_MAX_ORDER_ROWS = 5000
 _DASHBOARD_DAILY_PNL_SNAPSHOT_VERSION = 4
 _DASHBOARD_DAILY_PNL_SNAPSHOT_MAX_AGE_SECONDS = 7 * 24 * 3600
 _dashboard_daily_pnl_refresh_tasks: dict[tuple[str, int], asyncio.Task[Any]] = {}
+_recent_paper_closes: list[dict[str, Any]] = []
 _DASHBOARD_OKX_CONFIRMED_ORDER_STATUSES = {
     "okx_confirmed",
     "okx_only_backfilled",
@@ -4529,6 +4530,7 @@ async def shutdown_dashboard_read_clients() -> None:
     _dashboard_okx_protection_refresh_tasks.clear()
     _dashboard_okx_protection_cache.clear()
     _dashboard_okx_protection_locks.clear()
+    _recent_paper_closes.clear()
     executors = list(dict.fromkeys(_dashboard_read_only_okx_executors.values()))
     _dashboard_read_only_okx_executors.clear()
     _dashboard_read_only_okx_executor_factories.clear()
@@ -4987,6 +4989,65 @@ def _dashboard_closed_ledger_cache_key(
     )
 
 
+async def _refresh_recent_paper_closes() -> None:
+    """Background GET only. Never pull a private endpoint in a page request."""
+    from services.okx_native_facts import OkxNativeFactsClient
+
+    executor = await _dashboard_read_only_okx_executor("paper")
+    rows = await asyncio.wait_for(
+        OkxNativeFactsClient(executor).fetch_position_history_rows(
+            strict=True, limit=100, max_pages=1
+        ),
+        timeout=8.0,
+    )
+    if not rows:
+        return
+    if _recent_paper_closes != rows:
+        _recent_paper_closes[:] = rows
+        # A dashboard summary may have warmed the mirror before the first GET.
+        for names in (None, EXECUTION_LEDGER_MODEL_NAMES):
+            _dashboard_heavy_cache.pop(_dashboard_closed_ledger_cache_key("paper", names), None)
+
+
+def _supplement_paper_closes(mirror: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Project missing final settlements only if the two histories overlap."""
+    from math import isfinite
+
+    from services.okx_position_history_store import okx_position_history_row_identity
+
+    if not _recent_paper_closes or not mirror:
+        return mirror
+    seen = {okx_position_history_row_identity(row, mode="paper") for row in mirror}
+    overlaps = False
+    added: dict[str, dict[str, Any]] = {}
+    for row in _recent_paper_closes:
+        if not all(
+            str(row.get(k) or "").strip() for k in ("instId", "posId", "posSide", "cTime", "uTime")
+        ):
+            continue
+        key = okx_position_history_row_identity(row, mode="paper")
+        if key in seen:
+            overlaps = True
+            continue
+        pnl = _safe_float(row.get("realizedPnl"), None)
+        opened = _dashboard_ms_datetime(row.get("cTime"))
+        closed = _dashboard_ms_datetime(row.get("uTime"))
+        if (
+            str(row.get("type")) != "2"
+            or pnl is None
+            or not isfinite(pnl)
+            or not opened
+            or not closed
+            or not opened <= closed <= datetime.now(UTC)
+            or closed < PHASE3_CLEAN_START_UTC
+        ):
+            continue
+        # The native client returns newest first. Do not add fees again:
+        # realizedPnl is the exchange's net lifecycle settlement.
+        added.setdefault(key, {**row, "_dashboard_history_source": "okx_paper_read_only"})
+    return [*added.values(), *mirror] if overlaps and added else mirror
+
+
 async def _dashboard_closed_position_ledger_rows_uncached(
     session: Any,
     repo: Any,
@@ -5045,6 +5106,11 @@ async def _dashboard_closed_position_ledger_rows_uncached(
     )
     position_history_rows = okx_position_history_records_to_rows(history_records)
     official_history_source = "okx_settlement_fact_mirror"
+    if mode == "paper" and (not model_names or model_names == EXECUTION_LEDGER_MODEL_NAMES):
+        supplemented = _supplement_paper_closes(position_history_rows)
+        if len(supplemented) > len(position_history_rows):
+            position_history_rows = supplemented
+            official_history_source = "okx_mirror_plus_read_only_paper_closes"
     if not position_history_rows:
         position_history_rows = _dashboard_persisted_position_history_rows(
             closed_rows,
@@ -7205,6 +7271,8 @@ def _dashboard_position_history_official_rows_as_groups(
             else _safe_float(order_payload.get("close_fill_pnl"), 0.0) or 0.0
         )
         evidence_gaps: list[str] = []
+        if row.get("_dashboard_history_source") == "okx_paper_read_only":
+            evidence_gaps.append("pending_local_settlement_mirror")
         if not order_payload["entry_order_ids"]:
             evidence_gaps.append("missing_position_history_entry_orders")
         if not order_payload["close_order_ids"]:
@@ -14843,6 +14911,11 @@ async def maintain_dashboard_daily_pnl() -> None:
     await asyncio.sleep(10)
     while True:
         mode = mode_manager.mode.value
+        if mode == "paper":
+            try:
+                await _refresh_recent_paper_closes()
+            except Exception as exc:
+                _log_dashboard_fallback("paper settlement check failed", exc, mode=mode)
         try:
             # Reuse the request path's freshness checks and per-mode single flight.
             await get_daily_pnl_records(mode=mode, days=30)
@@ -15447,6 +15520,11 @@ async def _build_daily_pnl_records(mode: str | None = None, days: int = 30):
         ),
         "cumulative_total_pnl_formula": ("cumulative_realized_pnl + current_unsettled_pnl"),
         "read_scope": {
+            "settlement_source": _closed_ledger_source,
+            "read_only_supplement_count": sum(
+                "pending_local_settlement_mirror" in (row.get("evidence_gaps") or [])
+                for row in closed_ledger_rows
+            ),
             "order_window_start": start_utc.isoformat(),
             "order_scan_limit": _DASHBOARD_DAILY_PNL_MAX_ORDER_ROWS,
             "order_scan_truncated": len(order_rows) >= _DASHBOARD_DAILY_PNL_MAX_ORDER_ROWS,
