@@ -1744,6 +1744,13 @@ async def test_daily_pnl_records_show_order_count_without_closed_position(
     tmp_path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    class FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            value = cls(2026, 7, 3, 12, 0, tzinfo=tz or UTC)
+            return value
+
+    monkeypatch.setattr(dashboard, "datetime", FrozenDatetime)
     await close_db()
     monkeypatch.setattr(
         settings,

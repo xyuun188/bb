@@ -2218,9 +2218,10 @@ async def _split_process_trading_stats(mode: str | None = None) -> dict[str, Any
     heartbeat_age = (
         runtime_age if runtime_age is not None else activity.get("heartbeat_age_seconds")
     )
-    running = heartbeat_age is not None and float(heartbeat_age) <= max(
-        float(settings.decision_interval_seconds) * 4,
-        180.0,
+    running = (
+        runtime_status.get("running") is not False
+        and heartbeat_age is not None
+        and float(heartbeat_age) <= max(float(settings.decision_interval_seconds) * 4, 180.0)
     )
     decision_interval = int(
         runtime_status.get("decision_interval") or settings.decision_interval_seconds
@@ -2236,6 +2237,7 @@ async def _split_process_trading_stats(mode: str | None = None) -> dict[str, Any
         last_round_finished is None or last_round_finished < last_round_started
     ):
         round_active = True
+    round_active = running and round_active
     round_running_seconds = (
         int(max((datetime.now(UTC) - last_round_started).total_seconds(), 0.0))
         if round_active and last_round_started is not None
@@ -2247,8 +2249,8 @@ async def _split_process_trading_stats(mode: str | None = None) -> dict[str, Any
         or ("live" if mode == "live" else mode_manager.mode.value),
         "paused": mode_manager.is_paused,
         "uptime_source": "split_process_heartbeat",
-        "uptime_seconds": uptime_seconds,
-        "started_at": runtime_status.get("started_at"),
+        "uptime_seconds": uptime_seconds if running else 0,
+        "started_at": runtime_status.get("started_at") if running else None,
         "heartbeat_at": runtime_status.get("heartbeat_at")
         or runtime_status.get("last_heartbeat_at"),
         "last_heartbeat_at": runtime_status.get("last_heartbeat_at")
@@ -2257,8 +2259,9 @@ async def _split_process_trading_stats(mode: str | None = None) -> dict[str, Any
         "trades_total": int(activity.get("order_count") or 0),
         "recent_decisions": [],
         "recent_executions": [],
-        "current_stage": runtime_status.get("current_stage")
-        or ("split_process" if running else "unknown"),
+        "current_stage": (runtime_status.get("current_stage") or "split_process")
+        if running
+        else "stopped",
         "current_stage_label": "独立交易进程运行中" if running else "等待交易心跳",
         "round_active": round_active,
         "round_running_seconds": round_running_seconds,
@@ -2271,11 +2274,19 @@ async def _split_process_trading_stats(mode: str | None = None) -> dict[str, Any
             or settings.position_analysis_watchdog_seconds
             or settings.market_analysis_watchdog_seconds
         ),
-        "market_current_stage": runtime_status.get("market_current_stage"),
-        "market_round_active": runtime_status.get("market_round_active"),
+        "market_current_stage": runtime_status.get("market_current_stage")
+        if running
+        else "stopped",
+        "market_round_active": runtime_status.get("market_round_active")
+        if running
+        else False,
         "market_last_error": runtime_status.get("market_last_error"),
-        "position_current_stage": runtime_status.get("position_current_stage"),
-        "position_round_active": runtime_status.get("position_round_active"),
+        "position_current_stage": runtime_status.get("position_current_stage")
+        if running
+        else "stopped",
+        "position_round_active": runtime_status.get("position_round_active")
+        if running
+        else False,
         "position_last_error": runtime_status.get("position_last_error"),
         "last_round_started_at": runtime_status.get("last_round_started_at")
         or activity.get("latest_activity_at"),

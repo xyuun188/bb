@@ -25,6 +25,19 @@ def test_dashboard_deduplicates_identical_inflight_reads() -> None:
     assert "inflightJSONRequests.delete(requestKey);" in script
 
 
+def test_dashboard_json_reader_reports_empty_or_truncated_success_responses() -> None:
+    script = (PROJECT_ROOT / "web_dashboard/static/js/dashboard.js").read_text(encoding="utf-8")
+    fetch_json = script.split("async function fetchJSON(url)", 1)[1].split(
+        "function cancelInflightJSONRequest", 1
+    )[0]
+
+    assert "const responseText = await res.text();" in fetch_json
+    assert "data = JSON.parse(responseText);" in fetch_json
+    assert "服务返回空响应，未收到 JSON 数据" in fetch_json
+    assert "服务返回了无效或不完整的 JSON 数据" in fetch_json
+    assert "const data = res.status === 401" not in fetch_json
+
+
 def test_dashboard_pagination_uses_delegated_latest_request_controls() -> None:
     script = (PROJECT_ROOT / "web_dashboard/static/js/dashboard.js").read_text(encoding="utf-8")
 
@@ -357,12 +370,46 @@ def test_dashboard_static_assets_keep_utf8_chinese_text() -> None:
         assert not any(marker in text for marker in mojibake_markers), asset
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("flag", "age"), [(True, 864000), (False, 1)])
+async def test_stopped_runtime_does_not_reuse_last_round(
+    monkeypatch: pytest.MonkeyPatch, flag: bool, age: int
+) -> None:
+    snapshot = {
+        "running": flag,
+        "heartbeat_age_seconds": age,
+        "started_at": "2026-12-26T20:33:13Z",
+        "uptime_seconds": 18361,
+        "round_active": True,
+        "market_round_active": True,
+        "position_round_active": True,
+        "current_stage": "review_open_positions",
+    }
+
+    async def recent_activity(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        return {"heartbeat_age_seconds": 1}
+
+    monkeypatch.setattr(dashboard, "_load_trading_runtime_status", lambda: snapshot)
+    monkeypatch.setattr(dashboard, "_recent_trading_activity_stats", recent_activity)
+    stats = await dashboard._split_process_trading_stats("paper")
+    assert stats["running"] is False
+    assert stats["started_at"] is None
+    assert stats["uptime_seconds"] == stats["round_running_seconds"] == 0
+    assert not any(stats[key] for key in ("round_active", "market_round_active", "position_round_active"))
+    assert stats["current_stage"] == "stopped"
+    assert stats["runtime_status"]["uptime_seconds"] == 18361
+
+
 def test_dashboard_runtime_stats_do_not_regress_from_ws_packets() -> None:
     script = (PROJECT_ROOT / "web_dashboard/static/js/dashboard.js").read_text(encoding="utf-8")
     html = (PROJECT_ROOT / "web_dashboard/static/index.html").read_text(encoding="utf-8")
 
     assert "function parsedRuntimeSeconds" in script
     assert "function updateRuntimeClock" in script
+    assert "state.runtimeStartedAt = null;" in script
+    assert "uptimeEl.textContent = '未运行'" in script
+    assert "if (stats?.running === false) return '服务未运行';" in script
+    assert "&runtime-health=20261231" in html
     assert "setInterval(updateRuntimeClock, 1000);" in script
     assert "updateStats(data.stats || {}, 'ws')" in script
     assert "updateStats(normalizedData, 'summary')" in script
@@ -1339,8 +1386,10 @@ def test_fetch_json_throws_errors_so_page_fallbacks_run() -> None:
         )
     ]
 
-    assert "const data = res.status === 401" in fetch_block
-    assert "res.json().catch(() => ({}))" in fetch_block
+    assert "const responseText = await res.text();" in fetch_block
+    assert "data = JSON.parse(responseText);" in fetch_block
+    assert "服务返回空响应，未收到 JSON 数据" in fetch_block
+    assert "服务返回了无效或不完整的 JSON 数据" in fetch_block
     assert "redirectToLogin(message);" in fetch_block
     pnl_block = script[
         script.index("async function fetchPnlHistory") : script.index(

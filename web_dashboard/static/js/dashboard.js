@@ -380,9 +380,20 @@ async function fetchJSON(url) {
     const request = (async () => {
         try {
             const res = await fetch(url, { cache: 'no-store', ...(controller ? { signal: controller.signal } : {}) });
-            const data = res.status === 401
-                ? await res.json().catch(() => ({}))
-                : await res.json();
+            const responseText = await res.text();
+            let data = {};
+            if (responseText.trim()) {
+                try {
+                    data = JSON.parse(responseText);
+                } catch (_parseError) {
+                    if (res.ok) {
+                        throw new Error('服务返回了无效或不完整的 JSON 数据');
+                    }
+                    data = responseText.trim();
+                }
+            } else if (res.ok) {
+                throw new Error('服务返回空响应，未收到 JSON 数据');
+            }
             if (res.status === 401) {
                 const message = apiErrorText(data, '登录已过期，请重新登录。');
                 redirectToLogin(message);
@@ -1199,11 +1210,11 @@ function updateExecutionAccountPanel(account) {
         : (account.positions_snapshot_stale && account.positions_as_of
             ? `持仓快照 ${shortBeijingTime(account.positions_as_of)}` : '');
     const accountStatus = account.risk_paused
-        ? (account.market_analysis_paused ? '暂停分析/开仓' : '分析中·暂停开仓')
-        : (account.balance_error || account.balance_snapshot_stale ? '余额待确认' : '运行中');
+        ? (account.market_analysis_paused ? '暂停分析/开仓' : '暂停开仓')
+        : (account.balance_error || account.balance_snapshot_stale ? '余额待确认' : '余额快照');
     const accountBalanceLabel = account.mode === 'live' ? 'OKX 实盘' : 'OKX 模拟盘';
     const pauseNote = account.risk_paused
-        ? `<div class="exec-risk-note paused">${account.market_analysis_paused ? '市场分析已暂停；' : '市场分析继续运行；'}已暂停新开仓：${escHtml(translatePauseReason(account.entry_pause_reason || account.risk_pause_reason || '账户触发风险限制'))}</div>`
+        ? `<div class="exec-risk-note paused">${account.market_analysis_paused ? '市场分析已暂停；' : ''}已暂停新开仓：${escHtml(translatePauseReason(account.entry_pause_reason || account.risk_pause_reason || '账户触发风险限制'))}</div>`
         : '<div class="exec-risk-note">账户余额、权益、订单和持仓只以 OKX 实时/快照事实为准；本地不再使用固定金额或虚拟余额算账。</div>';
 
     container.innerHTML = `
@@ -1213,7 +1224,7 @@ function updateExecutionAccountPanel(account) {
                     <div class="exec-account-name">${escHtml(account.account_name || '多专家执行账户')}</div>
                     <div class="exec-account-mode">${modeLabel} · ${escHtml(balanceSource)}${balanceCacheText}${account.trade_pnl_as_of ? ` · 盈亏更新 ${shortBeijingTime(account.trade_pnl_as_of)}` : ''}${positionStatus ? ` · ${escHtml(positionStatus)}` : ''}</div>
                 </div>
-                <span class="badge ${account.risk_paused || account.balance_error ? 'badge-short' : 'badge-long'}">${accountStatus}</span>
+                <span class="badge ${account.risk_paused || account.balance_error || account.balance_snapshot_stale ? 'badge-short' : 'badge-long'}">${accountStatus}</span>
             </div>
             <div class="exec-status-grid">
                 <div class="exec-status-cell"><span>${accountBalanceLabel}可交易余额</span><strong>${accountMoneyText(remainingAllocation, account)} USDT</strong></div>
@@ -1557,8 +1568,13 @@ function updateStats(stats, source = 'unknown') {
     }
     if (stats.running !== undefined) {
         const uptimeEl = document.getElementById('stat-uptime');
-        if (uptimeEl) {
-            if (stats.started_at) state.runtimeStartedAt = stats.started_at;
+        if (!stats.running) {
+            state.runtimeStartedAt = null;
+            if (uptimeEl) uptimeEl.textContent = '未运行';
+        } else if (stats.started_at || isFullSummary) {
+            state.runtimeStartedAt = stats.started_at || null;
+        }
+        if (stats.running && uptimeEl) {
             const uptimeSeconds = parsedRuntimeSeconds(stats);
             uptimeEl.textContent = uptimeSeconds > 0
                 ? formatUptime(uptimeSeconds)
@@ -9196,6 +9212,7 @@ function autoStatusStageLabel(stats) {
 }
 
 function stageLabelText(stageValue, fallbackLabel = '', running = true) {
+    if (running === false) return '服务未运行';
     const stage = String(stageValue || '');
     const labels = {
         idle: '\u7a7a\u95f2\uff0c\u7b49\u5f85\u4e0b\u4e00\u8f6e\u5206\u6790',
@@ -9244,6 +9261,7 @@ function stageLabelText(stageValue, fallbackLabel = '', running = true) {
 }
 
 function scopedStageText(stats, scope) {
+    if (stats?.running === false) return '服务未运行';
     const isMarket = scope === 'market';
     const active = Boolean(isMarket ? stats?.market_round_active : stats?.position_round_active);
     const stage = isMarket ? stats?.market_current_stage : stats?.position_current_stage;
@@ -9256,7 +9274,7 @@ function scopedStageText(stats, scope) {
 function updateAutoStatus(stats) {
     const marketScanEl = document.getElementById('status-scan-mode');
     if (marketScanEl) {
-        marketScanEl.textContent = state.paused
+        marketScanEl.textContent = stats?.running === false ? '交易服务未运行，等待心跳' : state.paused
             ? '已暂停新市场分析；已有仓位继续复盘 / 风控 / 平仓'
             : '\u81ea\u52a8\u626b\u63cf\u5168\u5e02\u573a (OKX)';
     }
@@ -9300,7 +9318,7 @@ function updateAutoStatus(stats) {
     if (stageEl) {
         const stage = autoStatusStageLabel(stats);
         const seconds = Math.round(Number(stats?.round_running_seconds || 0));
-        stageEl.textContent = stats?.round_active
+        stageEl.textContent = stats?.running && stats?.round_active
             ? `${stage}\uff0c\u5df2\u7528 ${seconds} \u79d2`
             : stage;
     }
@@ -9320,7 +9338,7 @@ function updateAutoStatus(stats) {
         const started = stats?.last_round_started_at ? shortBeijingTime(stats.last_round_started_at) : '-';
         const finished = stats?.last_round_finished_at
             ? shortBeijingTime(stats.last_round_finished_at)
-            : '\u8fdb\u884c\u4e2d';
+            : (stats?.running && stats?.round_active ? '进行中' : '无完成记录');
         timingEl.textContent = `\u5f00\u59cb ${started} / \u5b8c\u6210 ${finished}`;
     }
 
