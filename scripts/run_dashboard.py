@@ -95,6 +95,7 @@ async def main() -> None:
     listener_task = asyncio.create_task(_redis_dashboard_listener(redis))
     warmup_task = asyncio.gather(
         dashboard_api.warm_dashboard_read_caches(),
+        dashboard_api.maintain_dashboard_daily_pnl(),
         return_exceptions=True,
     )
 

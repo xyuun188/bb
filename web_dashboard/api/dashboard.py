@@ -4510,6 +4510,7 @@ async def shutdown_dashboard_read_clients() -> None:
             *_dashboard_okx_balance_refresh_tasks.values(),
             *_dashboard_okx_protection_refresh_tasks.values(),
             *_dashboard_closed_ledger_refresh_tasks.values(),
+            *_dashboard_daily_pnl_refresh_tasks.values(),
         )
         if task is not None and not task.done()
     ]
@@ -14834,6 +14835,22 @@ def _persist_dashboard_daily_pnl_snapshot(*, mode: str, days: int, payload: dict
             pass
 
 
+async def maintain_dashboard_daily_pnl() -> None:
+    """Keep the default PostgreSQL snapshot current even with no browser connected."""
+    if not str(settings.database_url or "").startswith("postgresql"):
+        return
+    # Let the initial account reads finish before the first ledger scan.
+    await asyncio.sleep(10)
+    while True:
+        mode = mode_manager.mode.value
+        try:
+            # Reuse the request path's freshness checks and per-mode single flight.
+            await get_daily_pnl_records(mode=mode, days=30)
+        except Exception as exc:
+            _log_dashboard_fallback("daily pnl maintenance failed", exc, mode=mode)
+        await asyncio.sleep(60)
+
+
 def _start_dashboard_daily_pnl_refresh(mode: str, days: int) -> None:
     key = (mode, days)
     task = _dashboard_daily_pnl_refresh_tasks.get(key)
@@ -14871,7 +14888,9 @@ async def _ensure_dashboard_daily_pnl_ledger_current(mode: str) -> None:
 
     watermark = load_okx_position_history_watermark(mode)
     if cached is not None and (watermark is None or cached[0] >= watermark):
-        return
+        age_seconds = (datetime.now(UTC) - cached[0]).total_seconds()
+        if age_seconds <= _DASHBOARD_CLOSED_LEDGER_CACHE_TTL_SECONDS:
+            return
 
     refresh_task = _dashboard_closed_ledger_refresh_tasks.get(cache_key)
     if refresh_task is not None and not refresh_task.done():
@@ -15437,11 +15456,6 @@ async def _build_daily_pnl_records(mode: str | None = None, days: int = 30):
         "end_date": today_local.isoformat(),
         "records": [records[key] for key in sorted(records.keys(), reverse=True)],
     }
-    _persist_dashboard_daily_pnl_snapshot(
-        mode=selected_mode,
-        days=days,
-        payload=result_payload,
-    )
     return result_payload
 
 

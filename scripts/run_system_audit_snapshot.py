@@ -60,7 +60,12 @@ async def run_once(
             "status": payload.get("status"),
         }
     finally:
-        await close_db()
+        from web_dashboard.api.dashboard import shutdown_dashboard_read_clients
+
+        try:
+            await shutdown_dashboard_read_clients()
+        finally:
+            await close_db()
 
 
 async def _main() -> int:

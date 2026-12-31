@@ -2821,15 +2821,21 @@ async def _position_price_integrity_audit() -> dict[str, Any]:
             pending_position_keys[kind].add((authoritative_mode, symbol, side))
 
     for mode in ("paper", "live"):
-        executor = dashboard_api._dashboard_okx_executor_for_mode(mode)
-        if not executor:
-            continue
-        checked_modes.append(mode)
         try:
-            exchange_positions = await asyncio.wait_for(
-                executor.get_positions_strict(),
-                timeout=1.8,
+            executor = dashboard_api._dashboard_okx_executor_for_mode(mode)
+            # Standalone audits have no trading service. Only create a read-only
+            # client for paper; never implicitly open a live account here.
+            if executor is None and mode == "live":
+                if mode_manager.mode.value == "live":
+                    unavailable_modes.append({"mode": mode, "error": "no shared live client"})
+                continue
+            if executor is None and mode_manager.mode.value != "paper":
+                continue
+            exchange_positions = await dashboard_api._fetch_dashboard_okx_positions_uncached(
+                mode, executor=executor
             )
+            if not isinstance(exchange_positions, list):
+                raise ValueError("Missing OKX position snapshot")
         except Exception as exc:
             unavailable_modes.append({"mode": mode, "error": safe_error_text(exc, limit=120)})
             continue
@@ -2845,6 +2851,10 @@ async def _position_price_integrity_audit() -> dict[str, Any]:
             exchange_snapshots[(str(snapshot["symbol"]), str(snapshot["side"]))] = snapshot
             okx_pos_side_counts[str(snapshot.get("raw_pos_side") or "unknown")] += 1
             okx_side_inference_counts[str(snapshot.get("side_inference") or "unknown")] += 1
+        if exchange_positions and not exchange_snapshots:
+            unavailable_modes.append({"mode": mode, "error": "Invalid OKX position snapshot"})
+            continue
+        checked_modes.append(mode)
         exchange_open_count += len(exchange_snapshots)
 
         async with get_session_ctx() as session:
@@ -3000,6 +3010,26 @@ async def _position_price_integrity_audit() -> dict[str, Any]:
                 }
             )
 
+    if not checked_modes:
+        return _audit_card(
+            "position_price_integrity",
+            "持仓价格一致性",
+            "warning",
+            "未取得可核验的 OKX 持仓快照，持仓数量和一致性未知。",
+            details={
+                "checked_modes": [],
+                "unavailable_modes": unavailable_modes,
+                "local_open_positions": None,
+                "exchange_open_positions": None,
+                "mismatch_count": None,
+                "root_cause_summary": {"status": "incomplete", "read_only": True},
+                "read_only": True,
+                "audit_only": True,
+                "live_repair_mutation": False,
+            },
+            evidence=[{"label": "已核验账户", "value": 0}, {"label": "持仓数量", "value": "未知"}],
+            next_actions=["检查当前模式的只读账户配置和 OKX 持仓接口，重试巡检。"],
+        )
     mismatch_count = len(split_rows) + len(local_only_rows) + len(exchange_only_rows)
     pending_sync_count = len(pending_local_only_rows) + len(pending_exchange_only_rows)
     root_cause_summary = {
@@ -3033,6 +3063,8 @@ async def _position_price_integrity_audit() -> dict[str, Any]:
         (
             "发现平台持仓价/浮盈与 OKX 持仓快照不一致，可能影响持仓分析、平仓和训练标签。"
             if split_rows
+            else "本地与 OKX 持仓记录不一致，请核对缺失仓位。"
+            if mismatch_count
             else (
                 "部分模式暂时无法读取 OKX 持仓快照。"
                 if unavailable_modes
@@ -4069,7 +4101,11 @@ async def _trade_execution_contract_audit() -> dict[str, Any]:
             if violation_count
             else "方向候选过度集中或存在单证据族历史授权，需继续观察。"
             if direction_alert or single_family_count
-            else "已执行开仓和平仓满足动态费后收益契约。"
+            else "成交同步中或检查范围不完整，暂不能判定执行契约。"
+            if fill_sync_pending or not coverage_complete
+            else "窗口内没有已执行的开平仓，无法验证动态费后收益契约。"
+            if not (summary.get("executed_entry_count") or summary.get("executed_exit_count"))
+            else "窗口内已执行的交易未发现动态费后收益契约违规。"
         ),
         details=report,
         evidence=[

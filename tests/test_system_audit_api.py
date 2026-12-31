@@ -3114,7 +3114,9 @@ async def test_production_source_health_card_exposes_continuous_alert(
 
     assert card["key"] == "production_source_health"
     assert card["status"] == "critical"
-    assert "模拟盘正常策略交易与持续训练正在运行" in card["summary"]
+    assert "近期有已执行决策" in card["summary"]
+    assert "正在运行" not in card["summary"]
+    assert "实盘开仓权限仍独立受生产门禁控制" in card["summary"]
     assert card["details"]["continuous_no_source_seconds"] == 7200.0
     assert card["details"]["normal_paper_executed_count"] == 1
 

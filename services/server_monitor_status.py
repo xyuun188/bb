@@ -716,11 +716,23 @@ def _platform_service_status(name: str) -> dict[str, Any]:
             "pid": "",
             "elapsed": "",
         }
-    code, out, err = _safe_run_platform_command(["systemctl", "is-active", name])
-    _pid_code, pid_out, _pid_err = _safe_run_platform_command(
-        ["systemctl", "show", name, "-p", "MainPID", "--value"]
-    )
-    pid = pid_out.strip()
+    # Read state and PID atomically; a probe timeout is not proof of inactivity.
+    command = ["systemctl", "show", name, "-p", "ActiveState,MainPID,LoadState"]
+    code, out, err = _safe_run_platform_command(command)
+    if code == 124:
+        code, out, err = _safe_run_platform_command(command, timeout=4.0)
+    fields = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+    status = fields.get("ActiveState", "")
+    if code or fields.get("LoadState") != "loaded" or not status:
+        return {
+            "name": name,
+            "active": None,
+            "status": "unknown",
+            "error": err or fields.get("LoadState") or "missing service state",
+            "pid": "",
+            "elapsed": "",
+        }
+    pid = fields.get("MainPID", "")
     elapsed = ""
     if pid and pid != "0":
         _elapsed_code, elapsed_out, _elapsed_err = _safe_run_platform_command(
@@ -729,8 +741,8 @@ def _platform_service_status(name: str) -> dict[str, Any]:
         elapsed = elapsed_out.strip()
     return {
         "name": name,
-        "active": out.strip() == "active",
-        "status": out.strip() or err.strip() or ("unknown" if code else "active"),
+        "active": status == "active",
+        "status": status,
         "pid": pid if pid and pid != "0" else "",
         "elapsed": elapsed,
     }
@@ -1317,6 +1329,15 @@ def _local_ai_tools_child_endpoint_contracts(
     return rows
 
 
+async def _probe_model_route(client: httpx.AsyncClient, api_base: str, api_key: str) -> dict[str, Any]:
+    """Retry only transport failures, before sharing the result across expert slots."""
+    url = f"{api_base}/models"
+    result = await _probe_platform_json(client, url, api_key=api_key)
+    if result.get("status_category") == "network_error":
+        return await _probe_platform_json(client, url, api_key=api_key, timeout_seconds=1.5)
+    return result
+
+
 async def collect_platform_runtime_status() -> dict[str, Any]:
     """Probe the endpoints the platform actually calls, without returning secrets."""
     ai_rows: list[dict[str, Any]] = []
@@ -1352,11 +1373,7 @@ async def collect_platform_runtime_status() -> dict[str, Any]:
             key = (api_base, model)
             result = probe_cache.get(key)
             if result is None:
-                result = await _probe_platform_json(
-                    client,
-                    f"{api_base}/models",
-                    api_key=str(cfg.get("api_key") or ""),
-                )
+                result = await _probe_model_route(client, api_base, str(cfg.get("api_key") or ""))
                 probe_cache[key] = result
             models = _model_ids_from_models_response(result.get("data"))
             lowered = model.lower()

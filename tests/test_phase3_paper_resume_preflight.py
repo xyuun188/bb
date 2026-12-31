@@ -502,3 +502,18 @@ def test_phase3_paper_resume_preflight_cli_writes_latest_report(tmp_path) -> Non
     payload = json.loads(latest_path.read_text(encoding="utf-8"))
     assert payload["report_artifacts"] == artifacts
     assert payload["can_resume_paper"] is True
+
+
+@pytest.mark.parametrize("index", [0, 1, 2])
+@pytest.mark.parametrize("failure", ["absent", "unknown", "timed out after 2.0 seconds", "activating"])
+def test_preflight_rejects_unconfirmed_service_state(index, failure) -> None:
+    platform = _platform_server_ready()
+    if failure == "absent":
+        platform["services"].pop(index)
+    else:
+        platform["services"][index].update(active=False, status=failure)
+    report = evaluate_phase3_paper_resume_preflight_inputs(**_ready_inputs(platform_server=platform))
+    assert report["can_resume_paper"] is False
+    assert "platform_service_state_unconfirmed" in {item["code"] for item in report["blockers"]}
+    if index == 2:
+        assert "paper_trading_stopped_before_resume" not in report["passed_checks"]

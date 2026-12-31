@@ -468,9 +468,6 @@ def evaluate_phase3_paper_resume_preflight_inputs(
         for item in services
         if isinstance(item, dict)
     }
-    dashboard = service_by_name.get("bb-dashboard.service", {})
-    tunnels = service_by_name.get("bb-model-tunnels.service", {})
-    paper = service_by_name.get("bb-paper-trading.service", {})
     if platform.get("available") is False:
         blockers.append(
             _blocker(
@@ -479,6 +476,27 @@ def evaluate_phase3_paper_resume_preflight_inputs(
                 evidence=platform.get("message") or platform.get("status"),
             )
         )
+    unknown_services = []
+    for name in ("bb-dashboard.service", "bb-model-tunnels.service", "bb-paper-trading.service"):
+        row = service_by_name.get(name, {})
+        state = row.get("status")
+        if not isinstance(row.get("active"), bool) or (
+            state is not None and state != ("active" if row["active"] else "inactive")
+        ):
+            unknown_services.append({"name": name, "status": state or "unknown"})
+    if unknown_services:
+        blockers.append(
+            _blocker(
+                "platform_service_state_unconfirmed",
+                "Service state must be confirmed before paper resumes.",
+                evidence={"services": unknown_services},
+            )
+        )
+        for item in unknown_services:
+            service_by_name.pop(item["name"], None)
+    dashboard = service_by_name.get("bb-dashboard.service", {})
+    tunnels = service_by_name.get("bb-model-tunnels.service", {})
+    paper = service_by_name.get("bb-paper-trading.service", {})
     if dashboard and not bool(dashboard.get("active")):
         blockers.append(
             _blocker(
